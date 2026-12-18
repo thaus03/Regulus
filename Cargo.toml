@@ -18,3 +18,5 @@ regulus-core = { path = "crates/regulus-core" }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 toml = "0.9.8"
+tempfile = "3"
+zeroize = "1.8"

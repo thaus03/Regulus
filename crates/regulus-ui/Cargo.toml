@@ -8,6 +8,15 @@ license.workspace = true
 name = "regulus"
 path = "src/main.rs"
 
+[features]
+keyring = ["regulus-vault/keyring"]
+
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
 regulus-core.workspace = true
+regulus-vault = { path = "../regulus-vault" }
+tempfile.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+rustix = { version = "1", features = ["fs", "process"] }
