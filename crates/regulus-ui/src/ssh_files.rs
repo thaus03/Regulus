@@ -458,6 +458,8 @@ impl FilePanel {
                                     egui::ProgressBar::new(fraction)
                                         .text(format!("{} / {total} B", progress.bytes)),
                                 );
+                            } else if progress.bytes != 0 {
+                                ui.label(format!("{} B", progress.bytes));
                             } else {
                                 ui.label("Preparando…");
                             }

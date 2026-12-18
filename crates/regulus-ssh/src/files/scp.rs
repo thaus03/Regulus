@@ -60,7 +60,7 @@ pub(super) async fn upload(
         ack(&mut stream).await
     })
     .await??;
-    copy(input, &mut stream, total, progress).await?;
+    copy(input, &mut stream, Some(total), progress).await?;
     tokio::time::timeout(TIMEOUT, async {
         stream.write_u8(0).await?;
         ack(&mut stream).await
@@ -93,7 +93,7 @@ pub(super) async fn download(
     .await??;
     let (mut output, temp) = local_destination(local).await?;
     tokio::time::timeout(TIMEOUT, stream.write_u8(0)).await??;
-    copy(&mut stream, &mut output, total, progress).await?;
+    copy(&mut stream, &mut output, Some(total), progress).await?;
     tokio::time::timeout(TIMEOUT, async {
         ack(&mut stream).await?;
         stream.write_u8(0).await?;

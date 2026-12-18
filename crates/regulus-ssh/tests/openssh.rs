@@ -261,6 +261,17 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     ));
     fs::remove_file(fifo).unwrap();
 
+    let virtual_file = "/proc/version";
+    assert_eq!(fs::metadata(virtual_file).unwrap().len(), 0);
+    let local = root.join("proc-version");
+    request(FileCommand::Download {
+        protocol: Protocol::Sftp,
+        remote: virtual_file.into(),
+        local: local.clone(),
+    })
+    .unwrap();
+    assert_eq!(fs::read(local).unwrap(), fs::read(virtual_file).unwrap());
+
     request(FileCommand::Remove {
         path: parent.clone(),
         directory: true,

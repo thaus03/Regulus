@@ -352,27 +352,24 @@ async fn publish(mut file: File, temp: tempfile::TempPath, path: &Path) -> Resul
 async fn copy(
     input: impl AsyncRead + Unpin,
     output: &mut (impl AsyncWrite + Unpin),
-    total: u64,
+    total: Option<u64>,
     progress: &watch::Sender<Progress>,
 ) -> Result<()> {
-    let mut input = input.take(total);
+    let mut input = input.take(total.unwrap_or(u64::MAX));
     let mut bytes = 0;
     let mut buffer = vec![0; 32 * 1024];
-    progress.send_replace(Progress {
-        bytes,
-        total: Some(total),
-    });
-    while bytes < total {
+    progress.send_replace(Progress { bytes, total });
+    loop {
         let len = tokio::time::timeout(TIMEOUT, input.read(&mut buffer)).await??;
         if len == 0 {
-            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            if total.is_some_and(|total| bytes < total) {
+                return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+            }
+            break;
         }
         tokio::time::timeout(TIMEOUT, output.write_all(&buffer[..len])).await??;
         bytes += len as u64;
-        progress.send_replace(Progress {
-            bytes,
-            total: Some(total),
-        });
+        progress.send_replace(Progress { bytes, total });
     }
     tokio::time::timeout(TIMEOUT, output.flush()).await??;
     Ok(())
@@ -407,7 +404,7 @@ async fn upload(
     let copied = tokio::select! {
         biased;
         _ = &mut *cancel => Err(Error::Cancelled),
-        result = copy(input, &mut output, total, progress) => result,
+        result = copy(input, &mut output, Some(total).filter(|&size| size != 0), progress) => result,
     };
     let closed = output.shutdown().await.map_err(Error::from);
     drop(output);
@@ -440,10 +437,10 @@ async fn download(
     }
     let input = sftp.open(remote).await?;
     let attributes = input.metadata().await?;
-    let total = attributes
-        .size
-        .filter(|_| attributes.file_type().is_file())
-        .ok_or(Error::InvalidPath)?;
+    if !attributes.is_regular() {
+        return Err(Error::InvalidPath);
+    }
+    let total = attributes.size.filter(|&size| size != 0);
     let (mut output, temp) = local_destination(local).await?;
     copy(input, &mut output, total, progress).await?;
     publish(output, temp, local).await
@@ -513,9 +510,14 @@ mod tests {
         let data = vec![0; 64 * 1024];
         let mut output = FlushCounter::default();
         let (progress, _) = watch::channel(Progress::default());
-        copy(data.as_slice(), &mut output, data.len() as u64, &progress)
-            .await
-            .unwrap();
+        copy(
+            data.as_slice(),
+            &mut output,
+            Some(data.len() as u64),
+            &progress,
+        )
+        .await
+        .unwrap();
         assert_eq!(output.writes, 2);
         assert_eq!(output.flushes, 1);
     }
@@ -533,14 +535,14 @@ mod tests {
     async fn progress_counts_bytes_and_detects_short_reads() {
         let (progress, state) = watch::channel(Progress::default());
         let mut output = Vec::new();
-        copy(b"abc".as_slice(), &mut output, 3, &progress)
+        copy(b"abc".as_slice(), &mut output, Some(3), &progress)
             .await
             .unwrap();
         assert_eq!(output, b"abc");
         assert_eq!(state.borrow().bytes, 3);
         assert_eq!(state.borrow().total, Some(3));
         assert!(
-            matches!(copy(b"x".as_slice(), &mut output, 2, &progress).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+            matches!(copy(b"x".as_slice(), &mut output, Some(2), &progress).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
     }
 }
