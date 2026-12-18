@@ -42,50 +42,80 @@ fn open_lock(config_dir: &Path) -> io::Result<File> {
 
 #[cfg(unix)]
 fn open_lock(config_dir: &Path) -> io::Result<File> {
-    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 
-    use rustix::fs::{Mode, OFlags};
+    use rustix::fs::{self as unix_fs, AtFlags, FileType, Mode, OFlags};
 
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(config_dir)?;
-    let directory = fs::metadata(config_dir)?;
-    require_owner(&directory, "O diretório de configuração")?;
-    if directory.permissions().mode() & 0o7777 != 0o700 {
-        fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+    const LOCK_NAME: &str = "instance.lock";
+    let original = match fs::symlink_metadata(config_dir) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(config_dir)?;
+            fs::symlink_metadata(config_dir)?
+        }
+        Err(error) => return Err(error),
+    };
+    if !original.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "A configuração do Regulus precisa estar em um diretório real, sem link simbólico.",
+        ));
+    }
+    require_owner(original.uid(), "O diretório de configuração")?;
+
+    let directory = File::from(unix_fs::open(
+        config_dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    )?);
+    let metadata = directory.metadata()?;
+    if (metadata.dev(), metadata.ino()) != (original.dev(), original.ino()) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "O diretório de configuração do Regulus mudou durante a abertura.",
+        ));
+    }
+    require_owner(metadata.uid(), "O diretório de configuração")?;
+    if metadata.mode() & 0o7777 != 0o700 {
+        directory.set_permissions(fs::Permissions::from_mode(0o700))?;
     }
 
-    let path = config_dir.join("instance.lock");
-    match fs::symlink_metadata(&path) {
+    let lock_mode = Mode::RUSR | Mode::WUSR;
+    match unix_fs::statat(&directory, LOCK_NAME, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(metadata) => {
-            require_lock_file(&metadata)?;
-            if metadata.permissions().mode() & 0o7777 != 0o600 {
-                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            require_lock_file(
+                metadata.st_uid,
+                FileType::from_raw_mode(metadata.st_mode) == FileType::RegularFile,
+            )?;
+            if metadata.st_mode & 0o7777 != 0o600 {
+                // Only the owner can change entries in this already-private directory.
+                unix_fs::chmodat(&directory, LOCK_NAME, lock_mode, AtFlags::empty())?;
             }
         }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
+        Err(rustix::io::Errno::NOENT) => {}
+        Err(error) => return Err(error.into()),
     }
 
-    let file = File::from(rustix::fs::open(
-        &path,
+    let file = File::from(unix_fs::openat(
+        &directory,
+        LOCK_NAME,
         OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
-        Mode::RUSR | Mode::WUSR,
+        lock_mode,
     )?);
     let metadata = file.metadata()?;
-    require_lock_file(&metadata)?;
-    if metadata.permissions().mode() & 0o7777 != 0o600 {
+    require_lock_file(metadata.uid(), metadata.is_file())?;
+    if metadata.mode() & 0o7777 != 0o600 {
         file.set_permissions(fs::Permissions::from_mode(0o600))?;
     }
     Ok(file)
 }
 
 #[cfg(unix)]
-fn require_owner(metadata: &fs::Metadata, description: &str) -> io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-
-    if metadata.uid() != rustix::process::geteuid().as_raw() {
+fn require_owner(uid: u32, description: &str) -> io::Result<()> {
+    if uid != rustix::process::geteuid().as_raw() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             format!("{description} pertence a outro usuário."),
@@ -95,9 +125,9 @@ fn require_owner(metadata: &fs::Metadata, description: &str) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn require_lock_file(metadata: &fs::Metadata) -> io::Result<()> {
-    require_owner(metadata, "O arquivo de bloqueio do Regulus")?;
-    if !metadata.is_file() {
+fn require_lock_file(uid: u32, is_file: bool) -> io::Result<()> {
+    require_owner(uid, "O arquivo de bloqueio do Regulus")?;
+    if !is_file {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "O caminho do bloqueio do Regulus não é um arquivo regular.",
@@ -255,6 +285,46 @@ mod tests {
         drop(InstanceLock::acquire(&config).unwrap().unwrap());
         assert_eq!(mode(&config), 0o700);
         assert_eq!(mode(&lock), 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_config_directory_without_changing_target_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let root = tempfile::tempdir().unwrap();
+        let target = root.path().join("unrelated");
+        let config = root.path().join("regulus");
+        fs::create_dir(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o755)).unwrap();
+        symlink(&target, &config).unwrap();
+
+        let result = InstanceLock::acquire(&config);
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o755
+        );
+        assert!(!target.join("instance.lock").exists());
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlink_lock_without_changing_target_permissions() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+
+        let config = tempfile::tempdir().unwrap();
+        let target = config.path().join("unrelated");
+        File::create(&target).unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o644)).unwrap();
+        symlink(&target, config.path().join("instance.lock")).unwrap();
+
+        let result = InstanceLock::acquire(config.path());
+        assert_eq!(
+            fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+            0o644
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::InvalidData));
     }
 
     #[test]
