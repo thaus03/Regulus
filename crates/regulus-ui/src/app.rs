@@ -1,4 +1,7 @@
-use std::{collections::BTreeSet, path::PathBuf};
+use std::{
+    collections::BTreeSet,
+    path::{Path, PathBuf},
+};
 
 use eframe::egui;
 use regulus_core::{Config, Entry, Folder, Uuid};
@@ -6,6 +9,7 @@ use regulus_vault::Vault;
 
 use crate::{
     editor::SessionEditor,
+    instance::Activation,
     sessions::{self, TreeAction},
     vault_dialog::VaultDialog,
 };
@@ -21,6 +25,7 @@ pub struct RegulusApp {
     error: Option<String>,
     selected: Option<Uuid>,
     search: String,
+    activation: Option<Activation>,
 }
 
 enum Dialog {
@@ -37,22 +42,21 @@ enum Dialog {
 }
 
 impl RegulusApp {
-    pub fn load() -> Self {
+    pub fn load(dir: &Path, ctx: &egui::Context) -> Self {
         let mut app = Self::default();
-        match regulus_core::config_dir() {
-            Ok(dir) => {
-                let path = dir.join("sessions.toml");
-                match Config::load(&path) {
-                    Ok(config) => {
-                        app.config = config;
-                        app.config_path = Some(path);
-                    }
-                    Err(error) => app.error = Some(error.to_string()),
-                }
-                app.vault = Some(Vault::new(dir.join("vault.bin")));
-                app.vault_dialog = Some(VaultDialog::default());
+        let path = dir.join("sessions.toml");
+        match Config::load(&path) {
+            Ok(config) => {
+                app.config = config;
+                app.config_path = Some(path);
             }
             Err(error) => app.error = Some(error.to_string()),
+        }
+        app.vault = Some(Vault::new(dir.join("vault.bin")));
+        app.vault_dialog = Some(VaultDialog::default());
+        match Activation::watch(dir, ctx.clone()) {
+            Ok(activation) => app.activation = Some(activation),
+            Err(error) => eprintln!("Não foi possível monitorar pedidos de ativação: {error}"),
         }
         app
     }
@@ -380,6 +384,9 @@ impl RegulusApp {
 
 impl eframe::App for RegulusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if let Some(activation) = &mut self.activation {
+            activation.update(ctx);
+        }
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 

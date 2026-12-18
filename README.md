@@ -24,6 +24,8 @@ cargo run --locked --bin regulus
 
 Use **Novo** no painel lateral ou o menu de contexto de uma pasta. Ao abrir o Regulus, crie ou desbloqueie o cofre com sua senha mestra. É possível adiar e editar sessões sem alterar credenciais. No editor, deixar a senha em branco mantém a credencial já salva.
 
+O Regulus abre apenas uma instância por diretório de configuração. Uma segunda abertura tenta trazer a janela existente para a frente. Isso não impede ter várias sessões ou conexões para o mesmo servidor dentro do Regulus quando os protocolos forem implementados.
+
 O Regulus guarda `sessions.toml` e `vault.bin` no diretório de configuração do sistema (Linux: `$XDG_CONFIG_HOME/regulus` ou `~/.config/regulus`; Windows: `%APPDATA%\Regulus\Regulus\config`). O TOML guarda apenas a referência à credencial, nunca a senha. Preserve os dois arquivos em backups; sem a senha mestra não há recuperação do cofre.
 
 Lembrar a senha mestra no cofre do sistema é opcional e vem desabilitado. Para habilitar a opção, execute:

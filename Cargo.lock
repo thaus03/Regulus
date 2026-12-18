@@ -2527,6 +2527,7 @@ dependencies = [
  "eframe",
  "regulus-core",
  "regulus-vault",
+ "tempfile",
  "zeroize",
 ]
 
