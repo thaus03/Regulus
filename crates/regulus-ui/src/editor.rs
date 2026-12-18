@@ -23,6 +23,7 @@ pub struct SessionEditor {
     pub parent: Option<Uuid>,
     pub existing: Option<Uuid>,
     original_credential: Option<Uuid>,
+    original_ssh_key: bool,
     name: String,
     host: String,
     port: String,
@@ -42,6 +43,7 @@ impl SessionEditor {
             parent,
             existing: None,
             original_credential: None,
+            original_ssh_key: false,
             name: String::new(),
             host: String::new(),
             port: "22".into(),
@@ -69,6 +71,7 @@ impl SessionEditor {
                         SshAuth::Password => {}
                         SshAuth::Agent => editor.auth = Auth::Agent,
                         SshAuth::Key { key_path } => {
+                            editor.original_ssh_key = true;
                             editor.auth = Auth::Key;
                             editor.key_path = key_path.to_string_lossy().into_owned();
                         }
@@ -206,10 +209,15 @@ impl SessionEditor {
                 domain: optional_field(&self.domain),
             }),
         };
+        let retains_credential = if self.original_ssh_key {
+            self.protocol == Protocol::Ssh && self.auth == Auth::Key
+        } else {
+            self.accepts_password()
+        };
         Ok(Session {
             id: self.existing.unwrap_or_else(Uuid::new_v4),
             name: name.into(),
-            credential_id: if self.accepts_password() && !self.forget_password {
+            credential_id: if retains_credential && !self.forget_password {
                 self.original_credential
             } else {
                 None
@@ -233,4 +241,38 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
 fn optional_field(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renaming_legacy_ssh_key_session_keeps_its_vault_reference() {
+        let credential_id = Uuid::new_v4();
+        let session = Session {
+            id: Uuid::new_v4(),
+            name: "Original".into(),
+            credential_id: Some(credential_id),
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "example.test".into(),
+                    port: 22,
+                    username: None,
+                },
+                auth: SshAuth::Key {
+                    key_path: "id".into(),
+                },
+                keepalive_seconds: 30,
+            }),
+        };
+        let mut editor = SessionEditor::new(None, Some(&session));
+        editor.name = "Renomeada".into();
+        assert_eq!(editor.session().unwrap().credential_id, Some(credential_id));
+        assert!(editor.password().is_none());
+        editor.auth = Auth::Agent;
+        assert_eq!(editor.session().unwrap().credential_id, None);
+        editor.auth = Auth::Password;
+        assert_eq!(editor.session().unwrap().credential_id, None);
+    }
 }
