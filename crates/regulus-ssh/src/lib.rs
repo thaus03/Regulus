@@ -29,6 +29,8 @@ pub enum SshError {
     MissingPassword,
     #[error("O servidor recusou a autenticação SSH.")]
     Authentication,
+    #[error("Tempo limite durante o handshake SSH.")]
+    HandshakeTimeout,
     #[error("A chave do servidor {0} mudou ou foi revogada. Conexão bloqueada.")]
     HostChanged(String),
     #[error("A chave do servidor não foi aceita ou a conexão foi cancelada.")]
@@ -181,6 +183,7 @@ struct Handler {
     host: String,
     paths: KnownHosts,
     events: Events,
+    awaiting_trust: watch::Sender<bool>,
 }
 
 impl client::Handler for Handler {
@@ -199,6 +202,7 @@ impl client::Handler for Handler {
             Verdict::Unknown => {}
         }
         let (reply, answer) = oneshot::channel();
+        self.awaiting_trust.send_replace(true);
         self.events
             .send(Event::VerifyHost {
                 host: self.host.clone(),
@@ -206,7 +210,9 @@ impl client::Handler for Handler {
                 reply,
             })
             .await?;
-        match answer.await.unwrap_or(Trust::Reject) {
+        let decision = answer.await.unwrap_or(Trust::Reject);
+        self.awaiting_trust.send_replace(false);
+        match decision {
             Trust::Reject => Err(SshError::Cancelled),
             Trust::Once => match self.paths.check(&self.host, key)? {
                 Verdict::Changed => Err(SshError::HostChanged(self.host.clone())),
@@ -216,6 +222,30 @@ impl client::Handler for Handler {
                 Verdict::Changed => Err(SshError::HostChanged(self.host.clone())),
                 _ => Ok(true),
             },
+        }
+    }
+}
+
+async fn timed_handshake(
+    stream: tokio::net::TcpStream,
+    config: client::Config,
+    handler: Handler,
+    mut awaiting_trust: watch::Receiver<bool>,
+    limit: Duration,
+) -> Result<client::Handle<Handler>, SshError> {
+    let handshake = client::connect_stream(Arc::new(config), stream, handler);
+    tokio::pin!(handshake);
+    loop {
+        let waiting = *awaiting_trust.borrow_and_update();
+        tokio::select! {
+            biased;
+            result = &mut handshake => return result,
+            updated = awaiting_trust.changed() => {
+                if updated.is_err() {
+                    return handshake.await;
+                }
+            }
+            () = tokio::time::sleep(limit), if !waiting => return Err(SshError::HandshakeTimeout),
         }
     }
 }
@@ -367,12 +397,21 @@ async fn run(
             "Tempo limite para conectar ao servidor SSH.",
         )
     })??;
+    let (awaiting_trust, trust_state) = watch::channel(false);
     let handler = Handler {
         host,
         paths,
         events: events.clone(),
+        awaiting_trust,
     };
-    let mut session = client::connect_stream(Arc::new(config), stream, handler).await?;
+    let mut session = timed_handshake(
+        stream,
+        config,
+        handler,
+        trust_state,
+        Duration::from_secs(15),
+    )
+    .await?;
     authenticate(
         &mut session,
         &address.username.ok_or(SshError::MissingUser)?,
@@ -439,6 +478,44 @@ async fn run(
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn tcp_listener_that_never_sends_ssh_banner_times_out() {
+        let client = SshClient::new().unwrap();
+        client.0.block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (_silent_peer, _) = listener.accept().await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (sender, _events) = mpsc::channel(1);
+            let (awaiting_trust, trust_state) = watch::channel(false);
+            let handler = Handler {
+                host: "localhost".into(),
+                paths: KnownHosts {
+                    openssh: None,
+                    regulus: dir.path().join("known_hosts"),
+                },
+                events: Events {
+                    sender,
+                    wake: Arc::new(|| {}),
+                },
+                awaiting_trust,
+            };
+            let result = timed_handshake(
+                tcp,
+                client::Config::default(),
+                handler,
+                trust_state,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(matches!(result, Err(SshError::HandshakeTimeout)));
+        });
+    }
 
     #[test]
     fn authentication_requires_username_and_only_password_mode_requires_vault_secret() {
