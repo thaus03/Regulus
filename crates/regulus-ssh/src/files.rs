@@ -435,6 +435,9 @@ async fn download(
     local: &Path,
     progress: &watch::Sender<Progress>,
 ) -> Result<()> {
+    if !sftp.metadata(remote).await?.is_regular() {
+        return Err(Error::InvalidPath);
+    }
     let input = sftp.open(remote).await?;
     let attributes = input.metadata().await?;
     let total = attributes

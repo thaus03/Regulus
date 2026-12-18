@@ -238,6 +238,29 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     assert!(request(nested_upload).is_err());
     assert_eq!(fs::read(nested).unwrap(), b"keep this file");
     fs::remove_dir_all(remote).unwrap();
+
+    let fifo = format!("{parent}/fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(
+        request(FileCommand::Download {
+            protocol: Protocol::Sftp,
+            remote: fifo.clone(),
+            local: root.join("fifo-download"),
+        }),
+        Err(FileError::InvalidPath)
+    ));
+    assert!(matches!(
+        request(FileCommand::List(parent.clone())),
+        Ok(Response::Directory(_))
+    ));
+    fs::remove_file(fifo).unwrap();
+
     request(FileCommand::Remove {
         path: parent.clone(),
         directory: true,
