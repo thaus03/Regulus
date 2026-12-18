@@ -2527,6 +2527,7 @@ dependencies = [
  "eframe",
  "regulus-core",
  "regulus-vault",
+ "rustix 1.1.6",
  "tempfile",
  "zeroize",
 ]

@@ -20,19 +20,90 @@ pub struct InstanceLock {
 
 impl InstanceLock {
     pub fn acquire(config_dir: &Path) -> io::Result<Option<Self>> {
-        fs::create_dir_all(config_dir)?;
-        let file = File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(config_dir.join("instance.lock"))?;
+        let file = open_lock(config_dir)?;
         match file.try_lock() {
             Ok(()) => Ok(Some(Self { _file: file })),
             Err(TryLockError::WouldBlock) => Ok(None),
             Err(TryLockError::Error(error)) => Err(error),
         }
     }
+}
+
+#[cfg(not(unix))]
+fn open_lock(config_dir: &Path) -> io::Result<File> {
+    fs::create_dir_all(config_dir)?;
+    File::options()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(config_dir.join("instance.lock"))
+}
+
+#[cfg(unix)]
+fn open_lock(config_dir: &Path) -> io::Result<File> {
+    use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+
+    use rustix::fs::{Mode, OFlags};
+
+    fs::DirBuilder::new()
+        .recursive(true)
+        .mode(0o700)
+        .create(config_dir)?;
+    let directory = fs::metadata(config_dir)?;
+    require_owner(&directory, "O diretório de configuração")?;
+    if directory.permissions().mode() & 0o7777 != 0o700 {
+        fs::set_permissions(config_dir, fs::Permissions::from_mode(0o700))?;
+    }
+
+    let path = config_dir.join("instance.lock");
+    match fs::symlink_metadata(&path) {
+        Ok(metadata) => {
+            require_lock_file(&metadata)?;
+            if metadata.permissions().mode() & 0o7777 != 0o600 {
+                fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+            }
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+
+    let file = File::from(rustix::fs::open(
+        &path,
+        OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW | OFlags::NONBLOCK,
+        Mode::RUSR | Mode::WUSR,
+    )?);
+    let metadata = file.metadata()?;
+    require_lock_file(&metadata)?;
+    if metadata.permissions().mode() & 0o7777 != 0o600 {
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+fn require_owner(metadata: &fs::Metadata, description: &str) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+
+    if metadata.uid() != rustix::process::geteuid().as_raw() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{description} pertence a outro usuário."),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn require_lock_file(metadata: &fs::Metadata) -> io::Result<()> {
+    require_owner(metadata, "O arquivo de bloqueio do Regulus")?;
+    if !metadata.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "O caminho do bloqueio do Regulus não é um arquivo regular.",
+        ));
+    }
+    Ok(())
 }
 
 pub fn request_activation(config_dir: &Path) -> io::Result<bool> {
@@ -163,6 +234,27 @@ mod tests {
         drop(owner);
         assert!(config.path().join("instance.lock").is_file());
         assert!(InstanceLock::acquire(config.path()).unwrap().is_some());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unix_permissions_are_private_on_creation_and_repair() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let config = root.path().join("regulus");
+        let lock = config.join("instance.lock");
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+
+        drop(InstanceLock::acquire(&config).unwrap().unwrap());
+        assert_eq!(mode(&config), 0o700);
+        assert_eq!(mode(&lock), 0o600);
+
+        fs::set_permissions(&config, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&lock, fs::Permissions::from_mode(0o444)).unwrap();
+        drop(InstanceLock::acquire(&config).unwrap().unwrap());
+        assert_eq!(mode(&config), 0o700);
+        assert_eq!(mode(&lock), 0o600);
     }
 
     #[test]
