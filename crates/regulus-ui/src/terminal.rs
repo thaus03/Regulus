@@ -174,7 +174,7 @@ impl Terminal {
             let has_copy = events
                 .iter()
                 .any(|event| matches!(event, egui::Event::Copy));
-            for event in events {
+            for event in terminal_events(events) {
                 match event {
                     egui::Event::Copy => {
                         if let Some(text) = self.term.selection_to_string() {
@@ -358,6 +358,40 @@ fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+fn meta_byte(key: Key, modifiers: Modifiers) -> Option<u8> {
+    if modifiers.alt
+        && !modifiers.ctrl
+        && !modifiers.command
+        && let [byte @ b'A'..=b'Z'] = key.name().as_bytes()
+    {
+        return Some(if modifiers.shift {
+            *byte
+        } else {
+            byte.to_ascii_lowercase()
+        });
+    }
+    None
+}
+
+fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event> {
+    let mut events = events.into_iter().peekable();
+    std::iter::from_fn(move || {
+        let event = events.next()?;
+        if let egui::Event::Key {
+            key,
+            pressed: true,
+            modifiers,
+            ..
+        } = &event
+            && let Some(byte) = meta_byte(*key, *modifiers)
+            && matches!(events.peek(), Some(egui::Event::Text(text)) if text.as_bytes() == [byte])
+        {
+            events.next();
+        }
+        Some(event)
+    })
+}
+
 fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
     let code = if modifiers.ctrl
         && let [c @ b'A'..=b'Z'] = key.name().as_bytes()
@@ -415,17 +449,7 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
                     .into_bytes(),
                 );
             }
-            _ if modifiers.alt && !modifiers.command && key.name().len() == 1 => {
-                return Some(vec![
-                    0x1b,
-                    if modifiers.shift {
-                        key.name().as_bytes()[0]
-                    } else {
-                        key.name().as_bytes()[0].to_ascii_lowercase()
-                    },
-                ]);
-            }
-            _ => return None,
+            _ => return meta_byte(key, modifiers).map(|byte| vec![0x1b, byte]),
         };
         text.as_bytes().to_vec()
     };
@@ -435,6 +459,26 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn alt_key_drops_only_its_adjacent_duplicate_text() {
+        let key = egui::Event::Key {
+            key: Key::A,
+            physical_key: Some(Key::A),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::ALT,
+        };
+        let text = egui::Event::Text("a".into());
+        assert_eq!(
+            terminal_events(vec![key.clone(), text.clone(), text.clone()]).collect::<Vec<_>>(),
+            [key, text]
+        );
+        assert_eq!(
+            key_bytes(Key::A, Modifiers::ALT, TermMode::empty()).unwrap(),
+            b"\x1ba"
+        );
+    }
 
     #[test]
     fn honors_terminal_input_modes_and_filters_embedded_bracket_escape() {
