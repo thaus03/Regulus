@@ -379,41 +379,23 @@ fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
-fn meta_byte(key: Key, modifiers: Modifiers) -> Option<u8> {
-    if !modifiers.alt || modifiers.ctrl || modifiers.command {
-        return None;
-    }
-    let symbol = if key == Key::Minus {
-        "-"
-    } else {
-        key.symbol_or_name()
-    };
-    let [byte] = symbol.as_bytes() else {
-        return None;
-    };
-    byte.is_ascii_graphic().then(|| {
-        if modifiers.shift {
-            *byte
-        } else {
-            byte.to_ascii_lowercase()
-        }
-    })
-}
-
 fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event> {
     let mut events = events.into_iter().peekable();
     std::iter::from_fn(move || {
         let event = events.next()?;
         if let egui::Event::Key {
-            key,
             pressed: true,
             modifiers,
             ..
         } = &event
-            && let Some(byte) = meta_byte(*key, *modifiers)
-            && matches!(events.peek(), Some(egui::Event::Text(text)) if text.as_bytes() == [byte])
+            && modifiers.alt
+            && !modifiers.ctrl
+            && !modifiers.command
+            && matches!(events.peek(), Some(egui::Event::Text(text)) if !text.is_empty())
+            && let Some(egui::Event::Text(mut text)) = events.next()
         {
-            events.next();
+            text.insert(0, '\x1b');
+            return Some(egui::Event::Text(text));
         }
         Some(event)
     })
@@ -476,7 +458,7 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
                     .into_bytes(),
                 );
             }
-            _ => return meta_byte(key, modifiers).map(|byte| vec![0x1b, byte]),
+            _ => return None,
         };
         text.as_bytes().to_vec()
     };
@@ -486,6 +468,48 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn sent_input(events: Vec<egui::Event>) -> Vec<Vec<u8>> {
+        let mut terminal = Terminal::default();
+        let ctx = egui::Context::default();
+        let mut sent = Vec::new();
+        let _ = ctx.run(
+            egui::RawInput {
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    sent = terminal.show(ui, true, true);
+                });
+            },
+        );
+        sent
+    }
+
+    #[test]
+    fn meta_uses_the_layout_character_instead_of_the_physical_key() {
+        let mut alt_shift = Modifiers::ALT;
+        alt_shift.shift = true;
+        for (key, modifiers, character) in [
+            (Key::Num3, Modifiers::ALT, b'3'),
+            (Key::Num5, alt_shift, b'%'),
+        ] {
+            assert_eq!(
+                sent_input(vec![
+                    egui::Event::Key {
+                        key,
+                        physical_key: Some(key),
+                        pressed: true,
+                        repeat: false,
+                        modifiers,
+                    },
+                    egui::Event::Text(char::from(character).to_string()),
+                ]),
+                [vec![0x1b, character]]
+            );
+        }
+    }
 
     #[test]
     fn focused_terminal_enables_ime_and_sends_only_committed_utf8() {
@@ -510,7 +534,7 @@ mod tests {
     }
 
     #[test]
-    fn alt_key_drops_only_its_adjacent_duplicate_text() {
+    fn alt_key_marks_only_its_adjacent_text_as_meta() {
         let key = egui::Event::Key {
             key: Key::A,
             physical_key: Some(Key::A),
@@ -520,12 +544,8 @@ mod tests {
         };
         let text = egui::Event::Text("a".into());
         assert_eq!(
-            terminal_events(vec![key.clone(), text.clone(), text.clone()]).collect::<Vec<_>>(),
-            [key, text]
-        );
-        assert_eq!(
-            key_bytes(Key::A, Modifiers::ALT, TermMode::empty()).unwrap(),
-            b"\x1ba"
+            sent_input(vec![key, text.clone(), text]),
+            [b"\x1ba".to_vec(), b"a".to_vec()]
         );
     }
 
@@ -556,14 +576,7 @@ mod tests {
                 modifiers: Modifiers::ALT,
             };
             let text = egui::Event::Text(char::from(byte).to_string());
-            assert_eq!(
-                key_bytes(key, Modifiers::ALT, TermMode::empty()),
-                Some(vec![0x1b, byte])
-            );
-            assert_eq!(
-                terminal_events(vec![event.clone(), text]).collect::<Vec<_>>(),
-                [event]
-            );
+            assert_eq!(sent_input(vec![event, text]), [vec![0x1b, byte]]);
         }
     }
 
