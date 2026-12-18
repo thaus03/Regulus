@@ -350,11 +350,12 @@ async fn run(
     credentials(&settings, password.as_ref().map(|value| value.as_str()))?;
     let address = settings.connection;
     let host = host_token(&address.host, address.port)?;
-    let config = client::Config {
+    let mut config = client::Config {
         keepalive_interval: (settings.keepalive_seconds != 0)
             .then(|| Duration::from_secs(u64::from(settings.keepalive_seconds))),
         ..Default::default()
     };
+    paths.prioritize(&host, &mut config.preferred)?;
     let stream = tokio::time::timeout(
         Duration::from_secs(15),
         tokio::net::TcpStream::connect((address.host.as_str(), address.port)),

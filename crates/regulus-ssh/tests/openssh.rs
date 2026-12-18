@@ -54,6 +54,8 @@ fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
             .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
             .arg("-h")
             .arg(dir.join("host"))
+            .arg("-h")
+            .arg(dir.join("host_rsa"))
             .arg("-o")
             .arg("ListenAddress=127.0.0.1")
             .arg("-o")
@@ -149,6 +151,14 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     make_key(&root.join("host"), "");
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "rsa", "-b", "2048", "-N", "", "-f"])
+            .arg(root.join("host_rsa"))
+            .status()
+            .unwrap()
+            .success()
+    );
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
@@ -233,6 +243,13 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     let mut trusted = connect();
     assert!(matches!(next(&mut trusted), Event::Passphrase(_)));
     drop(trusted);
+
+    let rsa_key = fs::read_to_string(root.join("host_rsa.pub")).unwrap();
+    fs::write(&paths.regulus, format!("[127.0.0.1]:{port} {rsa_key}")).unwrap();
+    assert!(
+        matches!(next(&mut connect()), Event::Passphrase(_)),
+        "a pinned RSA key must win over unpinned Ed25519"
+    );
 
     let wrong_key = fs::read_to_string(root.join("user.pub")).unwrap();
     fs::write(&paths.regulus, format!("[127.0.0.1]:{port} {wrong_key}")).unwrap();

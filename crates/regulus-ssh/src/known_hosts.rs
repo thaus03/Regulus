@@ -2,7 +2,7 @@ use std::{fs, io, path::PathBuf};
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use hmac::{Hmac, Mac};
-use russh::keys::PublicKey;
+use russh::keys::{Algorithm, PublicKey};
 use sha1::Sha1;
 
 #[derive(Clone)]
@@ -19,9 +19,11 @@ pub(crate) enum Verdict {
 }
 
 impl KnownHosts {
-    pub(crate) fn check(&self, host: &str, key: &PublicKey) -> io::Result<Verdict> {
-        let mut matched = false;
-        let mut recorded = false;
+    fn for_host(
+        &self,
+        host: &str,
+        mut visit: impl FnMut(&str, Option<PublicKey>),
+    ) -> io::Result<()> {
         for path in self.openssh.iter().chain(std::iter::once(&self.regulus)) {
             let content = match fs::read_to_string(path) {
                 Ok(content) => content,
@@ -48,20 +50,60 @@ impl KnownHosts {
                         "Entrada known_hosts incompleta.",
                     ));
                 };
-                let entry = PublicKey::from_openssh(&format!("{algorithm} {encoded}"));
-                let same_key = entry.is_ok_and(|entry| entry.key_data() == key.key_data());
-                match marker {
-                    "@revoked" if same_key => return Ok(Verdict::Changed),
-                    "@revoked" => {}
-                    "" => {
-                        recorded = true;
-                        matched |= same_key;
-                    }
-                    _ => recorded = true,
-                }
+                visit(
+                    marker,
+                    PublicKey::from_openssh(&format!("{algorithm} {encoded}")).ok(),
+                );
             }
         }
-        Ok(if matched {
+        Ok(())
+    }
+
+    pub(crate) fn prioritize(
+        &self,
+        host: &str,
+        preferred: &mut russh::Preferred,
+    ) -> io::Result<()> {
+        let mut known = Vec::new();
+        self.for_host(host, |marker, key| {
+            if marker.is_empty()
+                && let Some(key) = key
+            {
+                known.push(key.algorithm());
+            }
+        })?;
+        if !known.is_empty() {
+            preferred.key.to_mut().sort_by_key(|algorithm| {
+                !known.iter().any(|recorded| {
+                    recorded == algorithm
+                        || matches!(
+                            (recorded, algorithm),
+                            (Algorithm::Rsa { .. }, Algorithm::Rsa { .. })
+                        )
+                })
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check(&self, host: &str, key: &PublicKey) -> io::Result<Verdict> {
+        let mut matched = false;
+        let mut recorded = false;
+        let mut revoked = false;
+        self.for_host(host, |marker, entry| {
+            let same_key = entry.is_some_and(|entry| entry.key_data() == key.key_data());
+            match marker {
+                "@revoked" => revoked |= same_key,
+                "" => {
+                    recorded = true;
+                    matched |= same_key;
+                }
+                _ => recorded = true,
+            }
+        })?;
+        Ok(if revoked {
+            Verdict::Changed
+        } else if matched {
             Verdict::Trusted
         } else if recorded {
             Verdict::Changed
