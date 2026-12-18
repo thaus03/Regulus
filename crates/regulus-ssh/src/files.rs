@@ -354,6 +354,7 @@ async fn copy(
     output: &mut (impl AsyncWrite + Unpin),
     total: Option<u64>,
     progress: &watch::Sender<Progress>,
+    write_timeout: Option<Duration>,
 ) -> Result<()> {
     let mut input = input.take(total.unwrap_or(u64::MAX));
     let mut bytes = 0;
@@ -367,11 +368,19 @@ async fn copy(
             }
             break;
         }
-        tokio::time::timeout(TIMEOUT, output.write_all(&buffer[..len])).await??;
+        let write = output.write_all(&buffer[..len]);
+        match write_timeout {
+            Some(timeout) => tokio::time::timeout(timeout, write).await??,
+            None => write.await?,
+        }
         bytes += len as u64;
         progress.send_replace(Progress { bytes, total });
     }
-    tokio::time::timeout(TIMEOUT, output.flush()).await??;
+    let flush = output.flush();
+    match write_timeout {
+        Some(timeout) => tokio::time::timeout(timeout, flush).await??,
+        None => flush.await?,
+    }
     Ok(())
 }
 
@@ -404,7 +413,8 @@ async fn upload(
     let copied = tokio::select! {
         biased;
         _ = &mut *cancel => Err(Error::Cancelled),
-        result = copy(input, &mut output, Some(total).filter(|&size| size != 0), progress) => result,
+        // SFTP already times out each request, including the writes drained by flush.
+        result = copy(input, &mut output, Some(total).filter(|&size| size != 0), progress, None) => result,
     };
     let closed = output.shutdown().await.map_err(Error::from);
     drop(output);
@@ -442,7 +452,7 @@ async fn download(
     }
     let total = attributes.size.filter(|&size| size != 0);
     let (mut output, temp) = local_destination(local).await?;
-    copy(input, &mut output, total, progress).await?;
+    copy(input, &mut output, total, progress, Some(TIMEOUT)).await?;
     publish(output, temp, local).await
 }
 
@@ -476,6 +486,56 @@ mod tests {
         assert!(result.is_err());
         reset_stale_session(&mut session, &result);
         assert!(session.is_none());
+        server.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn sftp_flush_waits_for_writes_that_keep_making_progress() {
+        async fn packet(stream: &mut tokio::io::DuplexStream) -> Vec<u8> {
+            let len = stream.read_u32().await.unwrap();
+            let mut body = vec![0; len as usize];
+            stream.read_exact(&mut body).await.unwrap();
+            body
+        }
+
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            assert_eq!(packet(&mut peer).await[0], 1);
+            peer.write_all(b"\0\0\0\x05\x02\0\0\0\x03").await.unwrap();
+            let open = packet(&mut peer).await;
+            assert_eq!(open[0], 3);
+            peer.write_u32(10).await.unwrap();
+            peer.write_u8(102).await.unwrap();
+            peer.write_all(&open[1..5]).await.unwrap();
+            peer.write_all(b"\0\0\0\x01h").await.unwrap();
+            for _ in 0..10 {
+                let write = packet(&mut peer).await;
+                assert_eq!(write[0], 6);
+                tokio::time::sleep(Duration::from_secs(2)).await;
+                peer.write_u32(17).await.unwrap();
+                peer.write_u8(101).await.unwrap();
+                peer.write_all(&write[1..5]).await.unwrap();
+                peer.write_all(&[0; 12]).await.unwrap();
+            }
+        });
+        let sftp = SftpSession::new(stream).await.unwrap();
+        let mut output = sftp
+            .open_with_flags("test", OpenFlags::WRITE)
+            .await
+            .unwrap();
+        let (progress, _) = watch::channel(Progress::default());
+        let data = vec![0; 5 * 32 * 1024];
+        let start = tokio::time::Instant::now();
+        copy(
+            data.as_slice(),
+            &mut output,
+            Some(data.len() as u64),
+            &progress,
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(start.elapsed() >= Duration::from_secs(20));
         server.await.unwrap();
     }
 
@@ -515,6 +575,7 @@ mod tests {
             &mut output,
             Some(data.len() as u64),
             &progress,
+            Some(TIMEOUT),
         )
         .await
         .unwrap();
@@ -535,14 +596,20 @@ mod tests {
     async fn progress_counts_bytes_and_detects_short_reads() {
         let (progress, state) = watch::channel(Progress::default());
         let mut output = Vec::new();
-        copy(b"abc".as_slice(), &mut output, Some(3), &progress)
-            .await
-            .unwrap();
+        copy(
+            b"abc".as_slice(),
+            &mut output,
+            Some(3),
+            &progress,
+            Some(TIMEOUT),
+        )
+        .await
+        .unwrap();
         assert_eq!(output, b"abc");
         assert_eq!(state.borrow().bytes, 3);
         assert_eq!(state.borrow().total, Some(3));
         assert!(
-            matches!(copy(b"x".as_slice(), &mut output, Some(2), &progress).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+            matches!(copy(b"x".as_slice(), &mut output, Some(2), &progress, Some(TIMEOUT)).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
         );
     }
 }
