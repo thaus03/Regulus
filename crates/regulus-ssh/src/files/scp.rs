@@ -14,8 +14,22 @@ fn command(flag: &str, path: &str) -> Result<String> {
         }
     }
     quoted.push('\'');
-    Ok(if flag == "-t" {
-        format!(r#"sh -c 'test ! -d "$1" && exec scp -t -- "$1"' sh {quoted}"#)
+    let drive_path = matches!(
+        path.as_bytes(),
+        [b'/', b'A'..=b'Z' | b'a'..=b'z', b':', b'/', ..]
+    );
+    Ok(if flag == "-t" || drive_path {
+        let normalize = if drive_path {
+            r#"case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) set -- "${1#/}";; esac; "#
+        } else {
+            ""
+        };
+        let guard = if flag == "-t" {
+            r#"test ! -d "$1" && "#
+        } else {
+            ""
+        };
+        format!(r#"sh -c '{normalize}{guard}exec scp {flag} -- "$1"' sh {quoted}"#)
     } else {
         format!("scp {flag} -- {quoted}")
     })
@@ -121,6 +135,27 @@ pub(super) async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scp_normalizes_sftp_drive_paths_only_on_windows_shells() {
+        let path = "/C:/Users/QA/a 'test'";
+        let normalize = r#"case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) set -- "${1#/}";; esac; "#;
+        let quoted = r#"'/C:/Users/QA/a '\''test'\'''"#;
+        assert_eq!(
+            command("-t", path).unwrap(),
+            format!(r#"sh -c '{normalize}test ! -d "$1" && exec scp -t -- "$1"' sh {quoted}"#),
+        );
+        assert_eq!(
+            command("-f", path).unwrap(),
+            format!(r#"sh -c '{normalize}exec scp -f -- "$1"' sh {quoted}"#),
+        );
+        assert!(command("-f", "/d:/test").unwrap().contains(normalize));
+        assert_eq!(
+            command("-f", "/c/Users/QA/file").unwrap(),
+            "scp -f -- '/c/Users/QA/file'"
+        );
+        assert_eq!(command("-f", "/CD:/file").unwrap(), "scp -f -- '/CD:/file'");
+    }
 
     #[test]
     fn scp_quotes_remote_paths_and_validates_the_record() {
