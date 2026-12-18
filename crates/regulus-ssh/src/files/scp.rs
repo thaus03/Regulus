@@ -5,11 +5,19 @@ fn command(flag: &str, path: &str) -> Result<String> {
     if path.chars().any(char::is_control) {
         return Err(Error::InvalidPath);
     }
-    let path = format!("'{}'", path.replace('\'', "'\\''"));
+    let mut quoted = String::from("'");
+    for ch in path.chars() {
+        match ch {
+            '\'' => quoted.push_str("'\\''"),
+            '\\' => quoted.push_str("'\\\\'"),
+            _ => quoted.push(ch),
+        }
+    }
+    quoted.push('\'');
     Ok(if flag == "-t" {
-        format!("set -- {path}; [ ! -d \"$1\" ] && exec scp -t -- \"$1\"")
+        format!(r#"sh -c 'test ! -d "$1" && exec scp -t -- "$1"' sh {quoted}"#)
     } else {
-        format!("scp {flag} -- {path}")
+        format!("scp {flag} -- {quoted}")
     })
 }
 
@@ -114,6 +122,10 @@ mod tests {
             "scp -f -- '/tmp/test '\\''$name'"
         );
         assert!(command("-t", "/tmp/new\nname").is_err());
+        assert_eq!(
+            command("-t", r"/tmp/test '\$name").unwrap(),
+            r#"sh -c 'test ! -d "$1" && exec scp -t -- "$1"' sh '/tmp/test '\'''\\'$name'"#
+        );
         assert_eq!(header("C0644 10 file name", "file name").unwrap(), 10);
         for line in [
             "D0644 1 file",
