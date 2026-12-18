@@ -23,12 +23,14 @@ pub struct SessionEditor {
     pub parent: Option<Uuid>,
     pub existing: Option<Uuid>,
     original_credential: Option<Uuid>,
+    original_ssh_key: bool,
     name: String,
     host: String,
     port: String,
     username: String,
     domain: String,
     key_path: String,
+    keepalive: String,
     protocol: Protocol,
     auth: Auth,
     password: Zeroizing<String>,
@@ -41,12 +43,14 @@ impl SessionEditor {
             parent,
             existing: None,
             original_credential: None,
+            original_ssh_key: false,
             name: String::new(),
             host: String::new(),
             port: "22".into(),
             username: String::new(),
             domain: String::new(),
             key_path: String::new(),
+            keepalive: regulus_core::default_ssh_keepalive().to_string(),
             protocol: Protocol::Ssh,
             auth: Auth::Password,
             password: Zeroizing::default(),
@@ -61,14 +65,18 @@ impl SessionEditor {
             editor.port = connection.port.to_string();
             editor.username = connection.username.clone().unwrap_or_default();
             match &session.target {
-                SessionTarget::Ssh(settings) => match &settings.auth {
-                    SshAuth::Password => {}
-                    SshAuth::Agent => editor.auth = Auth::Agent,
-                    SshAuth::Key { key_path } => {
-                        editor.auth = Auth::Key;
-                        editor.key_path = key_path.to_string_lossy().into_owned();
+                SessionTarget::Ssh(settings) => {
+                    editor.keepalive = settings.keepalive_seconds.to_string();
+                    match &settings.auth {
+                        SshAuth::Password => {}
+                        SshAuth::Agent => editor.auth = Auth::Agent,
+                        SshAuth::Key { key_path } => {
+                            editor.original_ssh_key = true;
+                            editor.auth = Auth::Key;
+                            editor.key_path = key_path.to_string_lossy().into_owned();
+                        }
                     }
-                },
+                }
                 SessionTarget::Rdp(settings) => {
                     editor.protocol = Protocol::Rdp;
                     editor.domain = settings.domain.clone().unwrap_or_default();
@@ -113,6 +121,7 @@ impl SessionEditor {
             if self.protocol == Protocol::Rdp {
                 text_row(ui, "Domínio", &mut self.domain);
             } else {
+                text_row(ui, "Keepalive (s, 0 desativa)", &mut self.keepalive);
                 ui.label("Autenticação");
                 egui::ComboBox::from_id_salt("auth")
                     .selected_text(match self.auth {
@@ -131,13 +140,7 @@ impl SessionEditor {
                 }
             }
             if self.accepts_password() {
-                ui.label(
-                    if self.protocol == Protocol::Ssh && self.auth == Auth::Key {
-                        "Frase secreta"
-                    } else {
-                        "Senha"
-                    },
-                );
+                ui.label("Senha");
                 ui.add_enabled_ui(!self.forget_password, |ui| {
                     let hint = if self.original_credential.is_some() {
                         "Em branco para manter"
@@ -156,7 +159,7 @@ impl SessionEditor {
     }
 
     fn accepts_password(&self) -> bool {
-        self.protocol == Protocol::Rdp || self.auth != Auth::Agent
+        self.protocol == Protocol::Rdp || self.auth == Auth::Password
     }
 
     pub fn session(&self) -> Result<Session, &'static str> {
@@ -183,6 +186,11 @@ impl SessionEditor {
         let target = match self.protocol {
             Protocol::Ssh => SessionTarget::Ssh(SshSettings {
                 connection,
+                keepalive_seconds: self
+                    .keepalive
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Informe um keepalive entre 0 e 65535 segundos.")?,
                 auth: match self.auth {
                     Auth::Password => SshAuth::Password,
                     Auth::Agent => SshAuth::Agent,
@@ -201,10 +209,15 @@ impl SessionEditor {
                 domain: optional_field(&self.domain),
             }),
         };
+        let retains_credential = if self.original_ssh_key {
+            self.protocol == Protocol::Ssh && self.auth == Auth::Key
+        } else {
+            self.accepts_password()
+        };
         Ok(Session {
             id: self.existing.unwrap_or_else(Uuid::new_v4),
             name: name.into(),
-            credential_id: if self.accepts_password() && !self.forget_password {
+            credential_id: if retains_credential && !self.forget_password {
                 self.original_credential
             } else {
                 None
@@ -228,4 +241,38 @@ fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
 fn optional_field(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renaming_legacy_ssh_key_session_keeps_its_vault_reference() {
+        let credential_id = Uuid::new_v4();
+        let session = Session {
+            id: Uuid::new_v4(),
+            name: "Original".into(),
+            credential_id: Some(credential_id),
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "example.test".into(),
+                    port: 22,
+                    username: None,
+                },
+                auth: SshAuth::Key {
+                    key_path: "id".into(),
+                },
+                keepalive_seconds: 30,
+            }),
+        };
+        let mut editor = SessionEditor::new(None, Some(&session));
+        editor.name = "Renomeada".into();
+        assert_eq!(editor.session().unwrap().credential_id, Some(credential_id));
+        assert!(editor.password().is_none());
+        editor.auth = Auth::Agent;
+        assert_eq!(editor.session().unwrap().credential_id, None);
+        editor.auth = Auth::Password;
+        assert_eq!(editor.session().unwrap().credential_id, None);
+    }
 }

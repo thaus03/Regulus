@@ -8,6 +8,8 @@ mod editor;
 mod instance;
 mod secret_input;
 mod sessions;
+mod ssh_tabs;
+mod terminal;
 mod vault_dialog;
 
 use eframe::egui;

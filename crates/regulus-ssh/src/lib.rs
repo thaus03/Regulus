@@ -1,32 +1,630 @@
-use regulus_core::ConnectionSettings;
+mod known_hosts;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+use std::{
+    io,
+    net::{Shutdown, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
+
+pub use known_hosts::KnownHosts;
+use known_hosts::{Verdict, host_token};
+use regulus_core::{SshAuth, SshSettings};
+use russh::{
+    Channel, ChannelMsg, Disconnect, client,
+    keys::{
+        self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
+        agent::client::{AgentClient, AgentStream},
+    },
+};
+use tokio::{
+    runtime::Runtime,
+    sync::{mpsc, oneshot, watch},
+    task::JoinHandle,
+};
+use zeroize::Zeroizing;
+
+#[derive(Debug, thiserror::Error)]
 pub enum SshError {
-    #[error("o backend SSH ainda não foi implementado")]
-    Unavailable,
+    #[error("Informe o usuário da sessão SSH.")]
+    MissingUser,
+    #[error("O nome do servidor SSH é inválido.")]
+    InvalidHost,
+    #[error("A sessão SSH não tem uma senha disponível no cofre.")]
+    MissingPassword,
+    #[error("O servidor recusou a autenticação SSH.")]
+    Authentication,
+    #[error("Tempo limite durante o handshake SSH.")]
+    HandshakeTimeout,
+    #[error("A chave do servidor {0} mudou ou foi revogada. Conexão bloqueada.")]
+    HostChanged(String),
+    #[error("A chave do servidor não foi aceita ou a conexão foi cancelada.")]
+    Cancelled,
+    #[error("O servidor recusou a abertura do terminal ({0}).")]
+    Terminal(&'static str),
+    #[error("Falha no SSH: {0}")]
+    Ssh(#[from] russh::Error),
+    #[error("Falha na chave ou agente SSH: {0}")]
+    Key(#[from] keys::Error),
+    #[error("Falha na autenticação pelo agente SSH: {0}")]
+    Agent(#[from] russh::AgentAuthError),
+    #[error("Certificados de host SSH ainda não são suportados. Conexão bloqueada.")]
+    HostCertificate,
+    #[error("Falha de E/S no SSH: {0}")]
+    Io(#[from] io::Error),
 }
 
-#[derive(Debug, Default)]
-pub struct SshClient;
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Size {
+    pub cols: u32,
+    pub rows: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl Default for Size {
+    fn default() -> Self {
+        Self {
+            cols: 80,
+            rows: 24,
+            width: 0,
+            height: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub enum Trust {
+    Reject,
+    Once,
+    Always,
+}
+
+pub enum Event {
+    VerifyHost {
+        host: String,
+        fingerprint: String,
+        reply: oneshot::Sender<Trust>,
+    },
+    Passphrase(oneshot::Sender<Option<Zeroizing<String>>>),
+    Connected,
+    Output(Vec<u8>),
+    Closed(Result<Option<u32>, SshError>),
+}
+
+#[derive(Clone)]
+struct Events {
+    sender: mpsc::Sender<Event>,
+    wake: Arc<dyn Fn() + Send + Sync>,
+}
+
+impl Events {
+    async fn send(&self, event: Event) -> Result<(), SshError> {
+        self.sender
+            .send(event)
+            .await
+            .map_err(|_| SshError::Cancelled)?;
+        (self.wake)();
+        Ok(())
+    }
+}
+
+pub struct SshClient(Runtime);
 
 impl SshClient {
-    pub fn connect(&self, _settings: &ConnectionSettings) -> Result<(), SshError> {
-        Err(SshError::Unavailable)
+    pub fn new() -> io::Result<Self> {
+        tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .map(Self)
     }
+
+    pub fn connect(
+        &self,
+        settings: SshSettings,
+        password: Option<Zeroizing<String>>,
+        known_hosts: KnownHosts,
+        size: Size,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Connection {
+        let (output, events) = mpsc::channel(64);
+        let (input, commands) = mpsc::channel(64);
+        let (resize, sizes) = watch::channel(size);
+        let events_out = Events {
+            sender: output,
+            wake: Arc::new(wake),
+        };
+        let task = self.0.spawn(async move {
+            let result = run(
+                settings,
+                password,
+                known_hosts,
+                &events_out,
+                commands,
+                sizes,
+            )
+            .await;
+            let _ = events_out.send(Event::Closed(result)).await;
+        });
+        Connection {
+            events,
+            input,
+            resize,
+            task,
+        }
+    }
+}
+
+pub struct Connection {
+    pub events: mpsc::Receiver<Event>,
+    input: mpsc::Sender<Vec<u8>>,
+    resize: watch::Sender<Size>,
+    task: JoinHandle<()>,
+}
+
+impl Connection {
+    pub fn input(&self, data: Vec<u8>) -> bool {
+        self.input.try_send(data).is_ok()
+    }
+
+    pub fn resize(&self, size: Size) {
+        self.resize.send_if_modified(|old| {
+            if *old == size {
+                return false;
+            }
+            *old = size;
+            true
+        });
+    }
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+struct Handler {
+    host: String,
+    paths: KnownHosts,
+    events: Events,
+    awaiting_trust: watch::Sender<bool>,
+}
+
+impl client::Handler for Handler {
+    type Error = SshError;
+
+    async fn check_server_key(
+        &mut self,
+        key: &PublicKeyOrCertificate,
+    ) -> Result<bool, Self::Error> {
+        let PublicKeyOrCertificate::PublicKey { key, .. } = key else {
+            return Err(SshError::HostCertificate);
+        };
+        match self.paths.check(&self.host, key)? {
+            Verdict::Trusted => return Ok(true),
+            Verdict::Changed => return Err(SshError::HostChanged(self.host.clone())),
+            Verdict::Unknown => {}
+        }
+        let (reply, answer) = oneshot::channel();
+        self.awaiting_trust.send_replace(true);
+        self.events
+            .send(Event::VerifyHost {
+                host: self.host.clone(),
+                fingerprint: key.fingerprint(HashAlg::Sha256).to_string(),
+                reply,
+            })
+            .await?;
+        let decision = answer.await.unwrap_or(Trust::Reject);
+        self.awaiting_trust.send_replace(false);
+        match decision {
+            Trust::Reject => Err(SshError::Cancelled),
+            Trust::Once => match self.paths.check(&self.host, key)? {
+                Verdict::Changed => Err(SshError::HostChanged(self.host.clone())),
+                _ => Ok(true),
+            },
+            Trust::Always => match self.paths.save(&self.host, key)? {
+                Verdict::Changed => Err(SshError::HostChanged(self.host.clone())),
+                _ => Ok(true),
+            },
+        }
+    }
+}
+
+struct PendingHandshake(Option<TcpStream>);
+
+impl Drop for PendingHandshake {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.0 {
+            // russh starts its session task before it returns a handle to it.
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
+async fn timed_handshake(
+    stream: tokio::net::TcpStream,
+    config: client::Config,
+    handler: Handler,
+    mut awaiting_trust: watch::Receiver<bool>,
+    limit: Duration,
+) -> Result<client::Handle<Handler>, SshError> {
+    let socket = stream.into_std()?;
+    let mut pending = PendingHandshake(Some(socket.try_clone()?));
+    let stream = tokio::net::TcpStream::from_std(socket)?;
+    let handshake = client::connect_stream(Arc::new(config), stream, handler);
+    tokio::pin!(handshake);
+    let result = loop {
+        let waiting = *awaiting_trust.borrow_and_update();
+        tokio::select! {
+            biased;
+            result = &mut handshake => break result,
+            updated = awaiting_trust.changed() => {
+                if updated.is_err() {
+                    break handshake.await;
+                }
+            }
+            () = tokio::time::sleep(limit), if !waiting => return Err(SshError::HandshakeTimeout),
+        }
+    };
+    if result.is_ok() {
+        pending.0 = None;
+    }
+    result
+}
+
+fn credentials(settings: &SshSettings, password: Option<&str>) -> Result<(), SshError> {
+    if settings
+        .connection
+        .username
+        .as_deref()
+        .is_none_or(str::is_empty)
+    {
+        return Err(SshError::MissingUser);
+    }
+    if matches!(settings.auth, SshAuth::Password) && password.is_none_or(str::is_empty) {
+        return Err(SshError::MissingPassword);
+    }
+    Ok(())
+}
+
+async fn authenticate_agent<S: AgentStream + Unpin + Send>(
+    session: &mut client::Handle<Handler>,
+    username: &str,
+    mut agent: AgentClient<S>,
+) -> Result<bool, SshError> {
+    let hash = session.best_supported_rsa_hash().await?.flatten();
+    for identity in agent.request_identities().await? {
+        if session
+            .authenticate_publickey_with(
+                username,
+                identity.public_key().into_owned(),
+                hash,
+                &mut agent,
+            )
+            .await?
+            .success()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+async fn authenticate(
+    session: &mut client::Handle<Handler>,
+    username: &str,
+    auth: SshAuth,
+    password: Option<Zeroizing<String>>,
+    events: &Events,
+) -> Result<(), SshError> {
+    let accepted = match auth {
+        SshAuth::Password => {
+            let password = password.ok_or(SshError::MissingPassword)?;
+            session
+                .authenticate_password(username, password.as_str())
+                .await?
+                .success()
+        }
+        SshAuth::Key { key_path } => {
+            let key = match keys::load_secret_key(&key_path, None) {
+                Ok(key) => key,
+                Err(keys::Error::KeyIsEncrypted) => {
+                    let (reply, receiver) = oneshot::channel();
+                    events.send(Event::Passphrase(reply)).await?;
+                    let passphrase = receiver.await.ok().flatten().ok_or(SshError::Cancelled)?;
+                    keys::load_secret_key(&key_path, Some(passphrase.as_str()))?
+                }
+                Err(error) => return Err(error.into()),
+            };
+            let hash = session.best_supported_rsa_hash().await?.flatten();
+            session
+                .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+                .await?
+                .success()
+        }
+        SshAuth::Agent => {
+            #[cfg(unix)]
+            {
+                authenticate_agent(session, username, AgentClient::connect_env().await?).await?
+            }
+            #[cfg(windows)]
+            {
+                let socket = std::env::var_os("SSH_AUTH_SOCK")
+                    .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
+                match AgentClient::connect_named_pipe(socket).await {
+                    Ok(agent) => authenticate_agent(session, username, agent).await?,
+                    Err(_) => {
+                        authenticate_agent(session, username, AgentClient::connect_pageant().await?)
+                            .await?
+                    }
+                }
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                false
+            }
+        }
+    };
+    if accepted {
+        Ok(())
+    } else {
+        Err(SshError::Authentication)
+    }
+}
+
+async fn await_terminal_request(
+    channel: &mut Channel<client::Msg>,
+    description: &'static str,
+    events: &Events,
+) -> Result<(), SshError> {
+    loop {
+        match channel.wait().await {
+            Some(ChannelMsg::Success) => return Ok(()),
+            Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                events.send(Event::Output(data.to_vec())).await?;
+            }
+            Some(ChannelMsg::Failure | ChannelMsg::Close | ChannelMsg::Eof) | None => {
+                return Err(SshError::Terminal(description));
+            }
+            _ => {}
+        }
+    }
+}
+
+async fn run(
+    settings: SshSettings,
+    password: Option<Zeroizing<String>>,
+    paths: KnownHosts,
+    events: &Events,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    mut sizes: watch::Receiver<Size>,
+) -> Result<Option<u32>, SshError> {
+    credentials(&settings, password.as_ref().map(|value| value.as_str()))?;
+    let address = settings.connection;
+    let host = host_token(&address.host, address.port)?;
+    let mut config = client::Config {
+        keepalive_interval: (settings.keepalive_seconds != 0)
+            .then(|| Duration::from_secs(u64::from(settings.keepalive_seconds))),
+        ..Default::default()
+    };
+    paths.prioritize(&host, &mut config.preferred)?;
+    let stream = tokio::time::timeout(
+        Duration::from_secs(15),
+        tokio::net::TcpStream::connect((address.host.as_str(), address.port)),
+    )
+    .await
+    .map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::TimedOut,
+            "Tempo limite para conectar ao servidor SSH.",
+        )
+    })??;
+    let (awaiting_trust, trust_state) = watch::channel(false);
+    let handler = Handler {
+        host,
+        paths,
+        events: events.clone(),
+        awaiting_trust,
+    };
+    let mut session = timed_handshake(
+        stream,
+        config,
+        handler,
+        trust_state,
+        Duration::from_secs(15),
+    )
+    .await?;
+    authenticate(
+        &mut session,
+        &address.username.ok_or(SshError::MissingUser)?,
+        settings.auth,
+        password,
+        events,
+    )
+    .await?;
+
+    let mut channel = session.channel_open_session().await?;
+    let size = *sizes.borrow_and_update();
+    channel
+        .request_pty(
+            true,
+            "xterm-256color",
+            size.cols,
+            size.rows,
+            size.width,
+            size.height,
+            &[],
+        )
+        .await?;
+    await_terminal_request(&mut channel, "PTY", events).await?;
+    channel.request_shell(true).await?;
+    await_terminal_request(&mut channel, "shell", events).await?;
+    events.send(Event::Connected).await?;
+    let mut exit = None;
+    let (mut read, write) = channel.split();
+    let receiver = async {
+        loop {
+            match read.wait().await {
+                Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
+                    events.send(Event::Output(data.to_vec())).await?;
+                }
+                Some(ChannelMsg::ExitStatus { exit_status }) => exit = Some(exit_status),
+                Some(ChannelMsg::Close) | None => return Ok(exit),
+                _ => {}
+            }
+        }
+    };
+    let sender = async {
+        loop {
+            tokio::select! {
+                data = input.recv() => match data {
+                    Some(data) => write.data_bytes(data).await?,
+                    None => return Ok(None),
+                },
+                size = sizes.changed() => {
+                    if size.is_err() { return Ok(None); }
+                    let size = *sizes.borrow_and_update();
+                    write.window_change(size.cols, size.rows, size.width, size.height).await?;
+                }
+            }
+        }
+    };
+    let result = tokio::select! { result = receiver => result, result = sender => result };
+    let _ = session
+        .disconnect(Disconnect::ByApplication, "", "en")
+        .await;
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regulus_core::ConnectionSettings;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     #[test]
-    fn connect_reports_unavailable() {
-        let settings = ConnectionSettings {
-            host: "ssh.example.test".into(),
-            port: 22,
-            username: None,
-        };
+    fn timeout_after_banner_closes_the_peer_socket() {
+        let client = SshClient::new().unwrap();
+        client.0.block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(b"SSH-2.0-silent-kex\r\n").await.unwrap();
 
-        assert_eq!(SshClient.connect(&settings), Err(SshError::Unavailable));
+            let dir = tempfile::tempdir().unwrap();
+            let (sender, _events) = mpsc::channel(1);
+            let (awaiting_trust, trust_state) = watch::channel(false);
+            let handler = Handler {
+                host: "localhost".into(),
+                paths: KnownHosts {
+                    openssh: None,
+                    regulus: dir.path().join("known_hosts"),
+                },
+                events: Events {
+                    sender,
+                    wake: Arc::new(|| {}),
+                },
+                awaiting_trust,
+            };
+            let result = timed_handshake(
+                tcp,
+                client::Config::default(),
+                handler,
+                trust_state,
+                Duration::from_millis(100),
+            )
+            .await;
+            assert!(matches!(result, Err(SshError::HandshakeTimeout)));
+
+            let mut bytes = Vec::new();
+            let closure =
+                tokio::time::timeout(Duration::from_millis(500), peer.read_to_end(&mut bytes))
+                    .await;
+            let banner_end = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("client banner");
+            assert!(
+                bytes.len() > banner_end + 1,
+                "client began binary key exchange"
+            );
+            match closure {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("peer socket remained open after timeout: {other:?}"),
+            }
+        });
+    }
+
+    #[test]
+    fn tcp_listener_that_never_sends_ssh_banner_times_out() {
+        let client = SshClient::new().unwrap();
+        client.0.block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (_silent_peer, _) = listener.accept().await.unwrap();
+            let dir = tempfile::tempdir().unwrap();
+            let (sender, _events) = mpsc::channel(1);
+            let (awaiting_trust, trust_state) = watch::channel(false);
+            let handler = Handler {
+                host: "localhost".into(),
+                paths: KnownHosts {
+                    openssh: None,
+                    regulus: dir.path().join("known_hosts"),
+                },
+                events: Events {
+                    sender,
+                    wake: Arc::new(|| {}),
+                },
+                awaiting_trust,
+            };
+            let result = timed_handshake(
+                tcp,
+                client::Config::default(),
+                handler,
+                trust_state,
+                Duration::from_millis(50),
+            )
+            .await;
+            assert!(matches!(result, Err(SshError::HandshakeTimeout)));
+        });
+    }
+
+    #[test]
+    fn authentication_requires_username_and_only_password_mode_requires_vault_secret() {
+        let mut settings = SshSettings {
+            connection: ConnectionSettings {
+                host: "localhost".into(),
+                port: 22,
+                username: None,
+            },
+            auth: SshAuth::Password,
+            keepalive_seconds: 30,
+        };
+        assert!(matches!(
+            credentials(&settings, None),
+            Err(SshError::MissingUser)
+        ));
+        settings.connection.username = Some("tester".into());
+        assert!(matches!(
+            credentials(&settings, None),
+            Err(SshError::MissingPassword)
+        ));
+        assert!(credentials(&settings, Some("test-password")).is_ok());
+        settings.auth = SshAuth::Key {
+            key_path: "id_ed25519".into(),
+        };
+        assert!(credentials(&settings, None).is_ok());
+        settings.auth = SshAuth::Agent;
+        assert!(credentials(&settings, None).is_ok());
     }
 }

@@ -4,13 +4,14 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Config, Entry, Folder, Uuid};
+use regulus_core::{Config, Entry, Folder, SessionTarget, Uuid};
 use regulus_vault::Vault;
 
 use crate::{
     editor::SessionEditor,
     instance::Activation,
     sessions::{self, TreeAction},
+    ssh_tabs::SshTabs,
     vault_dialog::VaultDialog,
 };
 
@@ -26,6 +27,7 @@ pub struct RegulusApp {
     selected: Option<Uuid>,
     search: String,
     activation: Option<Activation>,
+    ssh: SshTabs,
 }
 
 enum Dialog {
@@ -102,11 +104,11 @@ impl RegulusApp {
             });
 
         if let Some(action) = action {
-            self.tree_action(action);
+            self.tree_action(ctx, action);
         }
     }
 
-    fn tree_action(&mut self, action: TreeAction) {
+    fn tree_action(&mut self, ctx: &egui::Context, action: TreeAction) {
         match action {
             TreeAction::AddSession(parent) => {
                 self.dialog = Some(Dialog::Session(Box::new(SessionEditor::new(parent, None))));
@@ -119,6 +121,10 @@ impl RegulusApp {
                 });
             }
             TreeAction::Select(id) => self.selected = Some(id),
+            TreeAction::Connect(id) => {
+                self.selected = Some(id);
+                self.connect(ctx, id);
+            }
             TreeAction::Edit(id) => {
                 let Some((parent, entry)) = sessions::locate(&self.config.entries, id, None) else {
                     return;
@@ -333,9 +339,18 @@ impl RegulusApp {
         Ok(())
     }
 
+    fn connect(&mut self, ctx: &egui::Context, id: Uuid) {
+        if let Some((_, Entry::Session(session))) = sessions::locate(&self.config.entries, id, None)
+            && matches!(session.target, SessionTarget::Ssh(_))
+            && let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
+        {
+            self.ssh
+                .open(ctx, session.clone(), self.vault.as_ref(), dir);
+        }
+    }
+
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.strong("Início");
             if let Some(vault) = &mut self.vault {
                 ui.menu_button("Cofre", |ui| {
                     if vault.is_unlocked() {
@@ -364,9 +379,19 @@ impl RegulusApp {
                 });
             }
         });
+        self.ssh.tabs(ui);
         ui.separator();
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if self.ssh.workspace(
+            ui,
+            &self.config.entries,
+            self.vault.as_ref(),
+            self.config_path.as_deref().and_then(Path::parent),
+            self.dialog.is_some() || self.vault_dialog.is_some(),
+        ) {
+            return;
         }
         if let Some((_, Entry::Session(session))) = self
             .selected
@@ -375,7 +400,15 @@ impl RegulusApp {
             let connection = session.target.connection();
             ui.heading(&session.name);
             ui.label(format!("{}:{}", connection.host, connection.port));
-            ui.add_enabled(false, egui::Button::new("Conectar"));
+            if ui
+                .add_enabled(
+                    matches!(session.target, SessionTarget::Ssh(_)),
+                    egui::Button::new("Conectar"),
+                )
+                .clicked()
+            {
+                self.connect(ui.ctx(), session.id);
+            }
         } else {
             ui.centered_and_justified(|ui| ui.label("Nenhuma sessão aberta."));
         }
@@ -387,6 +420,7 @@ impl eframe::App for RegulusApp {
         if let Some(activation) = &mut self.activation {
             activation.update(ctx);
         }
+        self.ssh.poll(ctx);
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 
@@ -398,6 +432,9 @@ impl eframe::App for RegulusApp {
             }
         } else {
             self.show_dialog(ctx);
+        }
+        if self.vault_dialog.is_none() && self.dialog.is_none() {
+            self.ssh.prompt(ctx);
         }
     }
 }

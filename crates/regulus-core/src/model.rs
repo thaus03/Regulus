@@ -62,6 +62,12 @@ pub struct SshSettings {
     #[serde(flatten)]
     pub connection: ConnectionSettings,
     pub auth: SshAuth,
+    #[serde(default = "default_ssh_keepalive")]
+    pub keepalive_seconds: u16,
+}
+
+pub const fn default_ssh_keepalive() -> u16 {
+    30
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

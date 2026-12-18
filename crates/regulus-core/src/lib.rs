@@ -34,6 +34,7 @@ mod tests {
                             auth: SshAuth::Key {
                                 key_path: "/home/example/.ssh/id_ed25519".into(),
                             },
+                            keepalive_seconds: 45,
                         }),
                     }),
                     Entry::Folder(Folder {

@@ -1,0 +1,415 @@
+use std::{
+    env,
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use eframe::egui;
+use regulus_core::{Entry, Session, SessionTarget, SshAuth, Uuid};
+use regulus_ssh::{Connection, Event, KnownHosts, SshClient, Trust};
+use regulus_vault::Vault;
+use tokio::sync::{mpsc::error::TryRecvError, oneshot};
+use zeroize::Zeroizing;
+
+use crate::{secret_input::password_field, sessions, terminal::Terminal};
+
+#[derive(Default)]
+pub struct SshTabs {
+    tabs: Vec<Tab>,
+    active: Option<Uuid>,
+    focus: bool,
+    client: Option<SshClient>,
+}
+
+struct Tab {
+    id: Uuid,
+    session: Session,
+    connection: Option<Connection>,
+    terminal: Terminal,
+    status: Status,
+    prompt: Option<Prompt>,
+    input_busy: Option<Instant>,
+}
+
+enum Status {
+    Connecting,
+    Connected,
+    Closed(String),
+}
+
+impl Status {
+    fn label(&self) -> &'static str {
+        match self {
+            Self::Connecting => "Conectando",
+            Self::Connected => "Conectado",
+            Self::Closed(_) => "Desconectado",
+        }
+    }
+}
+
+enum Prompt {
+    Host {
+        host: String,
+        fingerprint: String,
+        reply: oneshot::Sender<Trust>,
+    },
+    Passphrase {
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+        secret: Zeroizing<String>,
+    },
+}
+
+impl Tab {
+    fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
+        match sessions::locate(entries, self.session.id, None) {
+            Some((_, Entry::Session(session)))
+                if matches!(session.target, SessionTarget::Ssh(_)) =>
+            {
+                self.session = session.clone();
+                Ok(())
+            }
+            _ => Err("A sessão SSH não está mais disponível.".into()),
+        }
+    }
+
+    fn ready(&mut self, ctx: &egui::Context) {
+        let Some(connection) = &mut self.connection else {
+            return;
+        };
+        for _ in 0..64 {
+            match connection.events.try_recv() {
+                Ok(Event::Connected) => self.status = Status::Connected,
+                Ok(Event::Output(data)) => {
+                    for reply in self.terminal.advance(&data) {
+                        if !connection.input(reply) {
+                            self.input_busy = Some(Instant::now());
+                        }
+                    }
+                }
+                Ok(Event::VerifyHost {
+                    host,
+                    fingerprint,
+                    reply,
+                }) => {
+                    self.prompt = Some(Prompt::Host {
+                        host,
+                        fingerprint,
+                        reply,
+                    });
+                }
+                Ok(Event::Passphrase(reply)) => {
+                    self.prompt = Some(Prompt::Passphrase {
+                        reply,
+                        secret: Zeroizing::default(),
+                    });
+                }
+                Ok(Event::Closed(result)) => {
+                    self.status = Status::Closed(match result {
+                        Ok(Some(code)) => format!("O shell remoto encerrou (código {code})."),
+                        Ok(None) => "A conexão foi encerrada.".into(),
+                        Err(error) => error.to_string(),
+                    });
+                    self.connection = None;
+                    self.prompt = None;
+                    return;
+                }
+                Err(TryRecvError::Empty) => return,
+                Err(TryRecvError::Disconnected) => {
+                    self.status = Status::Closed("A conexão foi encerrada.".into());
+                    self.connection = None;
+                    self.prompt = None;
+                    return;
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        client: &SshClient,
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) -> Result<(), String> {
+        let SessionTarget::Ssh(settings) = &self.session.target else {
+            return Err("A sessão não usa SSH.".into());
+        };
+        let password = if matches!(settings.auth, SshAuth::Password) {
+            let id = self
+                .session
+                .credential_id
+                .ok_or("Salve uma senha no cofre para esta sessão.")?;
+            let vault = vault
+                .filter(|vault| vault.is_unlocked())
+                .ok_or("Desbloqueie o cofre para usar a senha da sessão.")?;
+            let password = vault
+                .get_password(id)
+                .map_err(|error| error.to_string())?
+                .ok_or("A senha da sessão não foi encontrada no cofre.")?;
+            Some(Zeroizing::new(password.to_owned()))
+        } else {
+            None
+        };
+        let known_hosts = KnownHosts {
+            openssh: env::home_dir().map(|path| path.join(".ssh").join("known_hosts")),
+            regulus: dir.join("known_hosts"),
+        };
+        let ctx = ctx.clone();
+        let size = self.terminal.size;
+        self.terminal = Terminal::default();
+        self.connection =
+            Some(
+                client.connect(settings.clone(), password, known_hosts, size, move || {
+                    ctx.request_repaint()
+                }),
+            );
+        self.status = Status::Connecting;
+        self.input_busy = None;
+        Ok(())
+    }
+
+    fn show(&mut self, ui: &mut egui::Ui, focus: bool, allow_input: bool) -> bool {
+        let mut reconnect = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.strong(self.status.label());
+            if let Status::Closed(message) = &self.status {
+                ui.label(message);
+                reconnect = ui.button("Reconectar").clicked();
+            }
+            if let Some(since) = self.input_busy
+                && since.elapsed() < Duration::from_secs(4)
+            {
+                ui.colored_label(
+                    ui.visuals().error_fg_color,
+                    "Envio congestionado: parte da entrada não foi enviada.",
+                );
+                ui.ctx()
+                    .request_repaint_after(Duration::from_secs(4).saturating_sub(since.elapsed()));
+            }
+        });
+        let enabled = matches!(self.status, Status::Connected) && allow_input;
+        let output = self.terminal.show(ui, focus && allow_input, enabled);
+        if let Some(connection) = &self.connection {
+            connection.resize(self.terminal.size);
+            for data in output {
+                if !connection.input(data) {
+                    self.input_busy = Some(Instant::now());
+                    ui.ctx().request_repaint();
+                    break;
+                }
+            }
+        }
+        reconnect
+    }
+}
+
+impl SshTabs {
+    fn start_tab(&mut self, ctx: &egui::Context, id: Uuid, vault: Option<&Vault>, dir: &Path) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let result = (|| {
+            if self.client.is_none() {
+                self.client = Some(SshClient::new().map_err(|error| error.to_string())?);
+            }
+            tab.start(ctx, self.client.as_ref().unwrap(), vault, dir)
+        })();
+        if let Err(error) = result {
+            tab.status = Status::Closed(error);
+        }
+        self.focus = true;
+    }
+
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        session: Session,
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) {
+        let id = Uuid::new_v4();
+        self.tabs.push(Tab {
+            id,
+            session,
+            connection: None,
+            terminal: Terminal::default(),
+            status: Status::Connecting,
+            prompt: None,
+            input_busy: None,
+        });
+        self.active = Some(id);
+        self.start_tab(ctx, id, vault, dir);
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        for tab in &mut self.tabs {
+            tab.ready(ctx);
+        }
+    }
+
+    pub fn tabs(&mut self, ui: &mut egui::Ui) {
+        let mut close = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("ssh-tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    if ui
+                        .selectable_label(self.active.is_none(), "Início")
+                        .clicked()
+                    {
+                        self.active = None;
+                    }
+                    for tab in &self.tabs {
+                        ui.push_id(tab.id, |ui| {
+                            let label = format!("{} · {}", tab.session.name, tab.status.label());
+                            if ui
+                                .selectable_label(self.active == Some(tab.id), label)
+                                .clicked()
+                            {
+                                self.active = Some(tab.id);
+                                self.focus = true;
+                            }
+                            if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
+                                close = Some(tab.id);
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(id) = close
+            && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
+        {
+            self.tabs.remove(index);
+            if self.active == Some(id) {
+                self.active = self
+                    .tabs
+                    .get(index)
+                    .or_else(|| self.tabs.last())
+                    .map(|tab| tab.id);
+                self.focus = true;
+            }
+        }
+    }
+
+    pub fn workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+        blocked: bool,
+    ) -> bool {
+        let Some(id) = self.active else { return false };
+        let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.prompt.is_some());
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            let focus = self.focus && allow_input;
+            self.focus &= !allow_input;
+            if ui.push_id(id, |ui| tab.show(ui, focus, allow_input)).inner
+                && let Some(dir) = dir
+            {
+                match tab.refresh_session(entries) {
+                    Ok(()) => self.start_tab(ui.ctx(), id, vault, dir),
+                    Err(error) => tab.status = Status::Closed(error),
+                }
+            }
+        }
+        true
+    }
+
+    pub fn prompt(&mut self, ctx: &egui::Context) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.prompt.is_some()) else {
+            return;
+        };
+        let Some(mut prompt) = tab.prompt.take() else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new(("ssh-prompt", tab.id))).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            match &mut prompt {
+                Prompt::Host { host, fingerprint, .. } => {
+                    ui.heading("Chave de servidor SSH desconhecida");
+                    ui.label(format!("Sessão: {} • {host}", tab.session.name));
+                    ui.monospace(fingerprint.as_str());
+                    ui.label("Confirme a impressão digital com o administrador do servidor antes de aceitar.");
+                    let mut decision = None;
+                    ui.horizontal_wrapped(|ui| {
+                        for (label, action) in [("Cancelar", Trust::Reject), ("Aceitar uma vez", Trust::Once), ("Aceitar sempre", Trust::Always)] {
+                            if ui.button(label).clicked() { decision = Some(action); }
+                        }
+                    });
+                    decision
+                }
+                Prompt::Passphrase { secret, .. } => {
+                    ui.heading("Frase secreta da chave SSH");
+                    ui.label(&tab.session.name);
+                    password_field(ui, secret, "Não será gravada");
+                    let mut decision = None;
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancelar").clicked() {
+                            decision = Some(Trust::Reject);
+                        }
+                        if ui.button("Desbloquear chave").clicked() {
+                            decision = Some(Trust::Once);
+                        }
+                    });
+                    decision
+                }
+            }
+        });
+        if let Some(decision) = modal
+            .inner
+            .or_else(|| modal.should_close().then_some(Trust::Reject))
+        {
+            match prompt {
+                Prompt::Host { reply, .. } => {
+                    let _ = reply.send(decision);
+                }
+                Prompt::Passphrase { reply, secret } => {
+                    let _ = reply.send((!matches!(decision, Trust::Reject)).then_some(secret));
+                }
+            }
+            self.focus = self.active == Some(tab.id) || self.focus;
+        } else {
+            tab.prompt = Some(prompt);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regulus_core::{ConnectionSettings, SshSettings};
+
+    #[test]
+    fn reconnect_refreshes_credential_and_does_not_use_a_deleted_session() {
+        let mut saved = Session {
+            id: Uuid::new_v4(),
+            name: "SSH".into(),
+            credential_id: Some(Uuid::new_v4()),
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "example.test".into(),
+                    port: 22,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Password,
+                keepalive_seconds: 30,
+            }),
+        };
+        let mut tab = Tab {
+            id: Uuid::new_v4(),
+            session: saved.clone(),
+            connection: None,
+            terminal: Terminal::default(),
+            status: Status::Closed("Offline".into()),
+            prompt: None,
+            input_busy: None,
+        };
+        saved.credential_id = Some(Uuid::new_v4());
+        tab.refresh_session(&[Entry::Session(saved.clone())])
+            .unwrap();
+        assert_eq!(tab.session.credential_id, saved.credential_id);
+        assert!(tab.refresh_session(&[]).is_err());
+    }
+}
