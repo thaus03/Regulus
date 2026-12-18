@@ -1,6 +1,11 @@
 mod known_hosts;
 
-use std::{io, sync::Arc, time::Duration};
+use std::{
+    io,
+    net::{Shutdown, TcpStream},
+    sync::Arc,
+    time::Duration,
+};
 
 pub use known_hosts::KnownHosts;
 use known_hosts::{Verdict, host_token};
@@ -226,6 +231,17 @@ impl client::Handler for Handler {
     }
 }
 
+struct PendingHandshake(Option<TcpStream>);
+
+impl Drop for PendingHandshake {
+    fn drop(&mut self) {
+        if let Some(socket) = &self.0 {
+            // russh starts its session task before it returns a handle to it.
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+    }
+}
+
 async fn timed_handshake(
     stream: tokio::net::TcpStream,
     config: client::Config,
@@ -233,21 +249,28 @@ async fn timed_handshake(
     mut awaiting_trust: watch::Receiver<bool>,
     limit: Duration,
 ) -> Result<client::Handle<Handler>, SshError> {
+    let socket = stream.into_std()?;
+    let mut pending = PendingHandshake(Some(socket.try_clone()?));
+    let stream = tokio::net::TcpStream::from_std(socket)?;
     let handshake = client::connect_stream(Arc::new(config), stream, handler);
     tokio::pin!(handshake);
-    loop {
+    let result = loop {
         let waiting = *awaiting_trust.borrow_and_update();
         tokio::select! {
             biased;
-            result = &mut handshake => return result,
+            result = &mut handshake => break result,
             updated = awaiting_trust.changed() => {
                 if updated.is_err() {
-                    return handshake.await;
+                    break handshake.await;
                 }
             }
             () = tokio::time::sleep(limit), if !waiting => return Err(SshError::HandshakeTimeout),
         }
+    };
+    if result.is_ok() {
+        pending.0 = None;
     }
+    result
 }
 
 fn credentials(settings: &SshSettings, password: Option<&str>) -> Result<(), SshError> {
@@ -478,6 +501,65 @@ async fn run(
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn timeout_after_banner_closes_the_peer_socket() {
+        let client = SshClient::new().unwrap();
+        client.0.block_on(async {
+            let listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+                .await
+                .unwrap();
+            let tcp = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+                .await
+                .unwrap();
+            let (mut peer, _) = listener.accept().await.unwrap();
+            peer.write_all(b"SSH-2.0-silent-kex\r\n").await.unwrap();
+
+            let dir = tempfile::tempdir().unwrap();
+            let (sender, _events) = mpsc::channel(1);
+            let (awaiting_trust, trust_state) = watch::channel(false);
+            let handler = Handler {
+                host: "localhost".into(),
+                paths: KnownHosts {
+                    openssh: None,
+                    regulus: dir.path().join("known_hosts"),
+                },
+                events: Events {
+                    sender,
+                    wake: Arc::new(|| {}),
+                },
+                awaiting_trust,
+            };
+            let result = timed_handshake(
+                tcp,
+                client::Config::default(),
+                handler,
+                trust_state,
+                Duration::from_millis(100),
+            )
+            .await;
+            assert!(matches!(result, Err(SshError::HandshakeTimeout)));
+
+            let mut bytes = Vec::new();
+            let closure =
+                tokio::time::timeout(Duration::from_millis(500), peer.read_to_end(&mut bytes))
+                    .await;
+            let banner_end = bytes
+                .iter()
+                .position(|&b| b == b'\n')
+                .expect("client banner");
+            assert!(
+                bytes.len() > banner_end + 1,
+                "client began binary key exchange"
+            );
+            match closure {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) if error.kind() == io::ErrorKind::ConnectionReset => {}
+                other => panic!("peer socket remained open after timeout: {other:?}"),
+            }
+        });
+    }
 
     #[test]
     fn tcp_listener_that_never_sends_ssh_banner_times_out() {
