@@ -5,7 +5,12 @@ fn command(flag: &str, path: &str) -> Result<String> {
     if path.chars().any(char::is_control) {
         return Err(Error::InvalidPath);
     }
-    Ok(format!("scp {flag} -- '{}'", path.replace('\'', "'\\''")))
+    let path = format!("'{}'", path.replace('\'', "'\\''"));
+    Ok(if flag == "-t" {
+        format!("set -- {path}; [ ! -d \"$1\" ] && exec scp -t -- \"$1\"")
+    } else {
+        format!("scp {flag} -- {path}")
+    })
 }
 
 fn basename(path: &str) -> Result<&str> {

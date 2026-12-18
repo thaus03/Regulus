@@ -227,6 +227,17 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
         })
         .unwrap();
     }
+    fs::create_dir(&remote).unwrap();
+    let nested = Path::new(&remote).join("arquivo '1'");
+    fs::write(&nested, b"keep this file").unwrap();
+    let nested_upload = FileCommand::Upload {
+        protocol: Protocol::Scp,
+        local: source,
+        remote: remote.clone(),
+    };
+    assert!(request(nested_upload).is_err());
+    assert_eq!(fs::read(nested).unwrap(), b"keep this file");
+    fs::remove_dir_all(remote).unwrap();
     request(FileCommand::Remove {
         path: parent.clone(),
         directory: true,
