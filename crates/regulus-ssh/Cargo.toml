@@ -1,0 +1,9 @@
+[package]
+name = "regulus-ssh"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+regulus-core.workspace = true
+thiserror.workspace = true
