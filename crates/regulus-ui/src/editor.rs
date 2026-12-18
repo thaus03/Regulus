@@ -123,17 +123,7 @@ impl SessionEditor {
             } else {
                 text_row(ui, "Keepalive (s, 0 desativa)", &mut self.keepalive);
                 ui.label("Autenticação");
-                egui::ComboBox::from_id_salt("auth")
-                    .selected_text(match self.auth {
-                        Auth::Password => "Senha",
-                        Auth::Key => "Chave",
-                        Auth::Agent => "Agente SSH",
-                    })
-                    .show_ui(ui, |ui| {
-                        ui.selectable_value(&mut self.auth, Auth::Password, "Senha");
-                        ui.selectable_value(&mut self.auth, Auth::Key, "Chave");
-                        ui.selectable_value(&mut self.auth, Auth::Agent, "Agente SSH");
-                    });
+                self.show_auth(ui);
                 ui.end_row();
                 if self.auth == Auth::Key {
                     text_row(ui, "Caminho da chave", &mut self.key_path);
@@ -156,6 +146,23 @@ impl SessionEditor {
         if self.original_credential.is_some() && self.accepts_password() {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
         }
+    }
+
+    fn show_auth(&mut self, ui: &mut egui::Ui) -> egui::Response {
+        let modal_layer = ui.layer_id();
+        egui::ComboBox::from_id_salt("auth")
+            .selected_text(match self.auth {
+                Auth::Password => "Senha",
+                Auth::Key => "Chave",
+                Auth::Agent => "Agente SSH",
+            })
+            .show_ui(ui, |ui| {
+                ui.ctx().set_sublayer(modal_layer, ui.layer_id());
+                ui.selectable_value(&mut self.auth, Auth::Password, "Senha");
+                ui.selectable_value(&mut self.auth, Auth::Key, "Chave");
+                ui.selectable_value(&mut self.auth, Auth::Agent, "Agente SSH");
+            })
+            .response
     }
 
     fn accepts_password(&self) -> bool {
@@ -246,6 +253,56 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn authentication_popup_stays_interactive_above_its_modal() {
+        let ctx = egui::Context::default();
+        let modal_id = egui::Id::new("session_action");
+        let mut editor = SessionEditor::new(None, None);
+        let mut frame = |events, raise_modal| {
+            let mut response = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let modal = egui::Modal::new(modal_id).show(ctx, |ui| editor.show_auth(ui));
+                    if raise_modal {
+                        ctx.move_to_top(modal.response.layer_id);
+                    }
+                    response = Some((modal.inner.id, modal.should_close()));
+                },
+            );
+            response.unwrap()
+        };
+        let popup_id = frame(vec![], false).0.with("popup");
+        egui::Popup::open_id(&ctx, popup_id);
+        frame(vec![], false);
+        frame(vec![], true);
+        let pos = ctx.memory(|mem| mem.area_rect(popup_id)).unwrap().center();
+        assert_eq!(ctx.layer_id_at(pos).map(|layer| layer.id), Some(popup_id));
+        for pressed in [true, false] {
+            let (_, closed) = frame(
+                vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ],
+                false,
+            );
+            assert!(!closed);
+        }
+        assert!(editor.auth == Auth::Key);
+    }
 
     #[test]
     fn renaming_legacy_ssh_key_session_keeps_its_vault_reference() {
