@@ -1,0 +1,411 @@
+use std::{collections::BTreeSet, path::PathBuf};
+
+use eframe::egui;
+use regulus_core::{Config, Entry, Folder, Uuid};
+use regulus_vault::Vault;
+
+use crate::{
+    editor::SessionEditor,
+    sessions::{self, TreeAction},
+    vault_dialog::VaultDialog,
+};
+
+#[derive(Default)]
+pub struct RegulusApp {
+    config: Config,
+    config_path: Option<PathBuf>,
+    vault: Option<Vault>,
+    vault_dialog: Option<VaultDialog>,
+    dialog: Option<Dialog>,
+    dialog_error: Option<String>,
+    error: Option<String>,
+    selected: Option<Uuid>,
+    search: String,
+}
+
+enum Dialog {
+    Session(Box<SessionEditor>),
+    Folder {
+        parent: Option<Uuid>,
+        existing: Option<Uuid>,
+        name: String,
+    },
+    Delete {
+        id: Uuid,
+        name: String,
+    },
+}
+
+impl RegulusApp {
+    pub fn load() -> Self {
+        let mut app = Self::default();
+        match regulus_core::config_dir() {
+            Ok(dir) => {
+                let path = dir.join("sessions.toml");
+                match Config::load(&path) {
+                    Ok(config) => {
+                        app.config = config;
+                        app.config_path = Some(path);
+                    }
+                    Err(error) => app.error = Some(error.to_string()),
+                }
+                app.vault = Some(Vault::new(dir.join("vault.bin")));
+                app.vault_dialog = Some(VaultDialog::default());
+            }
+            Err(error) => app.error = Some(error.to_string()),
+        }
+        app
+    }
+
+    pub(crate) fn show_sessions(&mut self, ctx: &egui::Context) {
+        let mut action = None;
+        egui::SidePanel::left("sessions")
+            .default_width(220.0)
+            .max_width(ctx.available_rect().width() * 0.4)
+            .show(ctx, |ui| {
+                ui.heading("Sessões");
+                ui.add_enabled_ui(self.config_path.is_some(), |ui| {
+                    ui.menu_button("Novo", |ui| sessions::new_menu(ui, None, &mut action));
+                });
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .desired_width(ui.available_width())
+                        .hint_text("Buscar nome ou host"),
+                );
+                ui.separator();
+
+                let query = self.search.trim().to_lowercase();
+                if self.config.entries.is_empty() {
+                    ui.label("Nenhuma sessão salva.");
+                } else if !self
+                    .config
+                    .entries
+                    .iter()
+                    .any(|entry| sessions::matches_tree(entry, &query))
+                {
+                    ui.label("Nenhum resultado.");
+                } else {
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        sessions::show_tree(
+                            ui,
+                            &self.config.entries,
+                            &query,
+                            self.selected,
+                            &mut action,
+                        );
+                    });
+                }
+            });
+
+        if let Some(action) = action {
+            self.tree_action(action);
+        }
+    }
+
+    fn tree_action(&mut self, action: TreeAction) {
+        match action {
+            TreeAction::AddSession(parent) => {
+                self.dialog = Some(Dialog::Session(Box::new(SessionEditor::new(parent, None))));
+            }
+            TreeAction::AddFolder(parent) => {
+                self.dialog = Some(Dialog::Folder {
+                    parent,
+                    existing: None,
+                    name: String::new(),
+                });
+            }
+            TreeAction::Select(id) => self.selected = Some(id),
+            TreeAction::Edit(id) => {
+                let Some((parent, entry)) = sessions::locate(&self.config.entries, id, None) else {
+                    return;
+                };
+                self.dialog = Some(match entry {
+                    Entry::Session(session) => {
+                        Dialog::Session(Box::new(SessionEditor::new(parent, Some(session))))
+                    }
+                    Entry::Folder(folder) => Dialog::Folder {
+                        parent,
+                        existing: Some(id),
+                        name: folder.name.clone(),
+                    },
+                });
+            }
+            TreeAction::Duplicate(id) => {
+                let Some((parent, entry)) = sessions::locate(&self.config.entries, id, None) else {
+                    return;
+                };
+                let mut entry = entry.clone();
+                sessions::duplicate(&mut entry);
+                match &mut entry {
+                    Entry::Folder(folder) => folder.name.push_str(" (cópia)"),
+                    Entry::Session(session) => session.name.push_str(" (cópia)"),
+                }
+                let mut config = self.config.clone();
+                if let Some(siblings) = sessions::children_mut(&mut config.entries, parent) {
+                    siblings.push(entry);
+                    if let Err(error) = self.store(config) {
+                        self.error = Some(error);
+                    }
+                }
+            }
+            TreeAction::Delete(id) => {
+                if let Some((_, entry)) = sessions::locate(&self.config.entries, id, None) {
+                    let name = match entry {
+                        Entry::Folder(folder) => &folder.name,
+                        Entry::Session(session) => &session.name,
+                    };
+                    self.dialog = Some(Dialog::Delete {
+                        id,
+                        name: name.clone(),
+                    });
+                }
+            }
+        }
+    }
+
+    fn show_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut dialog) = self.dialog.take() else {
+            return;
+        };
+        let needs_vault = self
+            .vault
+            .as_ref()
+            .is_some_and(|vault| !vault.is_unlocked())
+            && !matches!(dialog, Dialog::Folder { .. });
+        let modal = egui::Modal::new(egui::Id::new("session_action")).show(ctx, |ui| {
+            ui.set_max_width(420.0);
+            let button = match &mut dialog {
+                Dialog::Session(editor) => {
+                    editor.show(ui);
+                    "Salvar"
+                }
+                Dialog::Folder { name, existing, .. } => {
+                    ui.heading(if existing.is_some() {
+                        "Editar pasta"
+                    } else {
+                        "Nova pasta"
+                    });
+                    ui.label("Nome");
+                    ui.text_edit_singleline(name);
+                    "Salvar"
+                }
+                Dialog::Delete { name, .. } => {
+                    ui.heading("Confirmar exclusão");
+                    ui.label(format!("Excluir «{name}» e todo o seu conteúdo?"));
+                    "Excluir"
+                }
+            };
+            if let Some(error) = &self.dialog_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
+            ui.separator();
+            ui.horizontal(|ui| {
+                (
+                    ui.button(button).clicked(),
+                    ui.button("Cancelar").clicked(),
+                    needs_vault && ui.button("Abrir cofre").clicked(),
+                )
+            })
+            .inner
+        });
+        if modal.inner.1 || modal.should_close() {
+            self.dialog_error = None;
+            return;
+        }
+        if modal.inner.2 {
+            self.vault_dialog = Some(VaultDialog::default());
+        }
+        if modal.inner.0 {
+            self.dialog_error = None;
+            match self.submit_dialog(&dialog) {
+                Ok(()) => return,
+                Err(error) => self.dialog_error = Some(error),
+            }
+        }
+        self.dialog = Some(dialog);
+    }
+
+    fn submit_dialog(&mut self, dialog: &Dialog) -> Result<(), String> {
+        let mut config = self.config.clone();
+        let mut new_credential = None;
+        let mut selected = self.selected;
+        match dialog {
+            Dialog::Session(editor) => {
+                let mut session = editor.session()?;
+                let siblings = session_children(&mut config, editor.parent)?;
+                if let Some(password) = editor.password() {
+                    let id = Uuid::new_v4();
+                    self.unlocked_vault()?
+                        .set_password(id, password.clone())
+                        .map_err(|error| error.to_string())?;
+                    session.credential_id = Some(id);
+                    new_credential = Some(id);
+                }
+                selected = Some(session.id);
+                update_entry(siblings, editor.existing, Entry::Session(session));
+            }
+            Dialog::Folder {
+                parent,
+                existing,
+                name,
+            } => {
+                let name = name.trim();
+                if name.is_empty() {
+                    return Err("Informe o nome da pasta.".into());
+                }
+                let siblings = session_children(&mut config, *parent)?;
+                if let Some(id) = existing {
+                    if let Some(Entry::Folder(folder)) =
+                        siblings.iter_mut().find(|entry| entry.id() == *id)
+                    {
+                        folder.name = name.into();
+                    }
+                } else {
+                    siblings.push(Entry::Folder(Folder {
+                        id: Uuid::new_v4(),
+                        name: name.into(),
+                        entries: Vec::new(),
+                    }));
+                }
+            }
+            Dialog::Delete { id, .. } => {
+                if let Some((parent, _)) = sessions::locate(&config.entries, *id, None) {
+                    session_children(&mut config, parent)?.retain(|entry| entry.id() != *id);
+                    selected = selected
+                        .filter(|id| sessions::locate(&config.entries, *id, None).is_some());
+                }
+            }
+        }
+
+        if let Err(mut error) = self.store(config) {
+            if let Some(id) = new_credential
+                && let Some(vault) = &mut self.vault
+                && let Err(cleanup) = vault.remove_password(id)
+            {
+                error.push_str(&format!(
+                    " Não foi possível limpar a nova credencial: {cleanup}"
+                ));
+            }
+            return Err(error);
+        }
+        self.selected = selected;
+        Ok(())
+    }
+
+    fn unlocked_vault(&mut self) -> Result<&mut Vault, String> {
+        self.vault
+            .as_mut()
+            .filter(|vault| vault.is_unlocked())
+            .ok_or_else(|| "Abra o cofre para alterar credenciais.".into())
+    }
+
+    fn store(&mut self, config: Config) -> Result<(), String> {
+        let mut old_ids = BTreeSet::new();
+        let mut new_ids = BTreeSet::new();
+        sessions::credentials(&self.config.entries, &mut old_ids);
+        sessions::credentials(&config.entries, &mut new_ids);
+        let mut unreferenced = old_ids.difference(&new_ids).peekable();
+        if unreferenced.peek().is_some() {
+            self.unlocked_vault()?;
+        }
+
+        config
+            .save(
+                self.config_path
+                    .as_deref()
+                    .ok_or("Configuração indisponível.")?,
+            )
+            .map_err(|error| error.to_string())?;
+        self.config = config;
+        for &id in unreferenced {
+            if let Some(vault) = &mut self.vault
+                && let Err(error) = vault.remove_password(id)
+            {
+                self.error = Some(format!(
+                    "Sessões salvas, mas não foi possível limpar uma credencial: {error}"
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal(|ui| {
+            ui.strong("Início");
+            if let Some(vault) = &mut self.vault {
+                ui.menu_button("Cofre", |ui| {
+                    if vault.is_unlocked() {
+                        if ui.button("Bloquear").clicked() {
+                            vault.lock();
+                            ui.close();
+                        }
+                        if ui.button("Trocar senha mestra…").clicked() {
+                            self.vault_dialog = Some(VaultDialog::change_password());
+                            ui.close();
+                        }
+                    } else if ui.button("Abrir…").clicked() {
+                        self.vault_dialog = Some(VaultDialog::default());
+                        ui.close();
+                    }
+                    #[cfg(all(
+                        feature = "keyring",
+                        any(target_os = "linux", target_os = "windows")
+                    ))]
+                    if ui.button("Esquecer senha lembrada").clicked() {
+                        if let Err(error) = vault.forget_master_password() {
+                            self.error = Some(error.to_string());
+                        }
+                        ui.close();
+                    }
+                });
+            }
+        });
+        ui.separator();
+        if let Some(error) = &self.error {
+            ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if let Some((_, Entry::Session(session))) = self
+            .selected
+            .and_then(|id| sessions::locate(&self.config.entries, id, None))
+        {
+            let connection = session.target.connection();
+            ui.heading(&session.name);
+            ui.label(format!("{}:{}", connection.host, connection.port));
+            ui.add_enabled(false, egui::Button::new("Conectar"));
+        } else {
+            ui.centered_and_justified(|ui| ui.label("Nenhuma sessão aberta."));
+        }
+    }
+}
+
+impl eframe::App for RegulusApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.show_sessions(ctx);
+        egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
+
+        if let Some(dialog) = &mut self.vault_dialog
+            && let Some(vault) = &mut self.vault
+        {
+            if dialog.show(ctx, vault, &mut self.error) {
+                self.vault_dialog = None;
+            }
+        } else {
+            self.show_dialog(ctx);
+        }
+    }
+}
+
+fn session_children(config: &mut Config, parent: Option<Uuid>) -> Result<&mut Vec<Entry>, String> {
+    sessions::children_mut(&mut config.entries, parent)
+        .ok_or_else(|| "A pasta não está mais disponível.".into())
+}
+
+fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry) {
+    if let Some(id) = existing {
+        if let Some(previous) = siblings.iter_mut().find(|entry| entry.id() == id) {
+            *previous = entry;
+        }
+    } else {
+        siblings.push(entry);
+    }
+}
