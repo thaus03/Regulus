@@ -5,13 +5,13 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Session, SessionTarget, SshAuth, Uuid};
+use regulus_core::{Entry, Session, SessionTarget, SshAuth, Uuid};
 use regulus_ssh::{Connection, Event, KnownHosts, SshClient, Trust};
 use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
 
-use crate::{secret_input::password_field, terminal::Terminal};
+use crate::{secret_input::password_field, sessions, terminal::Terminal};
 
 #[derive(Default)]
 pub struct SshTabs {
@@ -60,6 +60,18 @@ enum Prompt {
 }
 
 impl Tab {
+    fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
+        match sessions::locate(entries, self.session.id, None) {
+            Some((_, Entry::Session(session)))
+                if matches!(session.target, SessionTarget::Ssh(_)) =>
+            {
+                self.session = session.clone();
+                Ok(())
+            }
+            _ => Err("A sessão SSH não está mais disponível.".into()),
+        }
+    }
+
     fn ready(&mut self, ctx: &egui::Context) {
         let Some(connection) = &mut self.connection else {
             return;
@@ -283,6 +295,7 @@ impl SshTabs {
     pub fn workspace(
         &mut self,
         ui: &mut egui::Ui,
+        entries: &[Entry],
         vault: Option<&Vault>,
         dir: Option<&Path>,
         blocked: bool,
@@ -295,7 +308,10 @@ impl SshTabs {
             if ui.push_id(id, |ui| tab.show(ui, focus, allow_input)).inner
                 && let Some(dir) = dir
             {
-                self.start_tab(ui.ctx(), id, vault, dir);
+                match tab.refresh_session(entries) {
+                    Ok(()) => self.start_tab(ui.ctx(), id, vault, dir),
+                    Err(error) => tab.status = Status::Closed(error),
+                }
             }
         }
         true
@@ -357,5 +373,43 @@ impl SshTabs {
         } else {
             tab.prompt = Some(prompt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regulus_core::{ConnectionSettings, SshSettings};
+
+    #[test]
+    fn reconnect_refreshes_credential_and_does_not_use_a_deleted_session() {
+        let mut saved = Session {
+            id: Uuid::new_v4(),
+            name: "SSH".into(),
+            credential_id: Some(Uuid::new_v4()),
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "example.test".into(),
+                    port: 22,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Password,
+                keepalive_seconds: 30,
+            }),
+        };
+        let mut tab = Tab {
+            id: Uuid::new_v4(),
+            session: saved.clone(),
+            connection: None,
+            terminal: Terminal::default(),
+            status: Status::Closed("Offline".into()),
+            prompt: None,
+            input_busy: None,
+        };
+        saved.credential_id = Some(Uuid::new_v4());
+        tab.refresh_session(&[Entry::Session(saved.clone())])
+            .unwrap();
+        assert_eq!(tab.session.credential_id, saved.credential_id);
+        assert!(tab.refresh_session(&[]).is_err());
     }
 }

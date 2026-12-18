@@ -386,6 +386,7 @@ impl RegulusApp {
         }
         if self.ssh.workspace(
             ui,
+            &self.config.entries,
             self.vault.as_ref(),
             self.config_path.as_deref().and_then(Path::parent),
             self.dialog.is_some() || self.vault_dialog.is_some(),
