@@ -1,0 +1,444 @@
+mod scp;
+
+use std::{
+    io,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use russh::{Channel, ChannelMsg, client};
+use russh_sftp::{
+    client::SftpSession,
+    protocol::{FileType, OpenFlags},
+};
+use tokio::{
+    fs::File,
+    io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt},
+    sync::{mpsc, oneshot, watch},
+};
+
+use crate::Handler;
+
+const TIMEOUT: Duration = Duration::from_secs(15);
+
+type Result<T> = std::result::Result<T, Error>;
+
+#[derive(Debug, thiserror::Error)]
+pub enum Error {
+    #[error("A sessão SSH não está disponível ou está ocupada.")]
+    Unavailable,
+    #[error("Transferência cancelada.")]
+    Cancelled,
+    #[error("Caminho ou tipo de arquivo não suportado.")]
+    InvalidPath,
+    #[error("O servidor recusou ou encerrou o canal de arquivos.")]
+    Channel,
+    #[error("Tempo limite na operação de arquivos.")]
+    Timeout(#[from] tokio::time::error::Elapsed),
+    #[error("Falha de E/S: {0}")]
+    Io(#[from] io::Error),
+    #[error("Falha no SSH: {0}")]
+    Ssh(#[from] russh::Error),
+    #[error("Falha no SFTP: {0}")]
+    Sftp(#[from] russh_sftp::client::error::Error),
+    #[error("Resposta SCP inválida ou transferência recusada.")]
+    Scp,
+    #[error("{0} O arquivo remoto incompleto pode precisar de remoção manual: {1}")]
+    PartialUpload(Box<Error>, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Sftp,
+    Scp,
+}
+
+pub struct Entry {
+    pub name: String,
+    pub kind: FileType,
+    pub size: Option<u64>,
+}
+
+pub struct Directory {
+    pub path: String,
+    pub entries: Vec<Entry>,
+}
+
+pub enum Command {
+    List(String),
+    MakeDir(String),
+    Rename {
+        from: String,
+        to: String,
+    },
+    Remove {
+        path: String,
+        directory: bool,
+    },
+    Upload {
+        protocol: Protocol,
+        local: PathBuf,
+        remote: String,
+    },
+    Download {
+        protocol: Protocol,
+        remote: String,
+        local: PathBuf,
+    },
+}
+
+pub enum Response {
+    Directory(Directory),
+    Done,
+}
+
+#[derive(Clone, Copy, Default)]
+pub struct Progress {
+    pub bytes: u64,
+    pub total: Option<u64>,
+}
+
+pub struct Request {
+    pub result: oneshot::Receiver<Result<Response>>,
+    pub progress: watch::Receiver<Progress>,
+    cancel: Option<oneshot::Sender<()>>,
+}
+
+impl Request {
+    pub fn cancel(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+pub struct Client(mpsc::Sender<Job>);
+pub(crate) struct Commands(mpsc::Receiver<Job>);
+
+struct Job {
+    command: Command,
+    result: oneshot::Sender<Result<Response>>,
+    progress: watch::Sender<Progress>,
+    cancel: oneshot::Receiver<()>,
+}
+
+pub(crate) fn client() -> (Client, Commands) {
+    let (send, recv) = mpsc::channel(16);
+    (Client(send), Commands(recv))
+}
+
+impl Client {
+    pub fn request(&self, command: Command) -> Result<Request> {
+        let (result_tx, result) = oneshot::channel();
+        let (progress_tx, progress) = watch::channel(Progress::default());
+        let (cancel_tx, cancel) = oneshot::channel();
+        self.0
+            .try_send(Job {
+                command,
+                result: result_tx,
+                progress: progress_tx,
+                cancel,
+            })
+            .map_err(|_| Error::Unavailable)?;
+        Ok(Request {
+            result,
+            progress,
+            cancel: Some(cancel_tx),
+        })
+    }
+}
+
+pub(crate) async fn serve(ssh: &client::Handle<Handler>, mut commands: Commands) {
+    let mut sftp = None;
+    while let Some(Job {
+        command,
+        result,
+        progress,
+        mut cancel,
+    }) = commands.0.recv().await
+    {
+        if !result.is_closed() {
+            let response = execute(ssh, &mut sftp, command, &progress, &mut cancel).await;
+            let _ = result.send(response);
+        }
+    }
+    if let Some(session) = sftp {
+        let _ = session.close().await;
+    }
+}
+
+async fn open_channel(
+    ssh: &client::Handle<Handler>,
+    exec: Option<String>,
+) -> Result<Channel<client::Msg>> {
+    let mut channel = tokio::time::timeout(TIMEOUT, ssh.channel_open_session()).await??;
+    let result = tokio::time::timeout(TIMEOUT, async {
+        if let Some(command) = exec {
+            channel.exec(true, command).await?;
+        } else {
+            channel.request_subsystem(true, "sftp").await?;
+        }
+        while let Some(message) = channel.wait().await {
+            match message {
+                ChannelMsg::Success => return Ok(()),
+                ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close => break,
+                _ => {}
+            }
+        }
+        Err(Error::Channel)
+    })
+    .await;
+    if !matches!(&result, Ok(Ok(()))) {
+        let _ = tokio::time::timeout(TIMEOUT, channel.close()).await;
+    }
+    result??;
+    Ok(channel)
+}
+
+async fn execute(
+    ssh: &client::Handle<Handler>,
+    sftp: &mut Option<SftpSession>,
+    command: Command,
+    progress: &watch::Sender<Progress>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<Response> {
+    match command {
+        Command::Upload {
+            protocol: Protocol::Scp,
+            local,
+            remote,
+        } => {
+            tokio::select! {
+                biased;
+                _ = cancel => return Err(Error::Cancelled),
+                result = scp::upload(ssh, &local, &remote, progress) => result?,
+            }
+        }
+        Command::Download {
+            protocol: Protocol::Scp,
+            remote,
+            local,
+        } => {
+            tokio::select! {
+                biased;
+                _ = cancel => return Err(Error::Cancelled),
+                result = scp::download(ssh, &remote, &local, progress) => result?,
+            }
+        }
+        command => {
+            if sftp.is_none() {
+                *sftp = Some(SftpSession::new(open_channel(ssh, None).await?.into_stream()).await?);
+            }
+            let sftp = sftp.as_ref().unwrap();
+            match command {
+                Command::List(path) => {
+                    let path = sftp.canonicalize(path).await?;
+                    let mut entries: Vec<_> = sftp
+                        .read_dir(path.clone())
+                        .await?
+                        .filter_map(|entry| {
+                            let name = entry.file_name();
+                            valid_name(&name).then(|| Entry {
+                                name,
+                                kind: entry.file_type(),
+                                size: entry.metadata().size,
+                            })
+                        })
+                        .collect();
+                    entries.sort_by(|a, b| {
+                        b.kind
+                            .is_dir()
+                            .cmp(&a.kind.is_dir())
+                            .then(a.name.cmp(&b.name))
+                    });
+                    return Ok(Response::Directory(Directory { path, entries }));
+                }
+                Command::MakeDir(path) => sftp.create_dir(path).await?,
+                Command::Rename { from, to } => sftp.rename(from, to).await?,
+                Command::Remove {
+                    path,
+                    directory: true,
+                } => sftp.remove_dir(path).await?,
+                Command::Remove {
+                    path,
+                    directory: false,
+                } => sftp.remove_file(path).await?,
+                Command::Upload { local, remote, .. } => {
+                    upload(sftp, &local, &remote, progress, cancel).await?;
+                }
+                Command::Download { remote, local, .. } => {
+                    tokio::select! {
+                        biased;
+                        _ = cancel => return Err(Error::Cancelled),
+                        result = download(sftp, &remote, &local, progress) => result?,
+                    }
+                }
+            }
+        }
+    }
+    Ok(Response::Done)
+}
+
+pub fn valid_name(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\0'])
+}
+
+pub fn remote_child(directory: &str, name: &str) -> Option<String> {
+    valid_name(name).then(|| format!("{}/{name}", directory.trim_end_matches('/')))
+}
+
+async fn local_source(path: &Path) -> Result<(File, u64)> {
+    if !tokio::fs::metadata(path).await?.is_file() {
+        return Err(Error::InvalidPath);
+    }
+    let file = File::open(path).await?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() {
+        return Err(Error::InvalidPath);
+    }
+    Ok((file, metadata.len()))
+}
+
+async fn local_destination(path: &Path) -> Result<(File, tempfile::TempPath)> {
+    let dir = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let (file, temp) = tempfile::Builder::new()
+        .prefix(".regulus-")
+        .tempfile_in(dir)?
+        .into_parts();
+    Ok((File::from_std(file), temp))
+}
+
+async fn publish(mut file: File, temp: tempfile::TempPath, path: &Path) -> Result<()> {
+    file.flush().await?;
+    drop(file);
+    temp.persist_noclobber(path).map_err(|e| e.error)?;
+    Ok(())
+}
+
+async fn copy(
+    input: impl AsyncRead + Unpin,
+    output: &mut (impl AsyncWrite + Unpin),
+    total: u64,
+    progress: &watch::Sender<Progress>,
+) -> Result<()> {
+    let mut input = input.take(total);
+    let mut bytes = 0;
+    let mut buffer = vec![0; 32 * 1024];
+    progress.send_replace(Progress {
+        bytes,
+        total: Some(total),
+    });
+    while bytes < total {
+        let len = tokio::time::timeout(TIMEOUT, input.read(&mut buffer)).await??;
+        if len == 0 {
+            return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        tokio::time::timeout(TIMEOUT, async {
+            output.write_all(&buffer[..len]).await?;
+            output.flush().await
+        })
+        .await??;
+        bytes += len as u64;
+        progress.send_replace(Progress {
+            bytes,
+            total: Some(total),
+        });
+    }
+    Ok(())
+}
+
+async fn upload(
+    sftp: &SftpSession,
+    local: &Path,
+    remote: &str,
+    progress: &watch::Sender<Progress>,
+    cancel: &mut oneshot::Receiver<()>,
+) -> Result<()> {
+    let (input, total) = local_source(local).await?;
+    if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+        return Err(Error::Cancelled);
+    }
+    let (dir, name) = remote.rsplit_once('/').unwrap_or((".", remote));
+    if !valid_name(name) || remote.contains('\0') {
+        return Err(Error::InvalidPath);
+    }
+    let temporary = format!("{dir}/.regulus-{}", regulus_core::Uuid::new_v4());
+    let mut output = sftp
+        .open_with_flags(
+            temporary.clone(),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+        )
+        .await?;
+    let copied = tokio::select! {
+        biased;
+        _ = &mut *cancel => Err(Error::Cancelled),
+        result = copy(input, &mut output, total, progress) => result,
+    };
+    let closed = output.shutdown().await.map_err(Error::from);
+    drop(output);
+    let result = async {
+        copied.and(closed)?;
+        if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
+            return Err(Error::Cancelled);
+        }
+        sftp.rename(temporary.clone(), remote).await?;
+        Ok(())
+    }
+    .await;
+    if let Err(error) = result {
+        if sftp.remove_file(temporary.clone()).await.is_err() {
+            return Err(Error::PartialUpload(Box::new(error), temporary));
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+async fn download(
+    sftp: &SftpSession,
+    remote: &str,
+    local: &Path,
+    progress: &watch::Sender<Progress>,
+) -> Result<()> {
+    let input = sftp.open(remote).await?;
+    let attributes = input.metadata().await?;
+    let total = attributes
+        .size
+        .filter(|_| attributes.file_type().is_file())
+        .ok_or(Error::InvalidPath)?;
+    let (mut output, temp) = local_destination(local).await?;
+    copy(input, &mut output, total, progress).await?;
+    publish(output, temp, local).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_paths_do_not_use_local_path_separators() {
+        assert_eq!(remote_child("/", "arquivo"), Some("/arquivo".into()));
+        assert_eq!(remote_child("/tmp/", "a\\b"), Some("/tmp/a\\b".into()));
+        for name in ["", ".", "..", "nested/file", "nul\0"] {
+            assert_eq!(remote_child("/tmp", name), None);
+        }
+    }
+
+    #[tokio::test]
+    async fn progress_counts_bytes_and_detects_short_reads() {
+        let (progress, state) = watch::channel(Progress::default());
+        let mut output = Vec::new();
+        copy(b"abc".as_slice(), &mut output, 3, &progress)
+            .await
+            .unwrap();
+        assert_eq!(output, b"abc");
+        assert_eq!(state.borrow().bytes, 3);
+        assert_eq!(state.borrow().total, Some(3));
+        assert!(
+            matches!(copy(b"x".as_slice(), &mut output, 2, &progress).await, Err(Error::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof)
+        );
+    }
+}

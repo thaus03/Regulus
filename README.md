@@ -44,6 +44,12 @@ Use a senha salva no cofre desbloqueado, uma chave privada local ou um agente SS
 
 O Regulus lê `~/.ssh/known_hosts` sem alterá-lo. Para um host novo, compare o fingerprint SHA256 com uma fonte confiável antes de aceitar. **Aceitar sempre** grava o host em `known_hosts` no diretório do Regulus; **Aceitar uma vez** vale só para a conexão atual. Uma chave diferente ou revogada bloqueia a conexão. Certificados de host ainda não são suportados.
 
+## Arquivos por SSH
+
+O painel **Arquivos** da aba SSH usa a mesma conexão autenticada do terminal. Dê duplo clique em uma pasta para navegar ou digite um caminho remoto e pressione Enter. Use o menu de cada item para renomear, baixar ou apagar (com confirmação); somente pastas vazias podem ser apagadas.
+
+Arraste arquivos do gerenciador de arquivos com o painel aberto e confirme o destino no painel, ou use **Enviar…** e **Baixar…** para indicar os caminhos. A fila mostra progresso e permite cancelar cada transferência. SFTP só transfere arquivos individuais e não sobrescreve o destino. Para servidores sem SFTP, selecione **SCP (compatibilidade)** nos diálogos e informe os caminhos: esse modo não navega em diretórios, pode sobrescrever arquivos remotos e pode deixar um arquivo parcial no servidor se o envio for interrompido.
+
 ### Teste local com OpenSSH (Linux)
 
 Instale `openssh-server` e `openssh-client`. O OpenSSH pode exigir que `/run/sshd` exista, com proprietário root. Rode como usuário local não bloqueado, com permissão para iniciar o `sshd` de teste via `sudo -n`: só o daemon precisa de privilégio para abrir o PTY e registrar a sessão.
@@ -52,7 +58,7 @@ Instale `openssh-server` e `openssh-client`. O OpenSSH pode exigir que `/run/ssh
 cargo test --locked -p regulus-ssh --test openssh -- --ignored
 ```
 
-O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta do loopback. Não usa o serviço SSH do sistema nem altera as chaves do usuário.
+O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta do loopback. Cobre shell e PTY, verificação de host, navegação e operações SFTP e transferências por SFTP e SCP na mesma conexão. Não usa o serviço SSH do sistema nem altera as chaves do usuário.
 
 ## Roadmap
 

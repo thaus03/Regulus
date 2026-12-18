@@ -11,7 +11,7 @@ use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
 
-use crate::{secret_input::password_field, sessions, terminal::Terminal};
+use crate::{secret_input::password_field, sessions, ssh_files::FilePanel, terminal::Terminal};
 
 #[derive(Default)]
 pub struct SshTabs {
@@ -26,6 +26,7 @@ struct Tab {
     session: Session,
     connection: Option<Connection>,
     terminal: Terminal,
+    files: FilePanel,
     status: Status,
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
@@ -73,12 +74,21 @@ impl Tab {
     }
 
     fn ready(&mut self, ctx: &egui::Context) {
+        if matches!(self.status, Status::Connected) {
+            self.files.poll(
+                ctx,
+                self.connection.as_ref().map(|connection| &connection.files),
+            );
+        }
         let Some(connection) = &mut self.connection else {
             return;
         };
         for _ in 0..64 {
             match connection.events.try_recv() {
-                Ok(Event::Connected) => self.status = Status::Connected,
+                Ok(Event::Connected) => {
+                    self.status = Status::Connected;
+                    ctx.request_repaint();
+                }
                 Ok(Event::Output(data)) => {
                     for reply in self.terminal.advance(&data) {
                         if !connection.input(reply) {
@@ -110,6 +120,7 @@ impl Tab {
                         Err(error) => error.to_string(),
                     });
                     self.connection = None;
+                    self.files.disconnected();
                     self.prompt = None;
                     return;
                 }
@@ -117,6 +128,7 @@ impl Tab {
                 Err(TryRecvError::Disconnected) => {
                     self.status = Status::Closed("A conexão foi encerrada.".into());
                     self.connection = None;
+                    self.files.disconnected();
                     self.prompt = None;
                     return;
                 }
@@ -171,8 +183,12 @@ impl Tab {
 
     fn show(&mut self, ui: &mut egui::Ui, focus: bool, allow_input: bool) -> bool {
         let mut reconnect = false;
+        let online = matches!(self.status, Status::Connected);
         ui.horizontal_wrapped(|ui| {
             ui.strong(self.status.label());
+            if online && ui.toggle_value(&mut self.files.open, "Arquivos").changed() {
+                ui.ctx().request_repaint();
+            }
             if let Status::Closed(message) = &self.status {
                 ui.label(message);
                 reconnect = ui.button("Reconectar").clicked();
@@ -188,8 +204,16 @@ impl Tab {
                     .request_repaint_after(Duration::from_secs(4).saturating_sub(since.elapsed()));
             }
         });
-        let enabled = matches!(self.status, Status::Connected) && allow_input;
-        let output = self.terminal.show(ui, focus && allow_input, enabled);
+        let client = self
+            .connection
+            .as_ref()
+            .filter(|_| online)
+            .map(|connection| &connection.files);
+        self.files.show(ui, client, allow_input);
+        let keyboard = allow_input && !self.files.has_dialog();
+        let output = self
+            .terminal
+            .show(ui, focus && keyboard, online && keyboard);
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
             for data in output {
@@ -234,6 +258,7 @@ impl SshTabs {
             session,
             connection: None,
             terminal: Terminal::default(),
+            files: FilePanel::default(),
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
@@ -402,6 +427,7 @@ mod tests {
             session: saved.clone(),
             connection: None,
             terminal: Terminal::default(),
+            files: FilePanel::default(),
             status: Status::Closed("Offline".into()),
             prompt: None,
             input_busy: None,
