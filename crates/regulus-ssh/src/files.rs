@@ -343,17 +343,14 @@ async fn copy(
         if len == 0 {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
         }
-        tokio::time::timeout(TIMEOUT, async {
-            output.write_all(&buffer[..len]).await?;
-            output.flush().await
-        })
-        .await??;
+        tokio::time::timeout(TIMEOUT, output.write_all(&buffer[..len])).await??;
         bytes += len as u64;
         progress.send_replace(Progress {
             bytes,
             total: Some(total),
         });
     }
+    tokio::time::timeout(TIMEOUT, output.flush()).await??;
     Ok(())
 }
 
@@ -428,6 +425,48 @@ async fn download(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::{
+        pin::Pin,
+        task::{Context, Poll},
+    };
+
+    #[derive(Default)]
+    struct FlushCounter {
+        writes: usize,
+        flushes: usize,
+    }
+
+    impl AsyncWrite for FlushCounter {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            _: &mut Context<'_>,
+            data: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.writes += 1;
+            Poll::Ready(Ok(data.len()))
+        }
+
+        fn poll_flush(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            self.flushes += 1;
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    #[tokio::test]
+    async fn copy_flushes_once_after_multiple_writes() {
+        let data = vec![0; 64 * 1024];
+        let mut output = FlushCounter::default();
+        let (progress, _) = watch::channel(Progress::default());
+        copy(data.as_slice(), &mut output, data.len() as u64, &progress)
+            .await
+            .unwrap();
+        assert_eq!(output.writes, 2);
+        assert_eq!(output.flushes, 1);
+    }
 
     #[test]
     fn remote_paths_do_not_use_local_path_separators() {
