@@ -169,6 +169,25 @@ impl Terminal {
                         },
                     );
                 });
+                let content = self.term.renderable_content();
+                let cursor = content.cursor.point;
+                let pos = rect.min
+                    + Vec2::new(
+                        cursor.column.0 as f32 * cell.x,
+                        (cursor.line.0 + content.display_offset as i32) as f32 * cell.y,
+                    );
+                let transform = ui
+                    .ctx()
+                    .layer_transform_to_global(ui.layer_id())
+                    .unwrap_or_default();
+                let cursor_rect =
+                    Rect::from_min_size(pos.clamp(rect.min, (rect.max - cell).max(rect.min)), cell);
+                ui.ctx().output_mut(|output| {
+                    output.ime = Some(egui::output::IMEOutput {
+                        rect: transform * rect,
+                        cursor_rect: transform * cursor_rect,
+                    });
+                });
             }
             let events = ui.input(|input| input.events.clone());
             let has_copy = events
@@ -187,7 +206,9 @@ impl Terminal {
                         output.push(paste_bytes(&text, *self.term.mode()));
                     }
                     egui::Event::Cut if enabled => output.push(vec![24]),
-                    egui::Event::Text(text) if enabled && !text.is_empty() => {
+                    egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text))
+                        if enabled && !text.is_empty() =>
+                    {
                         output.push(text.into_bytes())
                     }
                     egui::Event::Key {
@@ -459,6 +480,28 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn focused_terminal_enables_ime_and_sends_only_committed_utf8() {
+        let mut terminal = Terminal::default();
+        let ctx = egui::Context::default();
+        let input = egui::RawInput {
+            events: vec![
+                egui::Event::Ime(egui::ImeEvent::Enabled),
+                egui::Event::Ime(egui::ImeEvent::Preedit("a".into())),
+                egui::Event::Ime(egui::ImeEvent::Commit("çáã".into())),
+            ],
+            ..Default::default()
+        };
+        let mut sent = Vec::new();
+        let output = ctx.run(input, |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                sent = terminal.show(ui, true, true);
+            });
+        });
+        assert!(output.platform_output.ime.is_some());
+        assert_eq!(sent, ["çáã".as_bytes()]);
+    }
 
     #[test]
     fn alt_key_drops_only_its_adjacent_duplicate_text() {
