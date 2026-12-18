@@ -380,18 +380,24 @@ fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
 }
 
 fn meta_byte(key: Key, modifiers: Modifiers) -> Option<u8> {
-    if modifiers.alt
-        && !modifiers.ctrl
-        && !modifiers.command
-        && let [byte @ b'A'..=b'Z'] = key.name().as_bytes()
-    {
-        return Some(if modifiers.shift {
+    if !modifiers.alt || modifiers.ctrl || modifiers.command {
+        return None;
+    }
+    let symbol = if key == Key::Minus {
+        "-"
+    } else {
+        key.symbol_or_name()
+    };
+    let [byte] = symbol.as_bytes() else {
+        return None;
+    };
+    byte.is_ascii_graphic().then(|| {
+        if modifiers.shift {
             *byte
         } else {
             byte.to_ascii_lowercase()
-        });
-    }
-    None
+        }
+    })
 }
 
 fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event> {
@@ -537,6 +543,28 @@ mod tests {
             paste_bytes("a\x1b[201~b", TermMode::BRACKETED_PASTE),
             b"\x1b[200~a[201~b\x1b[201~"
         );
+    }
+
+    #[test]
+    fn readline_meta_numeric_argument_and_punctuation_do_not_duplicate_text() {
+        for (key, byte) in [(Key::Num3, b'3'), (Key::Minus, b'-'), (Key::Period, b'.')] {
+            let event = egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::ALT,
+            };
+            let text = egui::Event::Text(char::from(byte).to_string());
+            assert_eq!(
+                key_bytes(key, Modifiers::ALT, TermMode::empty()),
+                Some(vec![0x1b, byte])
+            );
+            assert_eq!(
+                terminal_events(vec![event.clone(), text]).collect::<Vec<_>>(),
+                [event]
+            );
+        }
     }
 
     #[test]
