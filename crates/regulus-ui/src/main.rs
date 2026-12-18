@@ -53,16 +53,40 @@ fn main() -> eframe::Result {
         ..Default::default()
     };
 
-    eframe::run_native(
-        "Regulus",
-        options,
-        Box::new(move |creation_context| {
-            Ok(Box::new(RegulusApp::load(
-                &config_dir,
-                &creation_context.egui_ctx,
-            )))
+    run_native("Regulus", options, |ctx| {
+        Box::new(RegulusApp::load(&config_dir, &ctx.egui_ctx))
+    })
+}
+
+fn run_native(
+    title: &str,
+    options: eframe::NativeOptions,
+    create: impl Fn(&eframe::CreationContext<'_>) -> Box<dyn eframe::App>,
+) -> eframe::Result {
+    let mut started = false;
+    let result = eframe::run_native(
+        title,
+        eframe::NativeOptions {
+            renderer: eframe::Renderer::Wgpu,
+            ..options.clone()
+        },
+        Box::new(|ctx| {
+            started = true;
+            Ok(create(ctx))
         }),
-    )
+    );
+    if !started && let Err(eframe::Error::Wgpu(error)) = &result {
+        eprintln!("Não foi possível iniciar o wgpu: {error}. Tentando OpenGL.");
+        return eframe::run_native(
+            title,
+            eframe::NativeOptions {
+                renderer: eframe::Renderer::Glow,
+                ..options
+            },
+            Box::new(|ctx| Ok(create(ctx))),
+        );
+    }
+    result
 }
 
 fn show_message(message: String) -> eframe::Result {
@@ -73,14 +97,22 @@ fn show_message(message: String) -> eframe::Result {
             .with_resizable(false),
         ..Default::default()
     };
-    eframe::run_simple_native("Regulus — Aviso", options, move |ctx, _frame| {
+    run_native("Regulus — Aviso", options, |_| {
+        Box::new(StartupWarning(message.clone()))
+    })
+}
+
+struct StartupWarning(String);
+
+impl eframe::App for StartupWarning {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         egui::CentralPanel::default().show(ctx, |ui| {
-            ui.label(&message);
+            ui.label(&self.0);
             if ui.button("Fechar").clicked() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             }
         });
-    })
+    }
 }
 
 #[cfg(test)]
