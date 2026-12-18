@@ -1,19 +1,35 @@
 use std::{any::TypeId, ops::Range};
 
-use eframe::egui::{self, TextBuffer};
+use eframe::egui::{
+    self, TextBuffer,
+    util::undoer::{Settings, Undoer},
+};
 use zeroize::Zeroizing;
 
-pub fn password_field(ui: &mut egui::Ui, password: &mut Zeroizing<String>, hint: &str) {
+pub fn password_field(
+    ui: &mut egui::Ui,
+    password: &mut Zeroizing<String>,
+    hint: &str,
+) -> egui::Response {
+    let id = ui.next_auto_id().with("password");
+    let mut state = egui::TextEdit::load_state(ui.ctx(), id).unwrap_or_default();
+    state.set_undoer(Undoer::with_settings(Settings {
+        max_undos: 0,
+        ..Settings::default()
+    }));
+    egui::TextEdit::store_state(ui.ctx(), id, state);
     let mut buffer = SecretBuffer {
         mask: "*".repeat(password.chars().count()),
         password,
     };
     ui.add(
         egui::TextEdit::singleline(&mut buffer)
+            .id(id)
             .password(true)
             .hint_text(hint)
             .char_limit(1024),
-    );
+    )
+    .on_hover_text("Desfazer e refazer não estão disponíveis em campos de senha.")
 }
 
 struct SecretBuffer<'a> {
@@ -69,5 +85,55 @@ impl SecretBuffer<'_> {
             .char_indices()
             .nth(char_index)
             .map_or(self.password.len(), |(index, _)| index)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn password_field_does_not_report_a_change_on_undo_or_redo() {
+        let ctx = egui::Context::default();
+        let mut password = Zeroizing::new("abç".to_owned());
+        let command = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let mut frame = |event: Option<egui::Event>| {
+            let input = egui::RawInput {
+                events: event.into_iter().collect(),
+                ..Default::default()
+            };
+            let mut changed = false;
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let response = password_field(ui, &mut password, "");
+                    response.request_focus();
+                    changed = response.changed();
+                });
+            });
+            (changed, password.chars().count())
+        };
+        assert_eq!(frame(None), (false, 3));
+        assert_eq!(
+            frame(Some(key(egui::Key::Backspace, egui::Modifiers::NONE))),
+            (true, 2)
+        );
+        assert_eq!(
+            frame(Some(key(egui::Key::Z, command))),
+            (false, 2),
+            "undo must not report a change without restoring the deleted character"
+        );
+        assert_eq!(frame(Some(key(egui::Key::Y, command))), (false, 2));
+        assert_eq!(
+            frame(Some(key(egui::Key::Z, command | egui::Modifiers::SHIFT))),
+            (false, 2)
+        );
+        assert_eq!(&*password, "ab");
     }
 }
