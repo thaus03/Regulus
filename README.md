@@ -1,7 +1,7 @@
 # Regulus
 Cliente desktop em Rust para conexões SSH e RDP e transferências SCP/SFTP, inspirado no MobaXterm. O Regulus tem como alvo Windows e Linux.
 
-A Sprint 1 permite organizar sessões SSH e RDP em pastas, buscar por nome ou host e salvar credenciais em um cofre local. O botão **Conectar** permanece desabilitado até a implementação dos protocolos.
+Organize sessões SSH e RDP em pastas, busque por nome ou host e guarde senhas em um cofre local. SSH já funciona em abas; RDP ainda não conecta.
 
 ## Requisitos
 
@@ -24,7 +24,7 @@ cargo run --locked --bin regulus
 
 Use **Novo** no painel lateral ou o menu de contexto de uma pasta. Ao abrir o Regulus, crie ou desbloqueie o cofre com sua senha mestra. É possível adiar e editar sessões sem alterar credenciais. No editor, deixar a senha em branco mantém a credencial já salva.
 
-O Regulus abre apenas uma instância por diretório de configuração. Uma segunda abertura tenta trazer a janela existente para a frente. Isso não impede ter várias sessões ou conexões para o mesmo servidor dentro do Regulus quando os protocolos forem implementados.
+O Regulus abre apenas uma instância por diretório de configuração. Uma segunda abertura tenta trazer a janela existente para a frente. É possível abrir várias abas SSH para a mesma sessão.
 
 O Regulus guarda `sessions.toml` e `vault.bin` no diretório de configuração do sistema (Linux: `$XDG_CONFIG_HOME/regulus` ou `~/.config/regulus`; Windows: `%APPDATA%\Regulus\Regulus\config`). O TOML guarda apenas a referência à credencial, nunca a senha. Preserve os dois arquivos em backups; sem a senha mestra não há recuperação do cofre.
 
@@ -36,11 +36,29 @@ cargo run --locked --bin regulus --features regulus-ui/keyring
 
 O recurso usa o Gerenciador de Credenciais do Windows ou o Secret Service via D-Bus no Linux. Se o serviço não estiver disponível, continue usando a senha mestra diretamente.
 
+## Terminal SSH
+
+Selecione uma sessão SSH e clique em **Conectar** ou dê duplo clique na árvore. Arraste para selecionar texto e use os atalhos de copiar e colar do sistema; com o terminal em foco e sem seleção, Ctrl+C envia a interrupção ao shell. Se a conexão cair, use **Reconectar** na aba. O keepalive é configurável por sessão (30 segundos por padrão, 0 desativa).
+
+Use a senha salva no cofre desbloqueado, uma chave privada local ou um agente SSH. A frase secreta de uma chave criptografada é pedida ao conectar e não é gravada. O agente usa `SSH_AUTH_SOCK` no Linux; no Windows, tenta o pipe do OpenSSH (ou o definido por `SSH_AUTH_SOCK`) e recorre ao Pageant se não conseguir abri-lo.
+
+O Regulus lê `~/.ssh/known_hosts` sem alterá-lo. Para um host novo, compare o fingerprint SHA256 com uma fonte confiável antes de aceitar. **Aceitar sempre** grava o host em `known_hosts` no diretório do Regulus; **Aceitar uma vez** vale só para a conexão atual. Uma chave diferente ou revogada bloqueia a conexão. Certificados de host ainda não são suportados.
+
+### Teste local com OpenSSH (Linux)
+
+Instale `openssh-server` e `openssh-client`. O OpenSSH pode exigir que `/run/sshd` exista, com proprietário root. Rode como usuário local não bloqueado, com permissão para iniciar o `sshd` de teste via `sudo -n`: só o daemon precisa de privilégio para abrir o PTY e registrar a sessão.
+
+```sh
+cargo test --locked -p regulus-ssh --test openssh -- --ignored
+```
+
+O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta do loopback. Não usa o serviço SSH do sistema nem altera as chaves do usuário.
+
 ## Roadmap
 
-- Terminal SSH integrado com as sessões salvas.
 - Transferências por SFTP, com SCP para compatibilidade.
 - Sessões RDP integradas, com alternativa via cliente externo.
 - Encaminhamento X11 e tunelamento SSH em sprints futuras.
+- Assistente de IA integrado ao terminal, a avaliar após a estabilização do aplicativo.
 
 As decisões de arquitetura estão em [`docs/adr/`](docs/adr/). Licença [MIT](LICENSE).

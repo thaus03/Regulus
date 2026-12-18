@@ -29,6 +29,7 @@ pub struct SessionEditor {
     username: String,
     domain: String,
     key_path: String,
+    keepalive: String,
     protocol: Protocol,
     auth: Auth,
     password: Zeroizing<String>,
@@ -47,6 +48,7 @@ impl SessionEditor {
             username: String::new(),
             domain: String::new(),
             key_path: String::new(),
+            keepalive: regulus_core::default_ssh_keepalive().to_string(),
             protocol: Protocol::Ssh,
             auth: Auth::Password,
             password: Zeroizing::default(),
@@ -61,14 +63,17 @@ impl SessionEditor {
             editor.port = connection.port.to_string();
             editor.username = connection.username.clone().unwrap_or_default();
             match &session.target {
-                SessionTarget::Ssh(settings) => match &settings.auth {
-                    SshAuth::Password => {}
-                    SshAuth::Agent => editor.auth = Auth::Agent,
-                    SshAuth::Key { key_path } => {
-                        editor.auth = Auth::Key;
-                        editor.key_path = key_path.to_string_lossy().into_owned();
+                SessionTarget::Ssh(settings) => {
+                    editor.keepalive = settings.keepalive_seconds.to_string();
+                    match &settings.auth {
+                        SshAuth::Password => {}
+                        SshAuth::Agent => editor.auth = Auth::Agent,
+                        SshAuth::Key { key_path } => {
+                            editor.auth = Auth::Key;
+                            editor.key_path = key_path.to_string_lossy().into_owned();
+                        }
                     }
-                },
+                }
                 SessionTarget::Rdp(settings) => {
                     editor.protocol = Protocol::Rdp;
                     editor.domain = settings.domain.clone().unwrap_or_default();
@@ -113,6 +118,7 @@ impl SessionEditor {
             if self.protocol == Protocol::Rdp {
                 text_row(ui, "Domínio", &mut self.domain);
             } else {
+                text_row(ui, "Keepalive (s, 0 desativa)", &mut self.keepalive);
                 ui.label("Autenticação");
                 egui::ComboBox::from_id_salt("auth")
                     .selected_text(match self.auth {
@@ -131,13 +137,7 @@ impl SessionEditor {
                 }
             }
             if self.accepts_password() {
-                ui.label(
-                    if self.protocol == Protocol::Ssh && self.auth == Auth::Key {
-                        "Frase secreta"
-                    } else {
-                        "Senha"
-                    },
-                );
+                ui.label("Senha");
                 ui.add_enabled_ui(!self.forget_password, |ui| {
                     let hint = if self.original_credential.is_some() {
                         "Em branco para manter"
@@ -156,7 +156,7 @@ impl SessionEditor {
     }
 
     fn accepts_password(&self) -> bool {
-        self.protocol == Protocol::Rdp || self.auth != Auth::Agent
+        self.protocol == Protocol::Rdp || self.auth == Auth::Password
     }
 
     pub fn session(&self) -> Result<Session, &'static str> {
@@ -183,6 +183,11 @@ impl SessionEditor {
         let target = match self.protocol {
             Protocol::Ssh => SessionTarget::Ssh(SshSettings {
                 connection,
+                keepalive_seconds: self
+                    .keepalive
+                    .trim()
+                    .parse()
+                    .map_err(|_| "Informe um keepalive entre 0 e 65535 segundos.")?,
                 auth: match self.auth {
                     Auth::Password => SshAuth::Password,
                     Auth::Agent => SshAuth::Agent,

@@ -1,11 +1,12 @@
 use eframe::egui;
-use regulus_core::{Entry, Uuid};
+use regulus_core::{Entry, SessionTarget, Uuid};
 
 #[derive(Clone, Copy)]
 pub enum TreeAction {
     AddSession(Option<Uuid>),
     AddFolder(Option<Uuid>),
     Select(Uuid),
+    Connect(Uuid),
     Edit(Uuid),
     Duplicate(Uuid),
     Delete(Uuid),
@@ -47,7 +48,9 @@ pub fn show_tree(
                         ui.selectable_label(selected == Some(id), &session.name)
                     })
                     .inner;
-                if response.clicked() {
+                if response.double_clicked() && matches!(session.target, SessionTarget::Ssh(_)) {
+                    *action = Some(TreeAction::Connect(id));
+                } else if response.clicked() {
                     *action = Some(TreeAction::Select(id));
                 }
                 response
@@ -168,6 +171,7 @@ mod tests {
                         username: Some("admin".into()),
                     },
                     auth: SshAuth::Agent,
+                    keepalive_seconds: regulus_core::default_ssh_keepalive(),
                 }),
             })],
         });

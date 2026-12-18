@@ -1,0 +1,468 @@
+use std::sync::mpsc;
+
+use alacritty_terminal::{
+    Term,
+    event::{Event, EventListener, WindowSize},
+    grid::{Dimensions, Scroll},
+    index::{Point, Side},
+    selection::{Selection, SelectionType},
+    term::{TermMode, cell::Flags, color::Colors, viewport_to_point},
+    vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
+};
+use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Vec2};
+use regulus_ssh::Size;
+
+struct GridSize(Size);
+
+impl Dimensions for GridSize {
+    fn total_lines(&self) -> usize {
+        self.screen_lines()
+    }
+    fn screen_lines(&self) -> usize {
+        self.0.rows as usize
+    }
+    fn columns(&self) -> usize {
+        self.0.cols as usize
+    }
+}
+
+struct Listener(mpsc::Sender<Event>);
+
+impl EventListener for Listener {
+    fn send_event(&self, event: Event) {
+        // Remote clipboard and window requests must not act on the local desktop.
+        if matches!(
+            event,
+            Event::PtyWrite(_) | Event::ColorRequest(..) | Event::TextAreaSizeRequest(_)
+        ) {
+            let _ = self.0.send(event);
+        }
+    }
+}
+
+pub struct Terminal {
+    pub size: Size,
+    term: Term<Listener>,
+    parser: Processor,
+    replies: mpsc::Receiver<Event>,
+    window_size: WindowSize,
+}
+
+impl Default for Terminal {
+    fn default() -> Self {
+        let size = Size::default();
+        let (sender, replies) = mpsc::channel();
+        Self {
+            size,
+            replies,
+            term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
+            parser: Processor::new(),
+            window_size: WindowSize {
+                num_cols: 80,
+                num_lines: 24,
+                cell_width: 0,
+                cell_height: 0,
+            },
+        }
+    }
+}
+
+impl Terminal {
+    pub fn advance(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+        self.parser.advance(&mut self.term, bytes);
+        self.replies
+            .try_iter()
+            .map(|event| match event {
+                Event::PtyWrite(text) => text.into_bytes(),
+                Event::TextAreaSizeRequest(format) => format(self.window_size).into_bytes(),
+                Event::ColorRequest(idx, format) => {
+                    let color = self.term.colors()[idx].unwrap_or_else(|| fallback_color(idx));
+                    format(color).into_bytes()
+                }
+                _ => unreachable!(),
+            })
+            .collect()
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, focus: bool, enabled: bool) -> Vec<Vec<u8>> {
+        let font = FontId::monospace(14.0);
+        let cell =
+            ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
+        let (rect, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let extent = rect.size().max(Vec2::ZERO);
+        let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
+        let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
+        let scale = ui.ctx().pixels_per_point();
+        self.window_size = WindowSize {
+            num_cols: cols,
+            num_lines: rows,
+            cell_width: (cell.x * scale).round() as u16,
+            cell_height: (cell.y * scale).round() as u16,
+        };
+        let size = Size {
+            cols: cols.into(),
+            rows: rows.into(),
+            width: u32::from(cols) * u32::from(self.window_size.cell_width),
+            height: u32::from(rows) * u32::from(self.window_size.cell_height),
+        };
+        if size.cols != self.size.cols || size.rows != self.size.rows {
+            self.term.resize(GridSize(size));
+        }
+        self.size = size;
+        if focus || response.clicked() || response.drag_started() {
+            response.request_focus();
+        }
+        if response.hovered() {
+            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            if scroll.abs() >= 1.0 {
+                self.term.scroll_display(Scroll::Delta(
+                    (scroll / cell.y).round().abs().max(1.0) as i32 * scroll.signum() as i32,
+                ));
+            }
+        }
+        if let Some(pos) = response.interact_pointer_pos() {
+            let display_offset = self.term.grid().display_offset();
+            let location = |pos: Pos2| {
+                let x = ((pos.x - rect.min.x) / cell.x).clamp(0.0, f32::from(cols) - 0.01);
+                let row =
+                    (((pos.y - rect.min.y) / cell.y).floor() as usize).min(usize::from(rows) - 1);
+                let point = viewport_to_point(
+                    display_offset,
+                    Point::new(row, alacritty_terminal::index::Column(x as usize)),
+                );
+                let side = if x.fract() < 0.5 {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                (point, side)
+            };
+            if response.drag_started() {
+                let origin = ui
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(pos);
+                let (point, side) = location(origin);
+                self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+            } else if response.clicked() {
+                self.term.selection = None;
+            }
+            if response.dragged() {
+                let (point, side) = location(pos);
+                if let Some(selection) = &mut self.term.selection {
+                    selection.update(point, side);
+                }
+            }
+        }
+
+        let mut output = Vec::new();
+        if response.has_focus() {
+            if enabled {
+                ui.memory_mut(|memory| {
+                    memory.set_focus_lock_filter(
+                        response.id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+            }
+            let events = ui.input(|input| input.events.clone());
+            let has_copy = events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Copy));
+            for event in events {
+                match event {
+                    egui::Event::Copy => {
+                        if let Some(text) = self.term.selection_to_string() {
+                            ui.ctx().copy_text(text);
+                        } else if enabled {
+                            output.push(vec![3]);
+                        }
+                    }
+                    egui::Event::Paste(text) if enabled => {
+                        output.push(paste_bytes(&text, *self.term.mode()));
+                    }
+                    egui::Event::Cut if enabled => output.push(vec![24]),
+                    egui::Event::Text(text) if enabled && !text.is_empty() => {
+                        output.push(text.into_bytes())
+                    }
+                    egui::Event::Key {
+                        key,
+                        pressed: true,
+                        modifiers,
+                        ..
+                    } if enabled => {
+                        if has_copy && key == Key::C && modifiers.command {
+                            continue;
+                        }
+                        if let Some(data) = key_bytes(key, modifiers, *self.term.mode()) {
+                            output.push(data);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if !output.is_empty() {
+            self.term.scroll_display(Scroll::Bottom);
+        }
+        self.paint(ui, rect, cell, &font, response.has_focus());
+        output
+    }
+
+    fn paint(&self, ui: &egui::Ui, rect: Rect, cell: Vec2, font: &FontId, focused: bool) {
+        let content = self.term.renderable_content();
+        let painter = ui.painter().with_clip_rect(rect);
+        let default_bg = color(Color::Named(NamedColor::Background), content.colors);
+        painter.rect_filled(rect, 0.0, default_bg);
+        let mut foreground = Vec::new();
+        for item in content.display_iter {
+            let row = item.point.line.0 + content.display_offset as i32;
+            let pos =
+                rect.min + Vec2::new(item.point.column.0 as f32 * cell.x, row as f32 * cell.y);
+            let (mut fg, mut bg) = (
+                color(item.fg, content.colors),
+                color(item.bg, content.colors),
+            );
+            if item.flags.contains(Flags::INVERSE) {
+                std::mem::swap(&mut fg, &mut bg);
+            }
+            if content
+                .selection
+                .is_some_and(|selection| selection.contains(item.point))
+            {
+                fg = Color32::WHITE;
+                bg = Color32::from_rgb(44, 74, 121);
+            }
+            let cell_rect = Rect::from_min_size(pos, cell);
+            if bg != default_bg {
+                painter.rect_filled(cell_rect, 0.0, bg);
+            }
+            if content.cursor.point == item.point && content.cursor.shape != CursorShape::Hidden {
+                let cursor = color(Color::Named(NamedColor::Cursor), content.colors);
+                match (focused, content.cursor.shape) {
+                    (true, CursorShape::Block) => {
+                        painter.rect_filled(cell_rect, 0.0, cursor);
+                        fg = bg;
+                    }
+                    (true, CursorShape::Beam) => {
+                        painter.rect_filled(
+                            Rect::from_min_size(pos, Vec2::new(2.0, cell.y)),
+                            0.0,
+                            cursor,
+                        );
+                    }
+                    (true, CursorShape::Underline) => {
+                        painter.rect_filled(
+                            Rect::from_min_size(
+                                cell_rect.left_bottom() - Vec2::new(0.0, 2.0),
+                                Vec2::new(cell.x, 2.0),
+                            ),
+                            0.0,
+                            cursor,
+                        );
+                    }
+                    _ => {
+                        painter.rect_stroke(
+                            cell_rect,
+                            0.0,
+                            egui::Stroke::new(1.0_f32, cursor),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                }
+            }
+            if item.flags.intersects(
+                Flags::HIDDEN | Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER,
+            ) {
+                continue;
+            }
+            if item.c != ' ' || item.zerowidth().is_some() {
+                let mut text = String::from(item.c);
+                text.extend(item.zerowidth().unwrap_or_default());
+                let galley = painter.layout_no_wrap(text, font.clone(), fg);
+                foreground.push(egui::Shape::galley(pos, galley, fg));
+            }
+            if item.flags.contains(Flags::UNDERLINE) {
+                foreground.push(egui::Shape::line_segment(
+                    [cell_rect.left_bottom(), cell_rect.right_bottom()],
+                    egui::Stroke::new(1.0_f32, fg),
+                ));
+            }
+        }
+        painter.extend(foreground);
+    }
+}
+
+fn color(value: Color, colors: &Colors) -> Color32 {
+    let rgb = match value {
+        Color::Spec(rgb) => rgb,
+        Color::Named(name) => colors[name].unwrap_or_else(|| fallback_color(name as usize)),
+        Color::Indexed(index) => {
+            colors[index as usize].unwrap_or_else(|| fallback_color(index as usize))
+        }
+    };
+    Color32::from_rgb(rgb.r, rgb.g, rgb.b)
+}
+
+fn fallback_color(index: usize) -> Rgb {
+    let ansi = [
+        (0, 0, 0),
+        (205, 49, 49),
+        (13, 188, 121),
+        (229, 229, 16),
+        (36, 114, 200),
+        (188, 63, 188),
+        (17, 168, 205),
+        (229, 229, 229),
+        (102, 102, 102),
+        (241, 76, 76),
+        (35, 209, 139),
+        (245, 245, 67),
+        (59, 142, 234),
+        (214, 112, 214),
+        (41, 184, 219),
+        (255, 255, 255),
+    ];
+    let (r, g, b) = match index {
+        0..=15 => ansi[index],
+        16..=231 => {
+            let index = index - 16;
+            let v = [0, 95, 135, 175, 215, 255];
+            (v[index / 36], v[index / 6 % 6], v[index % 6])
+        }
+        232..=255 => {
+            let v = 8 + (index - 232) as u8 * 10;
+            (v, v, v)
+        }
+        257 | 268 => (20, 21, 26),
+        259..=266 => ansi[index - 259],
+        _ => (230, 231, 236),
+    };
+    Rgb { r, g, b }
+}
+
+fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
+    if mode.contains(TermMode::BRACKETED_PASTE) {
+        let safe: String = text
+            .chars()
+            .filter(|c| !matches!(c, '\x1b' | '\x03'))
+            .collect();
+        format!("\x1b[200~{safe}\x1b[201~").into_bytes()
+    } else {
+        text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
+    }
+}
+
+fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> {
+    let code = if modifiers.ctrl
+        && let [c @ b'A'..=b'Z'] = key.name().as_bytes()
+    {
+        vec![c - b'A' + 1]
+    } else {
+        let text = match key {
+            Key::Enter => "\r",
+            Key::Backspace => "\x7f",
+            Key::Escape => "\x1b",
+            Key::Tab if modifiers.shift => "\x1b[Z",
+            Key::Tab => "\t",
+            Key::Insert => "\x1b[2~",
+            Key::Delete => "\x1b[3~",
+            Key::PageUp => "\x1b[5~",
+            Key::PageDown => "\x1b[6~",
+            Key::F1 => "\x1bOP",
+            Key::F2 => "\x1bOQ",
+            Key::F3 => "\x1bOR",
+            Key::F4 => "\x1bOS",
+            Key::F5 => "\x1b[15~",
+            Key::F6 => "\x1b[17~",
+            Key::F7 => "\x1b[18~",
+            Key::F8 => "\x1b[19~",
+            Key::F9 => "\x1b[20~",
+            Key::F10 => "\x1b[21~",
+            Key::F11 => "\x1b[23~",
+            Key::F12 => "\x1b[24~",
+            Key::ArrowUp
+            | Key::ArrowDown
+            | Key::ArrowRight
+            | Key::ArrowLeft
+            | Key::Home
+            | Key::End => {
+                let end = match key {
+                    Key::ArrowUp => 'A',
+                    Key::ArrowDown => 'B',
+                    Key::ArrowRight => 'C',
+                    Key::ArrowLeft => 'D',
+                    Key::Home => 'H',
+                    _ => 'F',
+                };
+                let modifier = 1
+                    + u8::from(modifiers.shift)
+                    + 2 * u8::from(modifiers.alt)
+                    + 4 * u8::from(modifiers.ctrl);
+                return Some(
+                    if modifier != 1 {
+                        format!("\x1b[1;{modifier}{end}")
+                    } else if mode.contains(TermMode::APP_CURSOR) {
+                        format!("\x1bO{end}")
+                    } else {
+                        format!("\x1b[{end}")
+                    }
+                    .into_bytes(),
+                );
+            }
+            _ if modifiers.alt && !modifiers.command && key.name().len() == 1 => {
+                return Some(vec![
+                    0x1b,
+                    if modifiers.shift {
+                        key.name().as_bytes()[0]
+                    } else {
+                        key.name().as_bytes()[0].to_ascii_lowercase()
+                    },
+                ]);
+            }
+            _ => return None,
+        };
+        text.as_bytes().to_vec()
+    };
+    Some(code)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn honors_terminal_input_modes_and_filters_embedded_bracket_escape() {
+        assert_eq!(
+            key_bytes(Key::ArrowUp, Modifiers::NONE, TermMode::APP_CURSOR).unwrap(),
+            b"\x1bOA"
+        );
+        assert_eq!(
+            key_bytes(Key::C, Modifiers::CTRL, TermMode::empty()).unwrap(),
+            [3]
+        );
+        assert_eq!(
+            paste_bytes("a\x1b[201~b", TermMode::BRACKETED_PASTE),
+            b"\x1b[200~a[201~b\x1b[201~"
+        );
+    }
+
+    #[test]
+    fn parses_remote_output_and_replies_to_cursor_query_without_local_pty() {
+        let mut term = Terminal::default();
+        assert_eq!(term.advance(b"hello\x1b[6n"), [b"\x1b[1;6R"]);
+        assert_eq!(
+            term.term.grid()[Point::new(
+                alacritty_terminal::index::Line(0),
+                alacritty_terminal::index::Column(0)
+            )]
+            .c,
+            'h'
+        );
+    }
+}

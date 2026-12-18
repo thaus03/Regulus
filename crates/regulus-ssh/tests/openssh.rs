@@ -1,0 +1,243 @@
+#![cfg(target_os = "linux")]
+
+use std::{
+    fs,
+    net::{Ipv4Addr, TcpListener, TcpStream},
+    path::Path,
+    process::{Child, Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
+use regulus_ssh::{Connection, Event, KnownHosts, Size, SshClient, SshError, Trust};
+use zeroize::Zeroizing;
+
+const PASSPHRASE: &str = "regulus-integration-test-key";
+
+struct Sshd(Child);
+
+impl Drop for Sshd {
+    fn drop(&mut self) {
+        // sudo and timeout forward SIGTERM to sshd; SIGKILL would leave it running.
+        let _ = Command::new("kill")
+            .args(["-TERM", &self.0.id().to_string()])
+            .status();
+        let _ = self.0.wait();
+    }
+}
+
+fn make_key(path: &Path, passphrase: &str) {
+    assert!(
+        Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", passphrase, "-f"])
+            .arg(path)
+            .status()
+            .unwrap()
+            .success()
+    );
+}
+
+fn username() -> String {
+    let output = Command::new("id").arg("-un").output().unwrap();
+    assert!(output.status.success());
+    String::from_utf8(output.stdout).unwrap().trim().into()
+}
+
+fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
+    let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    let mut server = Sshd(
+        Command::new("sudo")
+            .args(["-n", "--", "/usr/bin/timeout", "45s", "/usr/sbin/sshd"])
+            .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
+            .arg("-h")
+            .arg(dir.join("host"))
+            .arg("-o")
+            .arg("ListenAddress=127.0.0.1")
+            .arg("-o")
+            .arg(format!("PidFile={}", dir.join("sshd.pid").display()))
+            .arg("-o")
+            .arg(format!(
+                "AuthorizedKeysFile={}",
+                dir.join("user.pub").display()
+            ))
+            .arg("-o")
+            .arg(format!("AllowUsers={username}"))
+            .args([
+                "-o",
+                "StrictModes=no",
+                "-o",
+                "UsePAM=yes",
+                "-o",
+                "PasswordAuthentication=no",
+                "-o",
+                "KbdInteractiveAuthentication=no",
+                "-o",
+                "PermitRootLogin=no",
+                "-o",
+                "DisableForwarding=yes",
+                "-o",
+                "LogLevel=VERBOSE",
+            ])
+            .stdin(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "fixture sshd exited"
+        );
+        if TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_ok() {
+            return (server, port);
+        }
+        assert!(
+            Instant::now() < deadline,
+            "fixture sshd did not open its loopback socket"
+        );
+        thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[track_caller]
+fn next(connection: &mut Connection) -> Event {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match connection.events.try_recv() {
+            Ok(event) => return event,
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {}
+            Err(error) => panic!("event channel closed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "SSH event timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_line(connection: &mut Connection, needle: &str) {
+    let mut output = Vec::new();
+    let deadline = Instant::now() + Duration::from_secs(12);
+    while Instant::now() < deadline {
+        match connection.events.try_recv() {
+            Ok(Event::Output(bytes)) => {
+                output.extend(bytes);
+                let text = String::from_utf8_lossy(&output).replace('\r', "");
+                if text.lines().any(|line| line == needle) {
+                    return;
+                }
+            }
+            Ok(Event::Closed(result)) => {
+                panic!("shell closed before producing {needle:?}: {result:?}")
+            }
+            Err(tokio::sync::mpsc::error::TryRecvError::Empty) => {
+                thread::sleep(Duration::from_millis(10))
+            }
+            _ => panic!("unexpected SSH event while reading shell output"),
+        }
+    }
+    panic!(
+        "missing {needle:?} in {:?}",
+        String::from_utf8_lossy(&output)
+    );
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    make_key(&root.join("host"), "");
+    make_key(&root.join("user"), PASSPHRASE);
+    let user = username();
+    assert_ne!(user, "root", "run the test as a non-root login user");
+    let (_server, port) = start_server(root, &user);
+    let client = SshClient::new().unwrap();
+    let paths = KnownHosts {
+        openssh: None,
+        regulus: root.join("known_hosts"),
+    };
+    let settings = SshSettings {
+        connection: ConnectionSettings {
+            host: "127.0.0.1".into(),
+            port,
+            username: Some(user),
+        },
+        auth: SshAuth::Key {
+            key_path: root.join("user"),
+        },
+        keepalive_seconds: 30,
+    };
+    let connect = || {
+        client.connect(
+            settings.clone(),
+            None,
+            paths.clone(),
+            Size::default(),
+            || {},
+        )
+    };
+    let mut connection = connect();
+    match next(&mut connection) {
+        Event::VerifyHost {
+            host,
+            fingerprint,
+            reply,
+        } => {
+            assert_eq!(host, format!("[127.0.0.1]:{port}"));
+            assert!(fingerprint.starts_with("SHA256:"));
+            assert!(reply.send(Trust::Once).is_ok());
+        }
+        Event::Closed(result) => panic!("connection closed before verification: {result:?}"),
+        _ => panic!("expected unknown host verification"),
+    }
+    match next(&mut connection) {
+        Event::Passphrase(reply) => {
+            assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok())
+        }
+        _ => panic!("expected encrypted key prompt"),
+    }
+    loop {
+        match next(&mut connection) {
+            Event::Connected => break,
+            Event::Output(_) => {}
+            Event::Closed(result) => panic!("failed opening shell: {result:?}"),
+            _ => panic!("unexpected SSH prompt opening shell"),
+        }
+    }
+    assert!(
+        !paths.regulus.exists(),
+        "accept once must not persist the key"
+    );
+    assert!(connection.input(b"printf '\\nregulus-%s\\n' sshd\r".to_vec()));
+    wait_for_line(&mut connection, "regulus-sshd");
+    connection.resize(Size {
+        cols: 91,
+        rows: 37,
+        width: 0,
+        height: 0,
+    });
+    assert!(connection.input(b"i=0; while [ \"$(stty size)\" != \"37 91\" ] && [ \"$i\" -lt 25 ]; do i=$((i+1)); sleep .1; done; printf '\\n'; stty size\r".to_vec()));
+    wait_for_line(&mut connection, "37 91");
+    drop(connection);
+
+    let mut reconnect = connect();
+    match next(&mut reconnect) {
+        Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Always).is_ok()),
+        _ => panic!("accept once must not trust a new connection"),
+    }
+    assert!(matches!(next(&mut reconnect), Event::Passphrase(_)));
+    assert!(paths.regulus.is_file());
+    drop(reconnect);
+    let mut trusted = connect();
+    assert!(matches!(next(&mut trusted), Event::Passphrase(_)));
+    drop(trusted);
+
+    let wrong_key = fs::read_to_string(root.join("user.pub")).unwrap();
+    fs::write(&paths.regulus, format!("[127.0.0.1]:{port} {wrong_key}")).unwrap();
+    assert!(matches!(
+        next(&mut connect()),
+        Event::Closed(Err(SshError::HostChanged(_)))
+    ));
+}
