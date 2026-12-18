@@ -3,6 +3,7 @@
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -170,6 +171,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     let source = root.join("source");
     let data = (0..=255_u8).cycle().take(131_074).collect::<Vec<_>>();
     fs::write(&source, &data).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
     for protocol in [Protocol::Sftp, Protocol::Scp] {
         let upload = || FileCommand::Upload {
             protocol,
@@ -177,6 +179,10 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
             remote: remote.clone(),
         };
         request(upload()).unwrap();
+        assert_eq!(
+            fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
         if protocol == Protocol::Sftp {
             assert!(request(upload()).is_err(), "SFTP upload must not overwrite");
         }

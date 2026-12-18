@@ -9,7 +9,7 @@ use std::{
 use russh::{Channel, ChannelMsg, client};
 use russh_sftp::{
     client::SftpSession,
-    protocol::{FileType, OpenFlags},
+    protocol::{FileAttributes, FileType, OpenFlags},
 };
 use tokio::{
     fs::File,
@@ -287,7 +287,7 @@ pub fn remote_child(directory: &str, name: &str) -> Option<String> {
     valid_name(name).then(|| format!("{}/{name}", directory.trim_end_matches('/')))
 }
 
-async fn local_source(path: &Path) -> Result<(File, u64)> {
+async fn local_source(path: &Path) -> Result<(File, u64, u32)> {
     if !tokio::fs::metadata(path).await?.is_file() {
         return Err(Error::InvalidPath);
     }
@@ -296,7 +296,14 @@ async fn local_source(path: &Path) -> Result<(File, u64)> {
     if !metadata.is_file() {
         return Err(Error::InvalidPath);
     }
-    Ok((file, metadata.len()))
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    Ok((file, metadata.len(), mode))
 }
 
 async fn local_destination(path: &Path) -> Result<(File, tempfile::TempPath)> {
@@ -357,7 +364,7 @@ async fn upload(
     progress: &watch::Sender<Progress>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
-    let (input, total) = local_source(local).await?;
+    let (input, total, mode) = local_source(local).await?;
     if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
         return Err(Error::Cancelled);
     }
@@ -367,9 +374,13 @@ async fn upload(
     }
     let temporary = format!("{dir}/.regulus-{}", regulus_core::Uuid::new_v4());
     let mut output = sftp
-        .open_with_flags(
+        .open_with_flags_and_attributes(
             temporary.clone(),
             OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            FileAttributes {
+                permissions: Some(mode),
+                ..Default::default()
+            },
         )
         .await?;
     let copied = tokio::select! {

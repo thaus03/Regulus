@@ -46,11 +46,11 @@ pub(super) async fn upload(
     progress: &watch::Sender<Progress>,
 ) -> Result<()> {
     let command = command("-t", remote)?;
-    let (input, total) = local_source(local).await?;
+    let (input, total, mode) = local_source(local).await?;
     let mut stream = open_channel(ssh, Some(command)).await?.into_stream();
     tokio::time::timeout(TIMEOUT, async {
         ack(&mut stream).await?;
-        let record = format!("C0644 {total} {}\n", basename(remote)?);
+        let record = format!("C{mode:04o} {total} {}\n", basename(remote)?);
         stream.write_all(record.as_bytes()).await?;
         ack(&mut stream).await
     })
