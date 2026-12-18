@@ -8,8 +8,8 @@ use std::{
 
 use russh::{Channel, ChannelMsg, client};
 use russh_sftp::{
-    client::SftpSession,
-    protocol::{FileAttributes, FileType, OpenFlags},
+    client::{SftpSession, error::Error as SftpError},
+    protocol::{FileAttributes, FileType, OpenFlags, StatusCode},
 };
 use tokio::{
     fs::File,
@@ -159,11 +159,35 @@ pub(crate) async fn serve(ssh: &client::Handle<Handler>, mut commands: Commands)
     {
         if !result.is_closed() {
             let response = execute(ssh, &mut sftp, command, &progress, &mut cancel).await;
+            reset_stale_session(&mut sftp, &response);
             let _ = result.send(response);
         }
     }
     if let Some(session) = sftp {
         let _ = session.close().await;
+    }
+}
+
+fn reset_stale_session(session: &mut Option<SftpSession>, result: &Result<Response>) {
+    fn sftp_error(error: &Error) -> Option<&SftpError> {
+        match error {
+            Error::Sftp(error) => Some(error),
+            Error::Io(error) => error.get_ref()?.downcast_ref(),
+            Error::PartialUpload(error, _) => sftp_error(error),
+            _ => None,
+        }
+    }
+    if let Err(error) = result
+        && match sftp_error(error) {
+            Some(SftpError::Timeout | SftpError::UnexpectedBehavior(_)) => true,
+            Some(SftpError::Status(status)) => matches!(
+                status.status_code,
+                StatusCode::NoConnection | StatusCode::ConnectionLost
+            ),
+            _ => false,
+        }
+    {
+        *session = None;
     }
 }
 
@@ -429,6 +453,31 @@ mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+
+    #[tokio::test]
+    async fn a_closed_sftp_stream_invalidates_the_cached_session() {
+        let (stream, mut peer) = tokio::io::duplex(1024);
+        let server = tokio::spawn(async move {
+            let mut init = [0; 9];
+            peer.read_exact(&mut init).await.unwrap();
+            peer.write_all(b"\0\0\0\x05\x02\0\0\0\x03").await.unwrap();
+            peer.flush().await.unwrap();
+            // Close after the client asks for the directory.
+            peer.read_u32().await.unwrap();
+        });
+        let mut session = Some(SftpSession::new(stream).await.unwrap());
+        let result = session
+            .as_ref()
+            .unwrap()
+            .canonicalize(".")
+            .await
+            .map(|_| Response::Done)
+            .map_err(Error::from);
+        assert!(result.is_err());
+        reset_stale_session(&mut session, &result);
+        assert!(session.is_none());
+        server.await.unwrap();
+    }
 
     #[derive(Default)]
     struct FlushCounter {
