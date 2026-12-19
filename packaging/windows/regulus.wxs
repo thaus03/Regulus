@@ -7,7 +7,7 @@
 
     <StandardDirectory Id="LocalAppDataFolder">
       <Directory Id="InstallFolder" Name="Regulus">
-        <Component Id="RegulusFiles">
+        <Component Id="RegulusFiles" Guid="4fc3fa57-0499-45c2-9430-207ec7549ebf">
           <File Id="RegulusExe" Source="$(var.RegulusExe)" />
           <File Source="$(var.LicensePath)" />
           <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
