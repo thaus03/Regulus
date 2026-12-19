@@ -1,32 +1,704 @@
-use regulus_core::ConnectionSettings;
+mod clipboard;
+mod fallback;
+mod trust;
 
-#[derive(Debug, PartialEq, Eq, thiserror::Error)]
-pub enum RdpError {
-    #[error("o backend RDP ainda não foi implementado")]
-    Unavailable,
+use std::{path::Path, sync::Arc, time::Duration};
+
+use clipboard::{Clipboard, ClipboardAction};
+pub use fallback::launch_system_client;
+pub use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
+use ironrdp::{
+    cliprdr::CliprdrClient,
+    connector::{
+        self, ClientConnector, ClientConnectorState, DesktopSize, Sequence,
+        connection_activation::{ConnectionActivationFactory, ConnectionActivationState},
+    },
+    core::WriteBuf,
+    displaycontrol::client::DisplayControlClient,
+    dvc::DrdynvcClient,
+    graphics::image_processing::PixelFormat,
+    input::Database,
+    pdu::{gcc, nego::SecurityProtocol, rdp::capability_sets::MajorPlatformType},
+    session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, image::DecodedImage},
+};
+use ironrdp_tokio::{FramedWrite as _, TokioFramed};
+use regulus_core::RdpSettings;
+use tokio::{
+    net::TcpStream,
+    sync::{Mutex, mpsc, oneshot, watch},
+    time::timeout,
+};
+use tokio_rustls::{
+    TlsConnector,
+    client::TlsStream,
+    rustls::{self, pki_types::ServerName},
+};
+use trust::{Pins, Verifier, fingerprint};
+use x509_cert::der::Decode as _;
+use zeroize::Zeroizing;
+
+const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
+type Result<T> = std::result::Result<T, RdpError>;
+type Transport = TokioFramed<TlsStream<TcpStream>>;
+
+#[derive(Debug, thiserror::Error)]
+#[error("{0}")]
+pub struct RdpError(pub(crate) &'static str);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Size {
+    pub width: u16,
+    pub height: u16,
 }
 
-#[derive(Debug, Default)]
-pub struct RdpClient;
-
-impl RdpClient {
-    pub fn connect(&self, _settings: &ConnectionSettings) -> Result<(), RdpError> {
-        Err(RdpError::Unavailable)
+impl Size {
+    pub fn new(width: u16, height: u16) -> Self {
+        Self {
+            width: width.clamp(200, 3840) & !1,
+            height: height.clamp(200, 2160),
+        }
     }
 }
 
+pub struct Frame {
+    pub width: u16,
+    pub height: u16,
+    pub rgba: Vec<u8>,
+}
+
+pub enum Trust {
+    Once,
+    Always,
+}
+
+pub enum Event {
+    Certificate {
+        endpoint: String,
+        fingerprint: String,
+        reply: oneshot::Sender<Trust>,
+    },
+    Connected,
+    ResizeUnsupported,
+    Clipboard(String),
+    Closed(String),
+}
+
+pub enum Command {
+    Input(Vec<Operation>),
+    ReleaseInput,
+    Resize(Size),
+    Clipboard(String),
+    Paste(String),
+}
+
+pub struct Connection {
+    pub events: mpsc::UnboundedReceiver<Event>,
+    pub frames: watch::Receiver<Option<Arc<Frame>>>,
+    commands: mpsc::Sender<Command>,
+    _cancel: oneshot::Sender<()>,
+}
+
+impl Connection {
+    pub fn send(&self, command: Command) -> bool {
+        self.commands.try_send(command).is_ok()
+    }
+}
+
+pub struct RdpClient {
+    pins: Arc<Mutex<Pins>>,
+}
+
+impl RdpClient {
+    pub fn new(directory: &Path) -> Self {
+        Self {
+            pins: Arc::new(Mutex::new(Pins::new(directory))),
+        }
+    }
+
+    pub fn connect(
+        &self,
+        settings: RdpSettings,
+        password: Zeroizing<String>,
+        size: Size,
+        wake: impl Fn() + Send + 'static,
+    ) -> std::io::Result<Connection> {
+        let (commands, rx) = mpsc::channel(128);
+        let (tx, events) = mpsc::unbounded_channel();
+        let (frames_tx, frames) = watch::channel(None);
+        let pins = Arc::clone(&self.pins);
+        let (cancel_tx, cancel_rx) = oneshot::channel();
+        std::thread::Builder::new()
+            .name("regulus-rdp".into())
+            .spawn(move || {
+                let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                else {
+                    notify(
+                        &tx,
+                        &wake,
+                        Event::Closed("Não foi possível inicializar o runtime RDP.".into()),
+                    );
+                    return;
+                };
+                let session = async {
+                    let (framed, result) =
+                        establish(settings, password, size, pins, &tx, &wake).await?;
+                    notify(&tx, &wake, Event::Connected);
+                    run(framed, result, rx, &tx, &frames_tx, &wake).await
+                };
+                runtime.block_on(async {
+                tokio::select! {
+                    _ = cancel_rx => {},
+                    result = session => notify(&tx, &wake, Event::Closed(result.err().map_or_else(
+                        || "Sessão RDP encerrada.".into(), |error| error.to_string(),
+                    ))),
+                }
+            });
+            })?;
+        Ok(Connection {
+            events,
+            frames,
+            commands,
+            _cancel: cancel_tx,
+        })
+    }
+}
+
+fn notify(tx: &mpsc::UnboundedSender<Event>, wake: &impl Fn(), event: Event) {
+    if tx.send(event).is_ok() {
+        wake();
+    }
+}
+
+#[allow(deprecated)]
+fn connector_config(settings: &RdpSettings, size: Size) -> connector::Config {
+    connector::Config {
+        credentials: connector::Credentials::UsernamePassword {
+            username: String::new(),
+            password: String::new(),
+        },
+        domain: settings.domain.clone(),
+        enable_tls: false,
+        enable_credssp: true,
+        enable_standard_rdp_security: false,
+        keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
+        keyboard_subtype: 0,
+        keyboard_layout: 0,
+        keyboard_functional_keys_count: 12,
+        connection_type: gcc::ConnectionType::Lan,
+        ime_file_name: String::new(),
+        dig_product_id: String::new(),
+        desktop_size: DesktopSize {
+            width: size.width,
+            height: size.height,
+        },
+        monitor_layout: None,
+        bitmap: None,
+        client_build: 0,
+        client_name: "Regulus".into(),
+        client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
+        platform: if cfg!(windows) {
+            MajorPlatformType::WINDOWS
+        } else {
+            MajorPlatformType::UNIX
+        },
+        enable_server_pointer: true,
+        request_data: None,
+        autologon: false,
+        enable_audio_playback: false,
+        enable_audio_capture: false,
+        redirect_multiple_audio_devices: false,
+        audio_playback_mode: None,
+        compression_type: None,
+        pointer_software_rendering: true,
+        multitransport_flags: None,
+        support_dyn_vc_gfx_protocol: false,
+        rdp_version: gcc::RdpVersion::V5_PLUS,
+        performance_flags: Default::default(),
+        desktop_scale_factor: 0,
+        desktop_physical_size: None,
+        desktop_orientation: None,
+        device_scale_factor: None,
+        monitor_extended_layout: None,
+        relative_mouse_input: false,
+        hardware_id: None,
+        license_cache: None,
+        timezone_info: Default::default(),
+        dynamic_time_zone: None,
+        alternate_shell: String::new(),
+        work_dir: String::new(),
+        remote_application_mode: false,
+        rail_support_level: ironrdp::pdu::rdp::capability_sets::RailSupportLevel::empty(),
+    }
+}
+
+struct NoNetwork;
+
+impl ironrdp_tokio::NetworkClient for NoNetwork {
+    async fn send(
+        &mut self,
+        _: &connector::sspi::generator::NetworkRequest,
+    ) -> connector::ConnectorResult<Vec<u8>> {
+        Err(connector::general_err!(
+            "External authentication requests are not supported"
+        ))
+    }
+}
+
+async fn establish(
+    settings: RdpSettings,
+    password: Zeroizing<String>,
+    size: Size,
+    pins: Arc<Mutex<Pins>>,
+    tx: &mpsc::UnboundedSender<Event>,
+    wake: &impl Fn(),
+) -> Result<(Transport, connector::ConnectionResult)> {
+    let host = settings
+        .connection
+        .host
+        .trim()
+        .trim_start_matches('[')
+        .trim_end_matches(']');
+    let port = settings.connection.port;
+    let endpoint = fallback::endpoint(host, port).to_ascii_lowercase();
+    let pin = pins
+        .lock()
+        .await
+        .get(&endpoint)
+        .map_err(|_| RdpError("Não foi possível ler os certificados RDP salvos."))?;
+    let tcp = timeout(NETWORK_TIMEOUT, TcpStream::connect((host, port)))
+        .await
+        .map_err(|_| RdpError("Tempo limite ao conectar ao servidor RDP."))?
+        .map_err(|_| RdpError("Não foi possível conectar ao servidor RDP."))?;
+    let local = tcp
+        .local_addr()
+        .map_err(|_| RdpError("Endereço local RDP indisponível."))?;
+    let config = connector_config(&settings, size);
+    let mut connector = ClientConnector::new(config.clone(), local);
+    connector.attach_static_channel(CliprdrClient::new(Box::new(Clipboard::default())));
+    connector.attach_static_channel(
+        DrdynvcClient::new().with_dynamic_channel(DisplayControlClient::new(|_| Ok(Vec::new()))),
+    );
+    let mut framed = TokioFramed::new(tcp);
+    let begin = timeout(
+        NETWORK_TIMEOUT,
+        ironrdp_tokio::connect_begin(&mut framed, &mut connector),
+    )
+    .await
+    .map_err(|_| RdpError("Tempo limite na negociação RDP."))?
+    .map_err(|_| RdpError("O servidor não negociou RDP com TLS e NLA/CredSSP."))?;
+    if !matches!(connector.state, ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol, .. }
+        if matches!(selected_protocol, SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX))
+    {
+        return Err(RdpError(
+            "O servidor não negociou RDP com TLS e NLA/CredSSP.",
+        ));
+    }
+    let (tcp, leftover) = framed.into_inner();
+    if !leftover.is_empty() {
+        return Err(RdpError("Dados inesperados antes da negociação TLS."));
+    }
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let verifier = Arc::new(Verifier {
+        provider: provider.clone(),
+        pin,
+        changed: false.into(),
+    });
+    let tls_config = rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|_| RdpError("Configuração TLS indisponível."))?
+        .dangerous()
+        .with_custom_certificate_verifier(verifier.clone())
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(host.to_owned())
+        .map_err(|_| RdpError("Nome de servidor RDP inválido."))?;
+    let tls = timeout(
+        NETWORK_TIMEOUT,
+        TlsConnector::from(Arc::new(tls_config)).connect(server_name, tcp),
+    )
+    .await
+    .map_err(|_| RdpError("Tempo limite na negociação TLS."))?
+    .map_err(|_| {
+        if verifier.changed() {
+            RdpError("O certificado RDP mudou. A conexão foi bloqueada.")
+        } else {
+            RdpError("Falha na verificação TLS do servidor RDP.")
+        }
+    })?;
+    let cert = tls
+        .get_ref()
+        .1
+        .peer_certificates()
+        .and_then(|certs| certs.first())
+        .ok_or(RdpError("O servidor não apresentou um certificado TLS."))?;
+    let fingerprint = fingerprint(cert.as_ref());
+    let cert = x509_cert::Certificate::from_der(cert.as_ref())
+        .map_err(|_| RdpError("Certificado RDP inválido."))?;
+    let key = cert
+        .tbs_certificate
+        .subject_public_key_info
+        .subject_public_key
+        .as_bytes()
+        .ok_or(RdpError("Chave pública TLS inválida."))?
+        .to_vec();
+    if verifier.pin.is_none() {
+        let (reply, choice) = oneshot::channel();
+        notify(
+            tx,
+            wake,
+            Event::Certificate {
+                endpoint: endpoint.clone(),
+                fingerprint: fingerprint.clone(),
+                reply,
+            },
+        );
+        let choice = choice
+            .await
+            .map_err(|_| RdpError("Certificado RDP não aceito."))?;
+        pins.lock()
+            .await
+            .accept(&endpoint, &fingerprint, matches!(choice, Trust::Always))
+            .map_err(|_| {
+                RdpError("Não foi possível confirmar o certificado RDP. Ele pode ter mudado.")
+            })?;
+    }
+    connector.config.credentials = connector::Credentials::UsernamePassword {
+        username: settings.connection.username.unwrap_or_default(),
+        password: password.as_str().to_owned(),
+    };
+    drop(password);
+    let upgraded = ironrdp_tokio::mark_as_upgraded(begin, &mut connector);
+    let mut framed = TokioFramed::new(tls);
+    let mut result = timeout(
+        NETWORK_TIMEOUT,
+        ironrdp_tokio::connect_finalize(
+            upgraded,
+            connector,
+            &mut framed,
+            &mut NoNetwork,
+            host.into(),
+            key,
+            None,
+        ),
+    )
+    .await
+    .map_err(|_| RdpError("Tempo limite durante a autenticação RDP."))?
+    .and_then(connector::ConnectionOutcome::into_connected)
+    .map_err(|_| RdpError("Falha na autenticação NLA ou na inicialização da sessão RDP."))?;
+    result.activation_factory =
+        ConnectionActivationFactory::new(config, result.io_channel_id, result.user_channel_id);
+    Ok((framed, result))
+}
+
+const SESSION_ERROR: RdpError = RdpError("Falha no protocolo da sessão RDP.");
+
+async fn run(
+    mut framed: Transport,
+    result: connector::ConnectionResult,
+    mut commands: mpsc::Receiver<Command>,
+    events: &mpsc::UnboundedSender<Event>,
+    frames: &watch::Sender<Option<Arc<Frame>>>,
+    wake: &impl Fn(),
+) -> Result<()> {
+    let mut image = new_image(result.desktop_size)?;
+    let mut stage = ActiveStageBuilder {
+        static_channels: result.static_channels,
+        user_channel_id: result.user_channel_id,
+        io_channel_id: result.io_channel_id,
+        message_channel_id: result.message_channel_id,
+        share_id: result.share_id,
+        compression_type: result.compression_type,
+        enable_server_pointer: result.enable_server_pointer,
+        pointer_software_rendering: result.pointer_software_rendering,
+    }
+    .build();
+    let mut input = Database::new();
+    let mut clipboard = None;
+    let mut resize = None;
+    let display_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+    let mut next_frame = tokio::time::Instant::now();
+    let mut dirty = true;
+    loop {
+        let mut outputs = tokio::select! {
+            command = commands.recv() => match command {
+                None => return Ok(()),
+                Some(Command::Resize(size)) => { resize = Some(size); Vec::new() }
+                Some(Command::Clipboard(text)) => {
+                    set_clipboard(&mut framed, &mut stage, &mut clipboard, text).await?;
+                    Vec::new()
+                }
+                Some(Command::Paste(text)) => {
+                    set_clipboard(&mut framed, &mut stage, &mut clipboard, text).await?;
+                    let ctrl = Scancode::from_u16(0x1d);
+                    let v = Scancode::from_u16(0x2f);
+                    let held = input.is_key_pressed(ctrl);
+                    let keys = input.apply((!held).then_some(Operation::KeyPressed(ctrl)).into_iter()
+                        .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
+                        .chain((!held).then_some(Operation::KeyReleased(ctrl))));
+                    stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
+                }
+                Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
+                Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
+            },
+            packet = framed.read_pdu() => {
+                let (action, data) = packet.map_err(|_| RdpError("O servidor RDP fechou a conexão."))?;
+                stage.process(&mut image, action, &data, framed.last_read_at()).map_err(|_| SESSION_ERROR)?
+            }
+            () = tokio::time::sleep_until(display_deadline), if resize.is_some() && stage.display_control_capabilities().is_none() => Vec::new(),
+            () = tokio::time::sleep_until(next_frame), if dirty => {
+                frames.send_replace(Some(Arc::new(Frame { width: image.width(), height: image.height(), rgba: image.data().to_vec() })));
+                next_frame = tokio::time::Instant::now() + Duration::from_millis(33);
+                dirty = false;
+                wake();
+                Vec::new()
+            }
+        };
+        for output in outputs.drain(..) {
+            match output {
+                ActiveStageOutput::ResponseFrame(bytes) => write(&mut framed, &bytes).await?,
+                ActiveStageOutput::GraphicsUpdate(_) => dirty = true,
+                ActiveStageOutput::Terminate(_) => return Ok(()),
+                ActiveStageOutput::DeactivateAll => {
+                    image = timeout(
+                        NETWORK_TIMEOUT,
+                        reactivate(&mut framed, &mut stage, &result.activation_factory),
+                    )
+                    .await
+                    .map_err(|_| SESSION_ERROR)??;
+                    dirty = true;
+                }
+                _ => {}
+            }
+        }
+        dirty |= stage.take_graphics_output_reset().is_some();
+        if let Some(size) = resize {
+            if size.width == image.width() && size.height == image.height() {
+                resize = None;
+            } else if let Some(Ok(bytes)) =
+                stage.encode_resize(u32::from(size.width), u32::from(size.height), None, None)
+            {
+                write(&mut framed, &bytes).await?;
+                resize = None;
+            } else if tokio::time::Instant::now() >= display_deadline {
+                notify(events, wake, Event::ResizeUnsupported);
+                resize = None;
+            }
+        }
+        drain_clipboard(&mut framed, &mut stage, &clipboard, events, wake).await?;
+    }
+}
+
+fn new_image(size: DesktopSize) -> Result<DecodedImage> {
+    if size.width == 0 || size.height == 0 || size.width > 8192 || size.height > 4320 {
+        return Err(RdpError("Resolução RDP inválida."));
+    }
+    Ok(DecodedImage::new(
+        PixelFormat::RgbA32,
+        size.width,
+        size.height,
+    ))
+}
+
+async fn write(framed: &mut Transport, frame: &[u8]) -> Result<()> {
+    timeout(NETWORK_TIMEOUT, framed.write_all(frame))
+        .await
+        .map_err(|_| SESSION_ERROR)?
+        .map_err(|_| SESSION_ERROR)
+}
+
+async fn reactivate(
+    framed: &mut Transport,
+    stage: &mut ActiveStage,
+    factory: &ConnectionActivationFactory,
+) -> Result<DecodedImage> {
+    let mut activation = factory.create();
+    let mut buf = WriteBuf::new();
+    while !activation.state().is_terminal() {
+        ironrdp_tokio::single_sequence_step(framed, &mut activation, &mut buf)
+            .await
+            .map_err(|_| SESSION_ERROR)?;
+    }
+    let ConnectionActivationState::Finalized {
+        desktop_size,
+        share_id,
+        static_channel_chunk_size,
+        enable_server_pointer,
+        pointer_software_rendering,
+        ..
+    } = activation.connection_activation_state()
+    else {
+        return Err(SESSION_ERROR);
+    };
+    if !stage.reactivate(
+        factory.io_channel_id(),
+        factory.user_channel_id(),
+        share_id,
+        enable_server_pointer,
+        pointer_software_rendering,
+        static_channel_chunk_size,
+    ) {
+        return Err(SESSION_ERROR);
+    }
+    new_image(desktop_size)
+}
+
+async fn set_clipboard(
+    framed: &mut Transport,
+    stage: &mut ActiveStage,
+    clipboard: &mut Option<String>,
+    text: String,
+) -> Result<()> {
+    if text.len() <= (clipboard::LIMIT - 32) / 2 && clipboard.as_ref() != Some(&text) {
+        *clipboard = Some(text);
+        if let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>()
+            && channel.is_ready()
+        {
+            let messages = channel
+                .initiate_copy(&clipboard::FORMATS)
+                .map_err(|_| SESSION_ERROR)?;
+            write(
+                framed,
+                &stage
+                    .process_svc_processor_messages(messages)
+                    .map_err(|_| SESSION_ERROR)?,
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
+
+async fn drain_clipboard(
+    framed: &mut Transport,
+    stage: &mut ActiveStage,
+    local: &Option<String>,
+    events: &mpsc::UnboundedSender<Event>,
+    wake: &impl Fn(),
+) -> Result<()> {
+    use ironrdp::cliprdr::pdu::{FileContentsResponse, FormatDataResponse};
+    let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else {
+        return Ok(());
+    };
+    let Some(backend) = channel.downcast_backend_mut::<Clipboard>() else {
+        return Ok(());
+    };
+    for action in std::mem::take(&mut backend.actions) {
+        let channel = stage
+            .get_svc_processor_mut::<CliprdrClient>()
+            .ok_or(SESSION_ERROR)?;
+        let messages = match action {
+            ClipboardAction::Advertise => channel.initiate_copy(if local.is_some() {
+                &clipboard::FORMATS
+            } else {
+                &[]
+            }),
+            ClipboardAction::RemoteOffer(true) if channel.is_ready() => {
+                channel.initiate_paste(clipboard::TEXT)
+            }
+            ClipboardAction::Provide(format) => channel.submit_format_data(
+                local
+                    .as_deref()
+                    .filter(|_| format == clipboard::TEXT)
+                    .map_or_else(
+                        FormatDataResponse::new_error,
+                        FormatDataResponse::new_unicode_string,
+                    ),
+            ),
+            ClipboardAction::DenyFile(stream_id) => {
+                channel.submit_file_contents(FileContentsResponse::new_error(stream_id))
+            }
+            ClipboardAction::Receive(text) => {
+                notify(events, wake, Event::Clipboard(text));
+                continue;
+            }
+            _ => continue,
+        }
+        .map_err(|_| SESSION_ERROR)?;
+        write(
+            framed,
+            &stage
+                .process_svc_processor_messages(messages)
+                .map_err(|_| SESSION_ERROR)?,
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
-mod tests {
+mod smoke {
     use super::*;
+    use regulus_core::ConnectionSettings;
 
     #[test]
-    fn connect_reports_unavailable() {
-        let settings = ConnectionSettings {
-            host: "rdp.example.test".into(),
-            port: 3389,
-            username: None,
+    #[ignore = "requires a loopback FreeRDP shadow server with NLA"]
+    fn loopback_tls_nla() {
+        let dir = tempfile::tempdir().unwrap();
+        let client = RdpClient::new(dir.path());
+        let password_file = std::env::var_os("REGULUS_RDP_SMOKE_PASSWORD_FILE").unwrap();
+        let password = Zeroizing::new(std::fs::read_to_string(password_file).unwrap());
+        let settings = RdpSettings {
+            connection: ConnectionSettings {
+                host: "127.0.0.1".into(),
+                port: 33991,
+                username: Some("regulus-smoke".into()),
+            },
+            domain: None,
         };
-
-        assert_eq!(RdpClient.connect(&settings), Err(RdpError::Unavailable));
+        let mut connection = client
+            .connect(
+                settings,
+                Zeroizing::new(password.trim_end().to_owned()),
+                Size::new(1024, 768),
+                || {},
+            )
+            .unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .unwrap()
+            .block_on(async {
+                timeout(Duration::from_secs(25), async {
+                    let Some(Event::Certificate {
+                        endpoint,
+                        fingerprint,
+                        reply,
+                    }) = connection.events.recv().await
+                    else {
+                        panic!("Expected a certificate prompt before authentication");
+                    };
+                    assert_eq!(fingerprint.len(), 64);
+                    reply.send(Trust::Always).ok().unwrap();
+                    match connection.events.recv().await {
+                        Some(Event::Connected) => {}
+                        Some(Event::Closed(error)) => panic!("{error}"),
+                        _ => panic!("Expected an active session"),
+                    }
+                    assert_eq!(
+                        Pins::new(dir.path()).get(&endpoint).unwrap(),
+                        Some(fingerprint)
+                    );
+                    loop {
+                        connection.frames.changed().await.unwrap();
+                        if let Some(frame) = connection.frames.borrow_and_update().as_ref()
+                            && frame
+                                .rgba
+                                .as_chunks::<4>()
+                                .0
+                                .iter()
+                                .any(|pixel| pixel[..3] != [0, 0, 0])
+                        {
+                            assert_eq!(
+                                frame.rgba.len(),
+                                usize::from(frame.width) * usize::from(frame.height) * 4
+                            );
+                            break;
+                        }
+                    }
+                })
+                .await
+                .expect("Timed out waiting for the remote desktop");
+            });
     }
 }

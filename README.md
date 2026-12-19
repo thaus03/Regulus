@@ -1,7 +1,7 @@
 # Regulus
 Cliente desktop em Rust para conexões SSH e RDP e transferências SFTP, inspirado no MobaXterm. O Regulus tem como alvo Windows e Linux.
 
-Organize sessões SSH e RDP em pastas, busque por nome ou host e guarde senhas em um cofre local. SSH já funciona em abas; RDP ainda não conecta.
+Organize sessões SSH e RDP em pastas, busque por nome ou host e guarde senhas em um cofre local. SSH e RDP funcionam em abas.
 
 ## Requisitos
 
@@ -64,9 +64,18 @@ O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta d
 
 Acrescente `--features scp` antes de `-- --ignored` para cobrir também o SCP.
 
+## Área de trabalho RDP
+
+Crie uma sessão **RDP** com usuário, senha no cofre e domínio, se necessário. Desbloqueie o cofre e clique em **Conectar** ou dê duplo clique na sessão. O cliente integrado exige **TLS com NLA/CredSSP**; não recua para TLS sem NLA nem para RDP legado.
+
+Na primeira conexão, compare o fingerprint **SHA-256** do certificado com uma fonte confiável. **Aceitar uma vez** vale para aquela conexão; **Aceitar sempre** fixa o certificado para o host e a porta em `rdp-certs.toml`, no perfil do Regulus. Um certificado diferente bloqueia a conexão sem opção de ignorar o alerta.
+
+Clique na área remota para enviar teclado e mouse. O tamanho da aba determina a resolução solicitada; sem suporte ao canal de ajuste, o Regulus reconecta com a nova resolução, desde que o cofre esteja desbloqueado. Texto copiado no remoto chega à área de transferência local quando a aba está ativa. Para enviar texto local, use o atalho de colar ou **Enviar área de transferência**.
+
+**Abrir no cliente do sistema** lança o mstsc no Windows ou um cliente FreeRDP no Linux. O cliente externo aplica sua própria política de confiança e não lê `rdp-certs.toml`. A senha do cofre não é repassada: o mstsc solicita as credenciais, e o FreeRDP as lê da entrada padrão (inicie o Regulus em um terminal se precisar do prompt). O FreeRDP exige NLA e rejeita certificados não confiáveis. O mstsc é configurado para exigir autenticação do servidor e habilitar CredSSP; a imposição de NLA ainda será verificada no Windows.
+
 ## Roadmap
 
-- Sessões RDP integradas, com alternativa via cliente externo.
 - Encaminhamento X11 e tunelamento SSH em sprints futuras.
 - Assistente de IA integrado ao terminal, a avaliar após a estabilização do aplicativo.
 

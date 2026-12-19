@@ -16,7 +16,9 @@ scp = ["regulus-ssh/scp"]
 eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wgpu", "x11"] }
 wgpu = { version = "27.0.1", default-features = false, features = ["gles", "vulkan", "wgsl"] }
 alacritty_terminal = { version = "0.26", default-features = false }
+arboard = { version = "3.7", default-features = false }
 regulus-core.workspace = true
+regulus-rdp = { path = "../regulus-rdp" }
 regulus-ssh = { path = "../regulus-ssh" }
 regulus-vault = { path = "../regulus-vault" }
 tempfile.workspace = true

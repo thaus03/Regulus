@@ -1,0 +1,482 @@
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use eframe::egui;
+use regulus_core::{RdpSettings, Session, SessionTarget, Uuid};
+use regulus_rdp::{
+    Command, Connection, Event, MouseButton, MousePosition, Operation, RdpClient, Size, Trust,
+    WheelRotations,
+};
+use regulus_vault::Vault;
+use zeroize::Zeroizing;
+
+use crate::rdp_input::Keyboard;
+
+#[derive(Default)]
+pub struct RdpTabs {
+    client: Option<RdpClient>,
+    tabs: Vec<Tab>,
+    active: Option<Uuid>,
+}
+
+struct Certificate {
+    endpoint: String,
+    fingerprint: String,
+    reply: tokio::sync::oneshot::Sender<Trust>,
+}
+
+struct Tab {
+    id: Uuid,
+    session: Session,
+    connection: Option<Connection>,
+    certificate: Option<Certificate>,
+    status: String,
+    connected: bool,
+    texture: Option<egui::TextureHandle>,
+    frame_size: Option<Size>,
+    size: Size,
+    requested: Size,
+    layout: Option<(Size, Instant)>,
+    reconnect: bool,
+    keyboard: Keyboard,
+    input_active: bool,
+    clipboard: Option<String>,
+}
+
+impl RdpTabs {
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        session: Session,
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) {
+        let size = Size::new(1024, 768);
+        let mut tab = Tab {
+            id: Uuid::new_v4(),
+            session,
+            connection: None,
+            certificate: None,
+            status: String::new(),
+            connected: false,
+            texture: None,
+            frame_size: None,
+            size,
+            requested: size,
+            layout: None,
+            reconnect: false,
+            keyboard: Keyboard::default(),
+            input_active: false,
+            clipboard: None,
+        };
+        let client = self.client.get_or_insert_with(|| RdpClient::new(dir));
+        tab.start(ctx, client, vault);
+        self.active = Some(tab.id);
+        self.tabs.push(tab);
+    }
+
+    pub fn hide(&mut self) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
+            tab.release_input();
+        }
+        self.active = None;
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        for tab in &mut self.tabs {
+            tab.poll(ctx);
+        }
+    }
+
+    pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.tabs.is_empty() {
+            return false;
+        }
+        let mut close = None;
+        let mut select = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("rdp-tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in &self.tabs {
+                        ui.push_id(tab.id, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.active == Some(tab.id),
+                                    format!("{} · RDP", tab.session.name),
+                                )
+                                .clicked()
+                            {
+                                select = Some(tab.id);
+                            }
+                            if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
+                                close = Some(tab.id);
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(id) = close {
+            self.tabs.retain(|tab| tab.id != id);
+            if self.active == Some(id) {
+                self.active = None;
+            }
+        }
+        if let Some(id) = select {
+            self.hide();
+            self.active = Some(id);
+        }
+        select.is_some()
+    }
+
+    pub fn workspace(&mut self, ui: &mut egui::Ui, vault: Option<&Vault>, blocked: bool) -> bool {
+        let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.certificate.is_some());
+        let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) else {
+            return false;
+        };
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        ui.push_id(tab.id, |ui| tab.show(ui, client, vault, allow_input));
+        true
+    }
+
+    pub fn prompt(&mut self, ctx: &egui::Context) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.certificate.is_some()) else {
+            return false;
+        };
+        let cert = tab.certificate.as_ref().unwrap();
+        let choice = egui::Modal::new(egui::Id::new(("rdp-certificate", tab.id))).show(ctx, |ui| {
+            ui.heading("Certificado RDP desconhecido");
+            ui.label(&cert.endpoint);
+            ui.label("Compare o fingerprint SHA-256 com uma fonte confiável:");
+            ui.monospace(&cert.fingerprint);
+            ui.horizontal(|ui| {
+                if ui.button("Aceitar uma vez").clicked() {
+                    Some(Some(Trust::Once))
+                } else if ui.button("Aceitar sempre").clicked() {
+                    Some(Some(Trust::Always))
+                } else if ui.button("Cancelar").clicked() {
+                    Some(None)
+                } else {
+                    None
+                }
+            })
+            .inner
+        });
+        let dismissed = choice.should_close();
+        if let Some(decision) = choice.inner.or(dismissed.then_some(None))
+            && let Some(cert) = tab.certificate.take()
+            && let Some(trust) = decision
+        {
+            let _ = cert.reply.send(trust);
+        }
+        true
+    }
+}
+
+fn settings(session: &Session) -> &RdpSettings {
+    let SessionTarget::Rdp(settings) = &session.target else {
+        unreachable!("RDP tab")
+    };
+    settings
+}
+
+fn password(session: &Session, vault: Option<&Vault>) -> Result<Zeroizing<String>, String> {
+    let id = session
+        .credential_id
+        .ok_or("Salve uma senha no cofre para esta sessão RDP.")?;
+    let vault = vault
+        .filter(|vault| vault.is_unlocked())
+        .ok_or("Desbloqueie o cofre para usar a senha da sessão RDP.")?;
+    let password = vault
+        .get_password(id)
+        .map_err(|error| error.to_string())?
+        .ok_or("A senha da sessão RDP não foi encontrada no cofre.")?;
+    Ok(Zeroizing::new(password.to_owned()))
+}
+
+impl Tab {
+    fn start(&mut self, ctx: &egui::Context, client: &RdpClient, vault: Option<&Vault>) {
+        self.connection = None;
+        self.certificate = None;
+        self.texture = None;
+        self.frame_size = None;
+        self.connected = false;
+        self.reconnect = false;
+        self.clipboard = None;
+        self.keyboard.reset();
+        self.input_active = false;
+        self.requested = self.size;
+        self.status = "Conectando…".into();
+        let ctx = ctx.clone();
+        match password(&self.session, vault).and_then(|password| {
+            client
+                .connect(
+                    settings(&self.session).clone(),
+                    password,
+                    self.size,
+                    move || ctx.request_repaint(),
+                )
+                .map_err(|_| "Não foi possível iniciar a sessão RDP.".into())
+        }) {
+            Ok(connection) => self.connection = Some(connection),
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(connection) = &mut self.connection else {
+            return;
+        };
+        let mut closed = false;
+        while let Ok(event) = connection.events.try_recv() {
+            match event {
+                Event::Certificate {
+                    endpoint,
+                    fingerprint,
+                    reply,
+                } => {
+                    self.certificate = Some(Certificate {
+                        endpoint,
+                        fingerprint,
+                        reply,
+                    });
+                    self.status = "Aguardando confirmação do certificado…".into();
+                }
+                Event::Connected => {
+                    self.connected = true;
+                    self.status = "Conectado".into();
+                }
+                Event::ResizeUnsupported => self.reconnect = true,
+                Event::Clipboard(text) => self.clipboard = Some(text),
+                Event::Closed(status) => {
+                    self.status = status;
+                    closed = true;
+                }
+            }
+        }
+        if closed {
+            self.connection = None;
+            self.connected = false;
+            self.certificate = None;
+            self.reconnect = false;
+            self.texture = None;
+            self.frame_size = None;
+        } else if connection.frames.has_changed().unwrap_or(false)
+            && let Some(frame) = connection.frames.borrow_and_update().as_ref()
+        {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [usize::from(frame.width), usize::from(frame.height)],
+                &frame.rgba,
+            );
+            self.frame_size = Some(Size {
+                width: frame.width,
+                height: frame.height,
+            });
+            if let Some(texture) = &mut self.texture {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.texture = Some(ctx.load_texture(
+                    format!("rdp-{}", self.id),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    fn send(&mut self, command: Command) {
+        if let Some(connection) = &self.connection
+            && !connection.send(command)
+        {
+            self.connection = None;
+            self.connected = false;
+            self.status = "A fila de entrada RDP foi interrompida. Reconecte a sessão.".into();
+        }
+    }
+
+    fn release_input(&mut self) {
+        if self.input_active {
+            self.send(Command::ReleaseInput);
+            self.keyboard.reset();
+            self.input_active = false;
+        }
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &RdpClient,
+        vault: Option<&Vault>,
+        allow_input: bool,
+    ) {
+        let mut fallback = false;
+        let mut restart = false;
+        let mut share_clipboard = false;
+        ui.horizontal(|ui| {
+            ui.label(&self.status);
+            restart = self.connection.is_none() && ui.button("Reconectar").clicked();
+            fallback = ui.button("Abrir no cliente do sistema").clicked();
+            share_clipboard = self.connected
+                && allow_input
+                && ui.button("Enviar área de transferência").clicked();
+        });
+        if fallback && let Err(error) = regulus_rdp::launch_system_client(settings(&self.session)) {
+            self.status = error.to_string();
+        }
+        if share_clipboard {
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                Ok(text) => self.send(Command::Clipboard(text)),
+                Err(_) => {
+                    self.status = "Não foi possível ler texto da área de transferência.".into()
+                }
+            }
+        }
+        if allow_input && let Some(text) = self.clipboard.take() {
+            ui.ctx().copy_text(text);
+        }
+        let space = ui.available_size();
+        if space.x < 1.0 || space.y < 1.0 {
+            self.release_input();
+            return;
+        }
+        let pixels = space * ui.ctx().pixels_per_point();
+        let size = Size::new(pixels.x.round() as u16, pixels.y.round() as u16);
+        if self.layout.is_none_or(|(previous, _)| previous != size) {
+            self.layout = Some((size, Instant::now()));
+        }
+        if let Some((size, since)) = self.layout {
+            let debounce = Duration::from_millis(300);
+            if since.elapsed() >= debounce {
+                self.size = size;
+                if self.connected && self.requested != size && !self.reconnect {
+                    self.send(Command::Resize(size));
+                    self.requested = size;
+                }
+            } else if self.connected && self.requested != size {
+                ui.ctx()
+                    .request_repaint_after(debounce.saturating_sub(since.elapsed()));
+            }
+        }
+        if restart || (self.reconnect && self.size == size && allow_input) {
+            if !self.reconnect || vault.is_some_and(Vault::is_unlocked) {
+                self.size = size;
+                self.start(ui.ctx(), client, vault);
+            } else {
+                self.status = "Desbloqueie o cofre para reconectar na nova resolução.".into();
+            }
+        }
+        let (Some(texture), Some(remote)) = (&self.texture, self.frame_size) else {
+            return;
+        };
+        let (canvas, response) = ui.allocate_exact_size(space, egui::Sense::click_and_drag());
+        let fit = (canvas.width() / f32::from(remote.width))
+            .min(canvas.height() / f32::from(remote.height));
+        let rect = egui::Rect::from_center_size(
+            canvas.center(),
+            egui::vec2(f32::from(remote.width), f32::from(remote.height)) * fit,
+        );
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        if allow_input && response.is_pointer_button_down_on() {
+            response.request_focus();
+        }
+        let focused = allow_input
+            && self.connected
+            && response.has_focus()
+            && ui.input(|state| state.focused);
+        if !focused {
+            self.release_input();
+            return;
+        }
+        self.input_active = true;
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        ui.ctx().output_mut(|output| {
+            output.ime = Some(egui::output::IMEOutput {
+                rect,
+                cursor_rect: rect,
+            });
+        });
+        let (events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        let mut operations = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            match event {
+                egui::Event::Paste(text) => {
+                    if !operations.is_empty() {
+                        self.send(Command::Input(std::mem::take(&mut operations)));
+                    }
+                    self.send(Command::Paste(text.clone()));
+                }
+                egui::Event::PointerMoved(pos) if rect.contains(*pos) || response.dragged() => {
+                    operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    ..
+                } if !pressed || rect.contains(*pos) => {
+                    let button = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Extra1 => MouseButton::X1,
+                        egui::PointerButton::Extra2 => MouseButton::X2,
+                    };
+                    operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
+                    operations.push(if *pressed {
+                        Operation::MouseButtonPressed(button)
+                    } else {
+                        Operation::MouseButtonReleased(button)
+                    });
+                }
+                egui::Event::MouseWheel { unit, delta, .. } if response.hovered() => {
+                    let factor = match unit {
+                        egui::MouseWheelUnit::Point => 3.0,
+                        _ => 120.0,
+                    };
+                    for (is_vertical, delta) in [(true, delta.y), (false, -delta.x)] {
+                        let rotation_units = (delta * factor).round().clamp(-255.0, 255.0) as i16;
+                        if rotation_units != 0 {
+                            operations.push(Operation::WheelRotations(WheelRotations {
+                                is_vertical,
+                                rotation_units,
+                            }));
+                        }
+                    }
+                }
+                event => operations.extend(self.keyboard.key(event, events.get(index + 1))),
+            }
+        }
+        operations.extend(self.keyboard.release_modifiers(modifiers));
+        if !operations.is_empty() {
+            self.send(Command::Input(operations));
+        }
+    }
+}
+
+fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
+    MousePosition {
+        x: (((pos.x - rect.left()) / rect.width()) * f32::from(size.width))
+            .clamp(0.0, f32::from(size.width - 1)) as u16,
+        y: (((pos.y - rect.top()) / rect.height()) * f32::from(size.height))
+            .clamp(0.0, f32::from(size.height - 1)) as u16,
+    }
+}

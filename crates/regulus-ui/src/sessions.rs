@@ -1,5 +1,5 @@
 use eframe::egui;
-use regulus_core::{Entry, SessionTarget, Uuid};
+use regulus_core::{Entry, Uuid};
 
 #[derive(Clone, Copy)]
 pub enum TreeAction {
@@ -48,7 +48,7 @@ pub fn show_tree(
                         ui.selectable_label(selected == Some(id), &session.name)
                     })
                     .inner;
-                if response.double_clicked() && matches!(session.target, SessionTarget::Ssh(_)) {
+                if response.double_clicked() {
                     *action = Some(TreeAction::Connect(id));
                 } else if response.clicked() {
                     *action = Some(TreeAction::Select(id));
