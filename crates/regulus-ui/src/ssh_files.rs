@@ -322,7 +322,7 @@ impl FilePanel {
             )
             .show_inside(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    let compact = ui.available_height() < 180.0;
+                    let compact = ui.available_height() < 260.0;
                     if compact {
                         egui::ScrollArea::vertical()
                             .id_salt("compact-panel")
@@ -545,11 +545,7 @@ impl FilePanel {
         if let Some(message) = &self.message {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        let reserve = if self.queue.is_empty() {
-            65.0
-        } else {
-            (ui.available_height() * 0.4).max(50.0)
-        };
+        let reserve = transfer_space(ui.available_height(), self.queue.is_empty());
         let columns = FileColumns::new(ui.available_width() - 10.0);
         columns.header(ui);
         let height = (ui.available_height() - reserve).max(if short { 96.0 } else { 0.0 });
@@ -884,6 +880,14 @@ fn path_width(available: f32) -> f32 {
     }
 }
 
+fn transfer_space(available: f32, empty: bool) -> f32 {
+    if empty {
+        36.0
+    } else {
+        (available * 0.4).max(50.0)
+    }
+}
+
 fn path_tail(ui: &egui::Ui, path: &str, width: f32) -> String {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let fits = |text: &str| {
@@ -1107,6 +1111,13 @@ mod tests {
         assert_eq!(path_width(112.0), 112.0);
         assert_eq!(path_width(214.0), 214.0);
         assert_eq!(path_width(440.0), 300.0);
+    }
+
+    #[test]
+    fn empty_queue_leaves_room_for_file_rows_after_a_wrapped_toolbar() {
+        let after_toolbar = 100.0;
+        let header = 32.0;
+        assert!(after_toolbar - header - transfer_space(after_toolbar, true) >= 32.0);
     }
 
     use super::*;
