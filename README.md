@@ -3,6 +3,28 @@ Cliente desktop em Rust para conexões SSH e RDP e transferências SFTP, inspira
 
 Organize sessões SSH e RDP em pastas, busque por nome ou host e guarde senhas em um cofre local. SSH e RDP funcionam em abas.
 
+## Instalar uma versão
+
+Baixe o pacote x86-64 e o arquivo `SHA256SUMS` na página de [Releases](https://github.com/thaus03/Regulus/releases). Os pacotes oficiais não incluem o SCP legado nem são assinados.
+
+- **Windows:** abra `Regulus-<versão>-x86_64.msi`. A instalação é só para o usuário atual e não exige administrador. Abra o Regulus pelo menu Iniciar.
+- **Debian/Ubuntu:** execute `sudo apt install ./regulus_<versão>-1_amd64.deb`. O Regulus fica disponível no menu de aplicativos.
+- **Linux (AppImage):** conceda permissão com `chmod +x Regulus-<versão>-x86_64.AppImage` e execute o arquivo. Se o sistema não tiver FUSE 2, execute com `--appimage-extract-and-run`.
+
+Os pacotes Linux são compilados no Ubuntu 22.04 e exigem um ambiente gráfico com X11 ou XWayland.
+
+Antes de instalar, compare o SHA-256 do pacote com a linha do mesmo arquivo em `SHA256SUMS`:
+
+```powershell
+Get-FileHash -Algorithm SHA256 .\Regulus-0.1.0-x86_64.msi
+```
+
+```sh
+sha256sum ./regulus_0.1.0-1_amd64.deb
+# Ou, para o AppImage:
+sha256sum ./Regulus-0.1.0-x86_64.AppImage
+```
+
 ## Requisitos
 
 - Rust estável via [rustup](https://rustup.rs/).
