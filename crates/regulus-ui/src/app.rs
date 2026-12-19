@@ -549,7 +549,13 @@ impl RegulusApp {
             .as_ref()
             .is_some_and(|vault| !vault.is_unlocked())
             && !matches!(dialog, Dialog::Folder { .. });
-        let modal = design::modal(ctx, egui::Id::new("session_action")).show(ctx, |ui| {
+        let id = egui::Id::new("session_action");
+        let modal = if matches!(dialog, Dialog::Session(_)) {
+            design::modal_with_popups(ctx, id)
+        } else {
+            design::modal(ctx, id)
+        };
+        let modal = modal.show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
             let mut dismissed = false;
             let button = match &mut dialog {
@@ -574,7 +580,7 @@ impl RegulusApp {
                         .max_height(height)
                         .min_scrolled_height(height)
                         .show(ui, |ui| {
-                            editor.show(ui, folder);
+                            editor.show(ui, folder, &self.config.entries);
                             ui.add_space(8.0);
                         });
                     "Salvar host"
@@ -631,6 +637,8 @@ impl RegulusApp {
         match dialog {
             Dialog::Session(editor) => {
                 let mut session = editor.session()?;
+                regulus_core::resolve_jump_hosts(&config.entries, &session)
+                    .map_err(|error| error.to_string())?;
                 let siblings = session_children(&mut config, editor.parent)?;
                 if let Some(password) = editor.password() {
                     let id = Uuid::new_v4();
@@ -735,8 +743,13 @@ impl RegulusApp {
             match session.target {
                 SessionTarget::Ssh(_) => {
                     self.rdp.hide();
-                    self.ssh
-                        .open(ctx, session.clone(), self.vault.as_ref(), dir);
+                    self.ssh.open(
+                        ctx,
+                        session.clone(),
+                        &self.config.entries,
+                        self.vault.as_ref(),
+                        dir,
+                    );
                 }
                 SessionTarget::Rdp(_) => {
                     self.ssh.hide();
