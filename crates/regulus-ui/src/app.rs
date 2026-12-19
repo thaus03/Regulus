@@ -1078,6 +1078,9 @@ impl RegulusApp {
         if new_host {
             self.tree_action(ui.ctx(), TreeAction::AddSession(self.folder));
         }
+        ui.ctx().options_mut(|options| {
+            options.zoom_with_keyboard = self.ssh.active().is_none();
+        });
         ui.separator();
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);

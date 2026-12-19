@@ -110,9 +110,11 @@ impl Terminal {
         if focus || response.clicked() || response.drag_started() {
             response.request_focus();
         }
-        let has_focus = response.has_focus();
         let default_size = f32::from(preferences.terminal_size);
         if allow_input {
+            let editing_text = ui
+                .memory(|memory| memory.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
             ui.input_mut(|input| {
                 input.events.retain(|event| {
                     let change = match event {
@@ -121,7 +123,7 @@ impl Terminal {
                             pressed: true,
                             modifiers,
                             ..
-                        } if has_focus && zoom_modifier(*modifiers) => match key {
+                        } if !editing_text && zoom_modifier(*modifiers) => match key {
                             Key::Equals | Key::Plus => 1.0,
                             Key::Minus => -1.0,
                             Key::Num0 => {
