@@ -1100,7 +1100,8 @@ impl RegulusApp {
             self.dialog.is_some()
                 || self.vault_dialog.is_some()
                 || self.help.is_some()
-                || self.settings.is_some(),
+                || self.settings.is_some()
+                || self.rdp.blocks_shortcuts(),
             self.preferences,
         ) {
             return;
@@ -1350,6 +1351,55 @@ mod tests {
             workspace_frame(&ctx, &mut app, vec![]);
             assert_eq!(ctx.zoom_factor(), 1.1);
         }
+    }
+
+    #[test]
+    fn app_zoom_does_not_reach_ssh_when_renaming_an_inactive_rdp_tab() {
+        let (ctx, mut app, _directory) = zoom_workspace();
+        let ssh = app.ssh.active().unwrap();
+        let locate_text = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let click = |pos, button| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+        };
+        let output = workspace_frame(&ctx, &mut app, vec![]);
+        let rdp = locate_text(&output, "RDP de teste");
+        workspace_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(rdp)]);
+        workspace_frame(
+            &ctx,
+            &mut app,
+            click(rdp, egui::PointerButton::Secondary).to_vec(),
+        );
+        let output = workspace_frame(&ctx, &mut app, vec![]);
+        let rename = locate_text(&output, "Renomear aba");
+        workspace_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(rename)]);
+        workspace_frame(
+            &ctx,
+            &mut app,
+            click(rename, egui::PointerButton::Primary)
+                .into_iter()
+                .chain([workspace_zoom_key()])
+                .collect(),
+        );
+        assert_eq!(app.ssh.active(), Some(ssh));
+        assert!(app.rdp.active().is_none() && app.rdp.blocks_shortcuts());
+        workspace_frame(&ctx, &mut app, vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.1);
     }
 
     #[test]
