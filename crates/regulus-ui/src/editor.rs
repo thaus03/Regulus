@@ -34,6 +34,7 @@ pub struct SessionEditor {
     domain: String,
     key_path: String,
     keepalive: String,
+    remote_monitor: bool,
     protocol: Protocol,
     auth: Auth,
     password: Zeroizing<String>,
@@ -54,6 +55,7 @@ impl SessionEditor {
             domain: String::new(),
             key_path: String::new(),
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
+            remote_monitor: false,
             protocol: Protocol::Ssh,
             auth: Auth::Password,
             password: Zeroizing::default(),
@@ -70,6 +72,7 @@ impl SessionEditor {
             match &session.target {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
+                    editor.remote_monitor = settings.remote_monitor;
                     match &settings.auth {
                         SshAuth::Password => {}
                         SshAuth::Agent => editor.auth = Auth::Agent,
@@ -141,6 +144,7 @@ impl SessionEditor {
         });
         if protocol == Protocol::Ssh {
             ui.weak("Use 0 para desativar o keepalive.");
+            ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
         }
         ui.separator();
         ui.strong("Autenticação");
@@ -212,6 +216,7 @@ impl SessionEditor {
         let target = match self.protocol {
             Protocol::Ssh => SessionTarget::Ssh(SshSettings {
                 connection,
+                remote_monitor: self.remote_monitor,
                 keepalive_seconds: self
                     .keepalive
                     .trim()
@@ -342,6 +347,7 @@ mod tests {
                     key_path: "id".into(),
                 },
                 keepalive_seconds: 30,
+                remote_monitor: false,
             }),
         };
         let mut editor = SessionEditor::new(None, Some(&session));

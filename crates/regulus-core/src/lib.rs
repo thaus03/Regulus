@@ -35,6 +35,7 @@ mod tests {
                                 key_path: "/home/example/.ssh/id_ed25519".into(),
                             },
                             keepalive_seconds: 45,
+                            remote_monitor: true,
                         }),
                     }),
                     Entry::Folder(Folder {
@@ -60,6 +61,17 @@ mod tests {
 
         let encoded = config.to_toml().unwrap();
         assert_eq!(Config::from_toml(&encoded).unwrap(), config);
+        let legacy = Config::from_toml(&encoded.replace("remote_monitor = true", "")).unwrap();
+        let Entry::Folder(folder) = &legacy.entries[0] else {
+            panic!("expected folder")
+        };
+        let Entry::Session(session) = &folder.entries[0] else {
+            panic!("expected session")
+        };
+        let SessionTarget::Ssh(settings) = &session.target else {
+            panic!("expected SSH")
+        };
+        assert!(!settings.remote_monitor);
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("test/config.toml");

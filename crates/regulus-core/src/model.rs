@@ -64,6 +64,8 @@ pub struct SshSettings {
     pub auth: SshAuth,
     #[serde(default = "default_ssh_keepalive")]
     pub keepalive_seconds: u16,
+    #[serde(default)]
+    pub remote_monitor: bool,
 }
 
 pub const fn default_ssh_keepalive() -> u16 {

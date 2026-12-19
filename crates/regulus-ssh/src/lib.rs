@@ -1,5 +1,6 @@
 pub mod files;
 mod known_hosts;
+pub mod monitor;
 
 use std::{
     io,
@@ -89,6 +90,7 @@ pub enum Event {
     },
     Passphrase(oneshot::Sender<Option<Zeroizing<String>>>),
     Connected,
+    Monitor(Option<monitor::Sample>),
     Output(Vec<u8>),
     Closed(Result<Option<u32>, SshError>),
 }
@@ -502,6 +504,7 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
+        () = monitor::poll(&session, events), if settings.remote_monitor => Ok(None),
     };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
@@ -621,6 +624,7 @@ mod tests {
             },
             auth: SshAuth::Password,
             keepalive_seconds: 30,
+            remote_monitor: false,
         };
         assert!(matches!(
             credentials(&settings, None),

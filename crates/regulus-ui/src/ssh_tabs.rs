@@ -17,6 +17,7 @@ use crate::{
     secret_input::password_field,
     sessions,
     ssh_files::FilePanel,
+    ssh_monitor::Monitor,
     terminal::Terminal,
 };
 
@@ -36,6 +37,7 @@ struct Tab {
     connection: Option<Connection>,
     terminal: Terminal,
     files: FilePanel,
+    monitor: Monitor,
     status: Status,
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
@@ -89,6 +91,7 @@ impl Tab {
                     self.status = Status::Connected;
                     ctx.request_repaint();
                 }
+                Ok(Event::Monitor(sample)) => self.monitor.record(sample),
                 Ok(Event::Output(data)) => {
                     for reply in self.terminal.advance(&data, preferences.terminal_colors) {
                         if !connection.input(reply) {
@@ -121,6 +124,7 @@ impl Tab {
                     });
                     self.connection = None;
                     self.files.disconnected();
+                    self.monitor.record(None);
                     self.prompt = None;
                     return;
                 }
@@ -129,6 +133,7 @@ impl Tab {
                     self.status = Status::Closed("A conexão foi encerrada.".into());
                     self.connection = None;
                     self.files.disconnected();
+                    self.monitor.record(None);
                     self.prompt = None;
                     return;
                 }
@@ -171,6 +176,7 @@ impl Tab {
         let size = self.terminal.size;
         self.terminal = Terminal::default();
         self.files.disconnected();
+        self.monitor = Monitor::connecting();
         self.prompt = None;
         self.connection =
             Some(
@@ -213,6 +219,12 @@ impl Tab {
                     );
                 }
             });
+        }
+        if let SessionTarget::Ssh(settings) = &self.session.target
+            && settings.remote_monitor
+        {
+            self.monitor
+                .show(ui, &settings.connection.host, online, allow_input);
         }
         let client = self
             .connection
@@ -284,6 +296,7 @@ impl SshTabs {
             connection: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
+            monitor: Monitor::default(),
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
@@ -547,6 +560,7 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
+                remote_monitor: false,
             }),
         };
         tabs.open(&ctx, session.clone(), None, dir.path());
@@ -587,6 +601,7 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
+                remote_monitor: false,
             }),
         };
         let mut tab = Tab {
@@ -596,6 +611,7 @@ mod tests {
             connection: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
+            monitor: Monitor::default(),
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
@@ -628,6 +644,7 @@ mod tests {
                 },
                 auth: SshAuth::Password,
                 keepalive_seconds: 30,
+                remote_monitor: false,
             }),
         };
         let mut tab = Tab {
@@ -637,6 +654,7 @@ mod tests {
             connection: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
+            monitor: Monitor::default(),
             status: Status::Closed("Offline".into()),
             prompt: None,
             input_busy: None,

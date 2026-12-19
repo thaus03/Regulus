@@ -1,0 +1,369 @@
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+
+use eframe::egui::{self, Color32, Pos2, Stroke, Ui, vec2};
+use regulus_ssh::monitor::{Mount, Sample, User};
+
+const HISTORY: Duration = Duration::from_secs(300);
+const UNKNOWN: &str = "—";
+
+#[derive(Default)]
+pub struct Monitor {
+    sample: Option<Sample>,
+    history: VecDeque<Point>,
+    expanded: bool,
+    pending: bool,
+}
+
+struct Point {
+    time: Instant,
+    cpu: Option<f32>,
+    memory: Option<f32>,
+}
+
+impl Monitor {
+    pub fn record(&mut self, sample: Option<Sample>) {
+        let time = Instant::now();
+        self.history
+            .retain(|point| time.duration_since(point.time) <= HISTORY);
+        self.history.push_back(Point {
+            time,
+            cpu: sample.as_ref().and_then(|sample| sample.cpu_percent),
+            memory: sample
+                .as_ref()
+                .and_then(|sample| sample.memory)
+                .map(|memory| 100.0 * memory.used as f32 / memory.total as f32),
+        });
+        self.sample = sample;
+        self.pending = false;
+    }
+
+    pub fn connecting() -> Self {
+        Self {
+            pending: true,
+            ..Self::default()
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut Ui, host: &str, online: bool, enabled: bool) {
+        let id = ui.make_persistent_id("ssh-monitor");
+        let fraction = ui.ctx().animate_bool(id, self.expanded);
+        let details = fraction * (ui.available_height() * 0.48).clamp(0.0, 234.0);
+        let frame = egui::Frame::new()
+            .fill(ui.visuals().widgets.noninteractive.bg_fill)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .inner_margin(7)
+            .outer_margin(egui::Margin {
+                top: 6,
+                ..Default::default()
+            })
+            .corner_radius(8);
+        egui::TopBottomPanel::bottom(id)
+            .exact_height(40.0 + details)
+            .frame(frame)
+            .show_inside(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let width = (ui.available_width() * 0.27).clamp(70.0, 175.0);
+                    let arrow = if self.expanded { "▾" } else { "▴" };
+                    let button = egui::Button::new(format!("{arrow}  {host}"))
+                        .truncate()
+                        .min_size(vec2(width, 0.0));
+                    if ui
+                        .add_enabled_ui(enabled, |ui| ui.add_sized([width, 22.0], button))
+                        .inner
+                        .on_hover_text(host)
+                        .clicked()
+                    {
+                        self.expanded = !self.expanded;
+                        ui.ctx().request_repaint();
+                    }
+                    egui::ScrollArea::horizontal()
+                        .id_salt("metrics")
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                if let Some(sample) = &self.sample {
+                                    summary(ui, sample);
+                                } else if online && self.pending {
+                                    ui.weak("Coletando métricas…");
+                                } else {
+                                    ui.weak("Monitoramento indisponível");
+                                }
+                            });
+                        });
+                });
+                if details >= 1.0 {
+                    ui.separator();
+                    self.details(ui, (details - 12.0).max(0.0));
+                }
+            });
+    }
+
+    fn details(&self, ui: &mut Ui, height: f32) {
+        let wide = ui.available_width() >= 1060.0;
+        egui::ScrollArea::vertical()
+            .id_salt("monitor-details")
+            .max_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                if wide {
+                    ui.columns_const(|[cpu, memory, mounts, users]| {
+                        self.chart(cpu, "CPU", |p| p.cpu, Color32::from_rgb(67, 157, 201));
+                        self.chart(
+                            memory,
+                            "Memória",
+                            |p| p.memory,
+                            Color32::from_rgb(157, 112, 198),
+                        );
+                        mounts_panel(mounts, self.sample.as_ref(), height);
+                        users_panel(users, self.sample.as_ref(), height);
+                    });
+                } else {
+                    ui.columns_const(|[cpu, memory]| {
+                        self.chart(cpu, "CPU", |p| p.cpu, Color32::from_rgb(67, 157, 201));
+                        self.chart(
+                            memory,
+                            "Memória",
+                            |p| p.memory,
+                            Color32::from_rgb(157, 112, 198),
+                        );
+                    });
+                    ui.separator();
+                    mounts_panel(ui, self.sample.as_ref(), 180.0);
+                    ui.separator();
+                    users_panel(ui, self.sample.as_ref(), 180.0);
+                }
+            });
+    }
+
+    fn chart(&self, ui: &mut Ui, title: &str, value: fn(&Point) -> Option<f32>, color: Color32) {
+        let last = self
+            .history
+            .back()
+            .and_then(value)
+            .map_or_else(|| UNKNOWN.into(), |v| format!("{v:.0}%"));
+        ui.strong(format!("{title} · {last}"));
+        let (rect, _) = ui.allocate_exact_size(
+            vec2(ui.available_width().max(1.0), 98.0),
+            egui::Sense::hover(),
+        );
+        ui.painter()
+            .rect_filled(rect, 4, ui.visuals().extreme_bg_color);
+        let rect = rect.shrink(4.0);
+        let now = Instant::now();
+        let mut previous = None;
+        for point in &self.history {
+            let age = now.duration_since(point.time).as_secs_f32();
+            let position = value(point)
+                .filter(|_| age <= HISTORY.as_secs_f32())
+                .map(|value| {
+                    Pos2::new(
+                        rect.right() - rect.width() * (age / HISTORY.as_secs_f32()),
+                        rect.bottom() - rect.height() * (value / 100.0),
+                    )
+                });
+            if let Some(p) = position {
+                if let Some(previous) = previous {
+                    ui.painter()
+                        .line_segment([previous, p], Stroke::new(1.5_f32, color));
+                } else {
+                    ui.painter().circle_filled(p, 2.0, color);
+                }
+            }
+            previous = position;
+        }
+        ui.weak("Últimos 5 min");
+    }
+}
+
+fn summary(ui: &mut Ui, sample: &Sample) {
+    let cpu = sample
+        .cpu_percent
+        .map_or_else(|| UNKNOWN.into(), |p| format!("{p:.0}%"));
+    let memory = sample
+        .memory
+        .map_or_else(|| UNKNOWN.into(), |m| size_pair(m.used, m.total));
+    let root = sample
+        .mounts
+        .iter()
+        .find(|m| m.path == "/")
+        .map_or_else(|| UNKNOWN.into(), |m| format!("{}%", m.percent));
+    let net = sample.network.map_or_else(
+        || UNKNOWN.into(),
+        |(down, up)| format!("↓ {}/s  ↑ {}/s", size(down), size(up)),
+    );
+    let up = sample.uptime.map_or_else(|| UNKNOWN.into(), duration);
+    let load = sample.load.map_or_else(
+        || UNKNOWN.into(),
+        |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"),
+    );
+    let users = sample
+        .users
+        .as_ref()
+        .map_or_else(|| UNKNOWN.into(), |u| u.len().to_string());
+    for (name, value) in [
+        ("CPU", cpu),
+        ("Memória", memory),
+        ("Disco /", root),
+        ("Rede", net),
+        ("Uptime", up),
+        ("Carga", load),
+        ("Usuários", users),
+    ] {
+        ui.label(format!("{name} {value}"));
+    }
+}
+
+fn mounts_panel(ui: &mut Ui, sample: Option<&Sample>, height: f32) {
+    ui.strong("Pontos de montagem");
+    let Some(mounts) = sample
+        .map(|sample| sample.mounts.as_slice())
+        .filter(|m| !m.is_empty())
+    else {
+        ui.weak("Indisponível");
+        return;
+    };
+    list(
+        ui,
+        "mounts",
+        height,
+        ["Montagem", "Tipo", "Dispositivo", "Usado / Total", "Uso"],
+        mounts,
+        |ui, m: &Mount| {
+            ui.label(&m.path);
+            ui.label(&m.filesystem);
+            ui.label(&m.device);
+            ui.label(size_pair(m.used, m.total));
+            let color = if m.percent >= 85 {
+                Color32::from_rgb(220, 70, 72)
+            } else if m.percent >= 70 {
+                Color32::from_rgb(221, 160, 38)
+            } else {
+                Color32::from_rgb(43, 169, 123)
+            };
+            if m.total == 0 {
+                ui.weak(UNKNOWN);
+            } else {
+                ui.add(
+                    egui::ProgressBar::new(m.percent as f32 / 100.0)
+                        .fill(color)
+                        .desired_width(64.0)
+                        .text(format!("{}%", m.percent)),
+                );
+            }
+        },
+    );
+}
+
+fn users_panel(ui: &mut Ui, sample: Option<&Sample>, height: f32) {
+    ui.strong("Usuários conectados");
+    let Some(users) = sample.and_then(|s| s.users.as_ref()) else {
+        ui.weak("Indisponível");
+        return;
+    };
+    let sessions: usize = users.iter().map(|user| user.sessions).sum();
+    ui.weak(format!("{} usuários · {sessions} sessões", users.len()));
+    list(
+        ui,
+        "users",
+        height,
+        ["Usuário", "Sessões", "Origem", "Conectado há"],
+        users,
+        |ui, u: &User| {
+            ui.label(&u.name);
+            ui.label(u.sessions.to_string());
+            ui.label(u.origins.join(", "));
+            ui.label(duration(u.oldest_seconds));
+        },
+    );
+}
+
+fn list<T, const N: usize>(
+    ui: &mut Ui,
+    id: &'static str,
+    height: f32,
+    headers: [&str; N],
+    rows: &[T],
+    row: impl Fn(&mut Ui, &T),
+) {
+    egui::ScrollArea::both()
+        .id_salt(id)
+        .max_height((height - 50.0).max(0.0))
+        .show(ui, |ui| {
+            egui::Grid::new(id).striped(true).show(ui, |ui| {
+                for header in headers {
+                    ui.strong(header);
+                }
+                ui.end_row();
+                for item in rows {
+                    row(ui, item);
+                    ui.end_row();
+                }
+            });
+        });
+}
+
+fn size_pair(used: u64, total: u64) -> String {
+    format!("{} / {}", size(used as f64), size(total as f64))
+}
+
+fn size(mut bytes: f64) -> String {
+    for unit in ["B", "KiB", "MiB", "GiB", "TiB"] {
+        if unit == "TiB" || bytes < 1024.0 {
+            return if unit == "B" {
+                format!("{bytes:.0} {unit}")
+            } else {
+                format!("{bytes:.1} {unit}")
+            };
+        }
+        bytes /= 1024.0;
+    }
+    unreachable!()
+}
+
+fn duration(seconds: u64) -> String {
+    match seconds {
+        0..60 => format!("{seconds} s"),
+        60..3600 => format!("{} min", seconds / 60),
+        3600..86400 => format!("{} h {:02} min", seconds / 3600, (seconds / 60) % 60),
+        _ => format!("{} d {} h", seconds / 86400, (seconds / 3600) % 24),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expanded_monitor_animates_and_preserves_room_for_the_terminal() {
+        let ctx = egui::Context::default();
+        let mut monitor = Monitor::default();
+        let draw = |monitor: &mut Monitor, time| {
+            let mut height = 0.0;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(480.0, 320.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        monitor.show(ui, "linux.example", true, true);
+                        height = ui.available_height();
+                    });
+                },
+            );
+            height
+        };
+        let collapsed = draw(&mut monitor, 0.0);
+        monitor.expanded = true;
+        let opening = draw(&mut monitor, 0.01);
+        let expanded = draw(&mut monitor, 1.0);
+        assert!(expanded < opening && opening <= collapsed);
+        assert!(expanded > 90.0);
+        monitor.expanded = false;
+        draw(&mut monitor, 1.01);
+        assert_eq!(draw(&mut monitor, 2.0), collapsed);
+    }
+}

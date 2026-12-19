@@ -360,6 +360,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
             key_path: root.join("user"),
         },
         keepalive_seconds: 30,
+        remote_monitor: true,
     };
     let connect = || {
         client.connect(
@@ -402,6 +403,17 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         !paths.regulus.exists(),
         "accept once must not persist the key"
     );
+    loop {
+        match next(&mut connection) {
+            Event::Monitor(Some(sample)) => {
+                assert!(sample.uptime.is_some());
+                assert!(sample.memory.is_some());
+                break;
+            }
+            Event::Output(_) => {}
+            _ => panic!("expected Linux metrics while the shell is open"),
+        }
+    }
     assert!(connection.input(b"printf '\\nregulus-%s\\n' sshd\r".to_vec()));
     wait_for_line(&mut connection, "regulus-sshd");
     connection.resize(Size {
