@@ -842,10 +842,17 @@ impl RegulusApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        if self.ssh.tabs(ui) {
+        let dir = self.config_path.as_deref().and_then(Path::parent);
+        if self
+            .ssh
+            .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
+        {
             self.rdp.hide();
         }
-        if self.rdp.tabs(ui) {
+        if self
+            .rdp
+            .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
+        {
             self.ssh.hide();
         }
         ui.separator();
@@ -865,13 +872,11 @@ impl RegulusApp {
         }
         if self.ssh.workspace(
             ui,
-            &self.config.entries,
-            self.vault.as_ref(),
-            self.config_path.as_deref().and_then(Path::parent),
             self.dialog.is_some()
                 || self.vault_dialog.is_some()
                 || self.help.is_some()
                 || self.settings.is_some(),
+            self.preferences,
         ) {
             return;
         }

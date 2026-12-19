@@ -11,7 +11,14 @@ use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
 
-use crate::{secret_input::password_field, sessions, ssh_files::FilePanel, terminal::Terminal};
+use crate::{
+    design::{self, ConnectionStatus, TabAction},
+    preferences::Preferences,
+    secret_input::password_field,
+    sessions,
+    ssh_files::FilePanel,
+    terminal::Terminal,
+};
 
 #[derive(Default)]
 pub struct SshTabs {
@@ -19,11 +26,13 @@ pub struct SshTabs {
     active: Option<Uuid>,
     focus: bool,
     client: Option<SshClient>,
+    rename: Option<(Uuid, String)>,
 }
 
 struct Tab {
     id: Uuid,
     session: Session,
+    alias: Option<String>,
     connection: Option<Connection>,
     terminal: Terminal,
     files: FilePanel,
@@ -36,16 +45,6 @@ enum Status {
     Connecting,
     Connected,
     Closed(String),
-}
-
-impl Status {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Connecting => "Conectando",
-            Self::Connected => "Conectado",
-            Self::Closed(_) => "Desconectado",
-        }
-    }
 }
 
 enum Prompt {
@@ -181,17 +180,17 @@ impl Tab {
         Ok(())
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, focus: bool, allow_input: bool) -> bool {
-        let mut reconnect = false;
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        allow_input: bool,
+        preferences: Preferences,
+    ) {
         let online = matches!(self.status, Status::Connected);
         ui.horizontal_wrapped(|ui| {
-            ui.strong(self.status.label());
             if online && ui.toggle_value(&mut self.files.open, "Arquivos").changed() {
                 ui.ctx().request_repaint();
-            }
-            if let Status::Closed(message) = &self.status {
-                ui.label(message);
-                reconnect = ui.button("Reconectar").clicked();
             }
             if let Some(since) = self.input_busy
                 && since.elapsed() < Duration::from_secs(4)
@@ -213,7 +212,7 @@ impl Tab {
         let keyboard = allow_input && !self.files.has_dialog();
         let output = self
             .terminal
-            .show(ui, focus && keyboard, online && keyboard);
+            .show(ui, focus && keyboard, online && keyboard, preferences);
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
             for data in output {
@@ -224,7 +223,6 @@ impl Tab {
                 }
             }
         }
-        reconnect
     }
 }
 
@@ -256,6 +254,7 @@ impl SshTabs {
         self.tabs.push(Tab {
             id,
             session,
+            alias: None,
             connection: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
@@ -291,15 +290,22 @@ impl SshTabs {
     }
 
     pub fn blocks_shortcuts(&self) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.prompt.is_some()
-                || (Some(tab.id) == self.active
-                    && (tab.terminal.has_focus || tab.files.has_dialog()))
-        })
+        self.rename.is_some()
+            || self.tabs.iter().any(|tab| {
+                tab.prompt.is_some()
+                    || (Some(tab.id) == self.active
+                        && (tab.terminal.has_focus || tab.files.has_dialog()))
+            })
     }
 
-    pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut close = None;
+    pub fn tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+    ) -> bool {
+        let mut action = None;
         let mut selected = false;
         egui::ScrollArea::horizontal()
             .id_salt("ssh-tabs")
@@ -314,23 +320,33 @@ impl SshTabs {
                     }
                     for tab in &self.tabs {
                         ui.push_id(tab.id, |ui| {
-                            let label = format!("{} · {}", tab.session.name, tab.status.label());
-                            if ui
-                                .selectable_label(self.active == Some(tab.id), label)
-                                .clicked()
-                            {
+                            let (status, detail) = match &tab.status {
+                                Status::Connecting => (ConnectionStatus::Connecting, ""),
+                                Status::Connected => (ConnectionStatus::Connected, ""),
+                                Status::Closed(message) => {
+                                    (ConnectionStatus::Disconnected, message.as_str())
+                                }
+                            };
+                            let (clicked, item) = design::connection_tab(
+                                ui,
+                                tab.alias.as_deref().unwrap_or(&tab.session.name),
+                                self.active == Some(tab.id),
+                                status,
+                                detail,
+                            );
+                            if clicked {
                                 self.active = Some(tab.id);
                                 self.focus = true;
                                 selected = true;
                             }
-                            if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
-                                close = Some(tab.id);
+                            if let Some(item) = item {
+                                action = Some((tab.id, item));
                             }
                         });
                     }
                 });
             });
-        if let Some(id) = close
+        if let Some((id, TabAction::Close)) = action
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
         {
             self.tabs.remove(index);
@@ -343,35 +359,66 @@ impl SshTabs {
                 self.focus = true;
             }
         }
+        if let Some((id, item)) = action
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            match item {
+                TabAction::Close => {}
+                TabAction::Rename => {
+                    self.rename =
+                        Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
+                }
+                TabAction::Duplicate => {
+                    if let Some(dir) = dir {
+                        let session = tab.session.clone();
+                        self.open(ui.ctx(), session, vault, dir);
+                        selected = true;
+                    }
+                }
+                TabAction::Reconnect => {
+                    if let Some(dir) = dir {
+                        match tab.refresh_session(entries) {
+                            Ok(()) => self.start_tab(ui.ctx(), id, vault, dir),
+                            Err(error) => {
+                                tab.connection = None;
+                                tab.status = Status::Closed(error);
+                            }
+                        }
+                        self.select(id);
+                        selected = true;
+                    }
+                }
+            }
+        }
         selected
     }
 
     pub fn workspace(
         &mut self,
         ui: &mut egui::Ui,
-        entries: &[Entry],
-        vault: Option<&Vault>,
-        dir: Option<&Path>,
         blocked: bool,
+        preferences: Preferences,
     ) -> bool {
         let Some(id) = self.active else { return false };
         let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
-            if ui.push_id(id, |ui| tab.show(ui, focus, allow_input)).inner
-                && let Some(dir) = dir
-            {
-                match tab.refresh_session(entries) {
-                    Ok(()) => self.start_tab(ui.ctx(), id, vault, dir),
-                    Err(error) => tab.status = Status::Closed(error),
-                }
-            }
+            ui.push_id(id, |ui| tab.show(ui, focus, allow_input, preferences));
         }
         true
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) {
+        if let Some((id, draft)) = &mut self.rename {
+            if let Some(save) = design::rename_tab(ctx, *id, draft) {
+                if save && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == *id) {
+                    tab.alias = Some(draft.trim().to_owned());
+                }
+                self.rename = None;
+            }
+            return;
+        }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.prompt.is_some()) else {
             return;
         };
@@ -452,6 +499,7 @@ mod tests {
             }),
         };
         let mut tab = Tab {
+            alias: None,
             id: Uuid::new_v4(),
             session: saved.clone(),
             connection: None,

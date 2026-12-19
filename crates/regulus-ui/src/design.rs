@@ -22,7 +22,7 @@ pub fn install(ctx: &egui::Context) {
             "JetBrains Mono",
             &include_bytes!("../assets/fonts/JetBrainsMono-Regular-subset.ttf")[..],
             FontFamily::Monospace,
-            false,
+            true,
         ),
         (
             "JetBrains Mono Bold",
@@ -133,4 +133,98 @@ pub fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
             .frame(false)
             .wrap_mode(egui::TextWrapMode::Extend),
     )
+}
+
+#[derive(Clone, Copy)]
+pub enum ConnectionStatus {
+    Connected,
+    Connecting,
+    Disconnected,
+}
+
+#[derive(Clone, Copy)]
+pub enum TabAction {
+    Duplicate,
+    Rename,
+    Reconnect,
+    Close,
+}
+
+pub fn connection_tab(
+    ui: &mut egui::Ui,
+    name: &str,
+    selected: bool,
+    status: ConnectionStatus,
+    detail: &str,
+) -> (bool, Option<TabAction>) {
+    let (label, color) = match status {
+        ConnectionStatus::Connected => ("Conectado", hex(0x38ab7c)),
+        ConnectionStatus::Connecting => ("Conectando", hex(0xc8952e)),
+        ConnectionStatus::Disconnected => ("Desconectado", ui.visuals().weak_text_color()),
+    };
+    let response = ui.add(
+        egui::Button::new(format!("     {name}"))
+            .selected(selected)
+            .min_size(egui::vec2(96.0, 34.0)),
+    );
+    let center = response.rect.left_center() + egui::vec2(12.0, 0.0);
+    if matches!(status, ConnectionStatus::Disconnected) {
+        ui.painter().circle_stroke(center, 3.5, (1.0_f32, color));
+    } else {
+        ui.painter().circle_filled(center, 3.5, color);
+    }
+    let mut action = None;
+    response.context_menu(|ui| {
+        ui.set_min_width(192.0);
+        for (icon, label, item) in [
+            (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
+            (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
+            (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
+            (icons::X, "Fechar", TabAction::Close),
+        ] {
+            if menu_item(ui, icon, label).clicked() {
+                action = Some(item);
+                ui.close();
+            }
+        }
+    });
+    let tip = if detail.is_empty() || detail == label {
+        label.to_owned()
+    } else {
+        format!("{label}: {detail}")
+    };
+    let clicked = response.on_hover_text(tip).clicked();
+    if ui
+        .small_button(icons::X)
+        .on_hover_text("Fechar aba")
+        .clicked()
+    {
+        action = Some(TabAction::Close);
+    }
+    (clicked, action)
+}
+
+pub fn rename_tab(ctx: &egui::Context, id: regulus_core::Uuid, draft: &mut String) -> Option<bool> {
+    let modal = egui::Modal::new(egui::Id::new(("rename-tab", id))).show(ctx, |ui| {
+        ui.heading("Renomear aba");
+        let edit = ui.add(egui::TextEdit::singleline(draft).desired_width(260.0));
+        let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
+        ui.horizontal(|ui| {
+            if ui.button("Cancelar").clicked() {
+                Some(false)
+            } else if ui
+                .add_enabled(!draft.trim().is_empty(), egui::Button::new("Renomear"))
+                .clicked()
+                || (enter && !draft.trim().is_empty())
+            {
+                Some(true)
+            } else {
+                None
+            }
+        })
+        .inner
+    });
+    modal
+        .inner
+        .or_else(|| modal.should_close().then_some(false))
 }

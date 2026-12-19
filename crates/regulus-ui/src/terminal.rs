@@ -12,6 +12,11 @@ use alacritty_terminal::{
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Vec2};
 use regulus_ssh::Size;
 
+use crate::{
+    design,
+    preferences::{Preferences, RightClick, TerminalColors},
+};
+
 struct GridSize(Size);
 
 impl Dimensions for GridSize {
@@ -86,12 +91,24 @@ impl Terminal {
             .collect()
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, focus: bool, enabled: bool) -> Vec<Vec<u8>> {
-        let font = FontId::monospace(14.0);
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        enabled: bool,
+        preferences: Preferences,
+    ) -> Vec<Vec<u8>> {
+        let size = f32::from(preferences.terminal_size);
+        let font = if preferences.terminal_custom_font {
+            FontId::new(size, egui::FontFamily::Name("JetBrains Mono".into()))
+        } else {
+            FontId::monospace(size)
+        };
         let cell =
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        let (rect, response) =
+        let (outer, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let rect = outer.shrink(9.0);
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
@@ -140,7 +157,7 @@ impl Terminal {
                 };
                 (point, side)
             };
-            if response.drag_started() {
+            if response.drag_started_by(egui::PointerButton::Primary) {
                 let origin = ui
                     .input(|input| input.pointer.press_origin())
                     .unwrap_or(pos);
@@ -149,7 +166,9 @@ impl Terminal {
             } else if response.clicked() {
                 self.term.selection = None;
             }
-            if response.dragged() {
+            if response.dragged_by(egui::PointerButton::Primary)
+                || response.drag_stopped_by(egui::PointerButton::Primary)
+            {
                 let (point, side) = location(pos);
                 if let Some(selection) = &mut self.term.selection {
                     selection.update(point, side);
@@ -157,7 +176,47 @@ impl Terminal {
             }
         }
 
+        let copy_selection =
+            preferences.copy_selection && response.drag_stopped_by(egui::PointerButton::Primary);
+        let mut paste =
+            preferences.right_click == RightClick::Paste && response.secondary_clicked();
+        if preferences.right_click == RightClick::Menu {
+            response.context_menu(|ui| {
+                ui.set_min_width(164.0);
+                if ui
+                    .add_enabled(
+                        self.term.selection.is_some(),
+                        egui::Button::new("Copiar seleção"),
+                    )
+                    .clicked()
+                {
+                    if let Some(text) = self.term.selection_to_string() {
+                        ui.ctx().copy_text(text);
+                    }
+                    ui.close();
+                }
+                if ui
+                    .add_enabled(enabled, egui::Button::new("Colar"))
+                    .clicked()
+                {
+                    paste = true;
+                    response.request_focus();
+                    ui.close();
+                }
+            });
+        }
+        if copy_selection && let Some(text) = self.term.selection_to_string() {
+            ui.ctx().copy_text(text);
+        }
         let mut output = Vec::new();
+        if paste && enabled {
+            response.request_focus();
+            if let Ok(text) =
+                arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())
+            {
+                output.push(paste_bytes(&text, *self.term.mode()));
+            }
+        }
         self.has_focus = response.has_focus();
         if self.has_focus {
             if enabled {
@@ -234,24 +293,38 @@ impl Terminal {
         if !output.is_empty() {
             self.term.scroll_display(Scroll::Bottom);
         }
-        self.paint(ui, rect, cell, &font, response.has_focus());
+        let bg = terminal_color(
+            Color::Named(NamedColor::Background),
+            self.term.renderable_content().colors,
+            preferences.terminal_colors,
+        );
+        ui.painter().rect_filled(outer, 0.0, bg);
+        self.paint(ui, rect, cell, &font, preferences, bg);
         output
     }
 
-    fn paint(&self, ui: &egui::Ui, rect: Rect, cell: Vec2, font: &FontId, focused: bool) {
+    fn paint(
+        &self,
+        ui: &egui::Ui,
+        rect: Rect,
+        cell: Vec2,
+        font: &FontId,
+        preferences: Preferences,
+        default_bg: Color32,
+    ) {
         let content = self.term.renderable_content();
         let painter = ui.painter().with_clip_rect(rect);
-        let default_bg = color(Color::Named(NamedColor::Background), content.colors);
-        painter.rect_filled(rect, 0.0, default_bg);
+        let color = |value| terminal_color(value, content.colors, preferences.terminal_colors);
+        let bold = FontId::new(
+            font.size,
+            egui::FontFamily::Name("JetBrains Mono Bold".into()),
+        );
         let mut foreground = Vec::new();
         for item in content.display_iter {
             let row = item.point.line.0 + content.display_offset as i32;
             let pos =
                 rect.min + Vec2::new(item.point.column.0 as f32 * cell.x, row as f32 * cell.y);
-            let (mut fg, mut bg) = (
-                color(item.fg, content.colors),
-                color(item.bg, content.colors),
-            );
+            let (mut fg, mut bg) = (color(item.fg), color(item.bg));
             if item.flags.contains(Flags::INVERSE) {
                 std::mem::swap(&mut fg, &mut bg);
             }
@@ -267,8 +340,8 @@ impl Terminal {
                 painter.rect_filled(cell_rect, 0.0, bg);
             }
             if content.cursor.point == item.point && content.cursor.shape != CursorShape::Hidden {
-                let cursor = color(Color::Named(NamedColor::Cursor), content.colors);
-                match (focused, content.cursor.shape) {
+                let cursor = color(Color::Named(NamedColor::Cursor));
+                match (self.has_focus, content.cursor.shape) {
                     (true, CursorShape::Block) => {
                         painter.rect_filled(cell_rect, 0.0, cursor);
                         fg = bg;
@@ -308,6 +381,11 @@ impl Terminal {
             if item.c != ' ' || item.zerowidth().is_some() {
                 let mut text = String::from(item.c);
                 text.extend(item.zerowidth().unwrap_or_default());
+                let font = if preferences.terminal_custom_font && item.flags.contains(Flags::BOLD) {
+                    &bold
+                } else {
+                    font
+                };
                 let galley = painter.layout_no_wrap(text, font.clone(), fg);
                 foreground.push(egui::Shape::galley(pos, galley, fg));
             }
@@ -322,7 +400,19 @@ impl Terminal {
     }
 }
 
-fn color(value: Color, colors: &Colors) -> Color32 {
+fn terminal_color(value: Color, colors: &Colors, scheme: TerminalColors) -> Color32 {
+    if scheme == TerminalColors::Light
+        && let Color::Named(name) = value
+        && colors[name].is_none()
+    {
+        match name {
+            NamedColor::Background => return design::hex(0xf4f7fd),
+            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
+                return design::hex(0x17233b);
+            }
+            _ => {}
+        }
+    }
     let rgb = match value {
         Color::Spec(rgb) => rgb,
         Color::Named(name) => colors[name].unwrap_or_else(|| fallback_color(name as usize)),
@@ -472,6 +562,21 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 mod tests {
     use super::*;
 
+    #[test]
+    fn light_terminal_changes_defaults_not_remote_colors() {
+        let mut colors = Colors::default();
+        let bg = Color::Named(NamedColor::Background);
+        assert_ne!(
+            terminal_color(bg, &colors, TerminalColors::Dark),
+            terminal_color(bg, &colors, TerminalColors::Light),
+        );
+        colors[NamedColor::Background] = Some(Rgb { r: 1, g: 2, b: 3 });
+        assert_eq!(
+            terminal_color(bg, &colors, TerminalColors::Light),
+            Color32::from_rgb(1, 2, 3)
+        );
+    }
+
     fn sent_input(events: Vec<egui::Event>) -> Vec<Vec<u8>> {
         let mut terminal = Terminal::default();
         let ctx = egui::Context::default();
@@ -483,7 +588,15 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    sent = terminal.show(ui, true, true);
+                    sent = terminal.show(
+                        ui,
+                        true,
+                        true,
+                        Preferences {
+                            terminal_custom_font: false,
+                            ..Preferences::default()
+                        },
+                    );
                 });
             },
         );
@@ -521,7 +634,15 @@ mod tests {
         let mut draw = |input| {
             let _ = ctx.run(input, |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    terminal.show(ui, false, true);
+                    terminal.show(
+                        ui,
+                        false,
+                        true,
+                        Preferences {
+                            terminal_custom_font: false,
+                            ..Preferences::default()
+                        },
+                    );
                 });
             });
             terminal.has_focus
@@ -555,7 +676,15 @@ mod tests {
         let mut sent = Vec::new();
         let output = ctx.run(input, |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                sent = terminal.show(ui, true, true);
+                sent = terminal.show(
+                    ui,
+                    true,
+                    true,
+                    Preferences {
+                        terminal_custom_font: false,
+                        ..Preferences::default()
+                    },
+                );
             });
         });
         assert!(output.platform_output.ime.is_some());
