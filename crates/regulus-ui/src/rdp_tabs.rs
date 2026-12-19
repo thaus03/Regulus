@@ -12,13 +12,19 @@ use regulus_rdp::{
 use regulus_vault::Vault;
 use zeroize::Zeroizing;
 
-use crate::{rdp_input::Keyboard, rdp_layout::ClientKeyboard, sessions};
+use crate::{
+    design::{self, ConnectionStatus, TabAction},
+    rdp_input::Keyboard,
+    rdp_layout::ClientKeyboard,
+    sessions,
+};
 
 #[derive(Default)]
 pub struct RdpTabs {
     client: Option<RdpClient>,
     tabs: Vec<Tab>,
     active: Option<Uuid>,
+    rename: Option<(Uuid, String)>,
 }
 
 struct Certificate {
@@ -30,6 +36,7 @@ struct Certificate {
 struct Tab {
     id: Uuid,
     session: Session,
+    alias: Option<String>,
     connection: Option<Connection>,
     certificate: Option<Certificate>,
     status: String,
@@ -117,6 +124,7 @@ impl RdpTabs {
         let mut tab = Tab {
             id: Uuid::new_v4(),
             session,
+            alias: None,
             connection: None,
             certificate: None,
             status: String::new(),
@@ -162,9 +170,11 @@ impl RdpTabs {
     }
 
     pub fn blocks_shortcuts(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| tab.certificate.is_some() || tab.input_active)
+        self.rename.is_some()
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.certificate.is_some() || tab.input_active)
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -173,38 +183,78 @@ impl RdpTabs {
         }
     }
 
-    pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
+    pub fn tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+    ) -> bool {
         if self.tabs.is_empty() {
             return false;
         }
-        let mut close = None;
+        let mut action = None;
         let mut select = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("rdp-tabs")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for tab in &self.tabs {
-                        ui.push_id(tab.id, |ui| {
-                            if ui
-                                .selectable_label(
-                                    self.active == Some(tab.id),
-                                    format!("{} · RDP", tab.session.name),
-                                )
-                                .clicked()
-                            {
-                                select = Some(tab.id);
-                            }
-                            if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
-                                close = Some(tab.id);
-                            }
-                        });
-                    }
-                });
+        for tab in &self.tabs {
+            ui.push_id(tab.id, |ui| {
+                let status = if tab.connected {
+                    ConnectionStatus::Connected
+                } else if tab.connection.is_some() {
+                    ConnectionStatus::Connecting
+                } else {
+                    ConnectionStatus::Disconnected
+                };
+                let (clicked, item) = design::connection_tab(
+                    ui,
+                    design::icons::MONITOR,
+                    tab.alias.as_deref().unwrap_or(&tab.session.name),
+                    self.active == Some(tab.id),
+                    status,
+                    &tab.status,
+                );
+                if clicked {
+                    select = Some(tab.id);
+                }
+                if let Some(item) = item {
+                    action = Some((tab.id, item));
+                }
             });
-        if let Some(id) = close {
+        }
+        if let Some((id, TabAction::Close)) = action {
             self.tabs.retain(|tab| tab.id != id);
             if self.active == Some(id) {
                 self.active = None;
+            }
+        }
+        if let Some((id, item)) = action
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            match item {
+                TabAction::Close => {}
+                TabAction::Rename => {
+                    self.rename =
+                        Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
+                }
+                TabAction::Duplicate => {
+                    if let Some(dir) = dir {
+                        let session = tab.session.clone();
+                        self.hide();
+                        self.open(ui.ctx(), session, vault, dir);
+                        return true;
+                    }
+                }
+                TabAction::Reconnect => {
+                    if let Some(client) = &self.client {
+                        match tab.refresh_session(entries) {
+                            Ok(()) => {
+                                tab.release_input();
+                                tab.start(ui.ctx(), client, vault);
+                            }
+                            Err(error) => tab.status = error,
+                        }
+                        select = Some(id);
+                    }
+                }
             }
         }
         if let Some(id) = select {
@@ -237,6 +287,15 @@ impl RdpTabs {
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) -> bool {
+        if let Some((id, draft)) = &mut self.rename {
+            if let Some(save) = design::rename_tab(ctx, *id, draft) {
+                if save && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == *id) {
+                    tab.alias = Some(draft.trim().to_owned());
+                }
+                self.rename = None;
+            }
+            return true;
+        }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.certificate.is_some()) else {
             return false;
         };

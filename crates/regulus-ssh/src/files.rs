@@ -47,6 +47,10 @@ pub enum Error {
     Scp,
     #[error("{0} O arquivo remoto incompleto pode precisar de remoção manual: {1}")]
     PartialUpload(Box<Error>, String),
+    #[error("O destino já existe: {0}")]
+    DestinationExists(String),
+    #[error("O servidor não oferece substituição atômica via SFTP.")]
+    OverwriteUnsupported,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -60,6 +64,7 @@ pub struct Entry {
     pub name: String,
     pub kind: FileType,
     pub size: Option<u64>,
+    pub modified: Option<u32>,
 }
 
 pub struct Directory {
@@ -67,6 +72,7 @@ pub struct Directory {
     pub entries: Vec<Entry>,
 }
 
+#[derive(Clone)]
 pub enum Command {
     List(String),
     MakeDir(String),
@@ -82,11 +88,13 @@ pub enum Command {
         protocol: Protocol,
         local: PathBuf,
         remote: String,
+        overwrite: bool,
     },
     Download {
         protocol: Protocol,
         remote: String,
         local: PathBuf,
+        overwrite: bool,
     },
 }
 
@@ -241,6 +249,7 @@ async fn execute(
             protocol: Protocol::Scp,
             local,
             remote,
+            ..
         } => {
             tokio::select! {
                 biased;
@@ -253,6 +262,7 @@ async fn execute(
             protocol: Protocol::Scp,
             remote,
             local,
+            ..
         } => {
             tokio::select! {
                 biased;
@@ -278,10 +288,12 @@ async fn execute(
                 .await?
                 .filter_map(|entry| {
                     let name = entry.file_name();
+                    let metadata = entry.metadata();
                     valid_name(&name).then(|| Entry {
                         name,
                         kind: entry.file_type(),
-                        size: entry.metadata().size,
+                        size: metadata.size,
+                        modified: metadata.mtime,
                     })
                 })
                 .collect();
@@ -303,14 +315,24 @@ async fn execute(
             path,
             directory: false,
         } => sftp.remove_file(path).await?,
-        Command::Upload { local, remote, .. } => {
-            upload(sftp, &local, &remote, progress, cancel).await?;
+        Command::Upload {
+            local,
+            remote,
+            overwrite,
+            ..
+        } => {
+            upload(sftp, &local, &remote, overwrite, progress, cancel).await?;
         }
-        Command::Download { remote, local, .. } => {
+        Command::Download {
+            remote,
+            local,
+            overwrite,
+            ..
+        } => {
             tokio::select! {
                 biased;
                 _ = cancel => return Err(Error::Cancelled),
-                result = download(sftp, &remote, &local, progress) => result?,
+                result = download(sftp, &remote, &local, overwrite, progress) => result?,
             }
         }
     }
@@ -356,10 +378,25 @@ async fn local_destination(path: &Path) -> Result<(File, tempfile::TempPath)> {
     Ok((File::from_std(file), temp))
 }
 
-async fn publish(mut file: File, temp: tempfile::TempPath, path: &Path) -> Result<()> {
+async fn publish(
+    mut file: File,
+    temp: tempfile::TempPath,
+    path: &Path,
+    overwrite: bool,
+) -> Result<()> {
     file.flush().await?;
     drop(file);
-    temp.persist_noclobber(path).map_err(|e| e.error)?;
+    if overwrite {
+        temp.persist(path).map_err(|e| e.error)?;
+    } else {
+        temp.persist_noclobber(path).map_err(|e| {
+            if e.error.kind() == io::ErrorKind::AlreadyExists {
+                Error::DestinationExists(path.display().to_string())
+            } else {
+                e.error.into()
+            }
+        })?;
+    }
     Ok(())
 }
 
@@ -402,6 +439,7 @@ async fn upload(
     sftp: &SftpSession,
     local: &Path,
     remote: &str,
+    overwrite: bool,
     progress: &watch::Sender<Progress>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<()> {
@@ -412,6 +450,14 @@ async fn upload(
     let (dir, name) = remote.rsplit_once('/').unwrap_or((".", remote));
     if !valid_name(name) || remote.contains('\0') {
         return Err(Error::InvalidPath);
+    }
+    if let Some(metadata) = remote_destination(sftp, remote).await? {
+        if !metadata.is_regular() {
+            return Err(Error::InvalidPath);
+        }
+        if !overwrite {
+            return Err(Error::DestinationExists(remote.into()));
+        }
     }
     let temporary = format!("{dir}/.regulus-{}", regulus_core::Uuid::new_v4());
     let mut output = sftp
@@ -437,7 +483,19 @@ async fn upload(
         if !matches!(cancel.try_recv(), Err(oneshot::error::TryRecvError::Empty)) {
             return Err(Error::Cancelled);
         }
-        sftp.rename(temporary.clone(), remote).await?;
+        if overwrite {
+            if !sftp.posix_rename(temporary.clone(), remote).await? {
+                return Err(Error::OverwriteUnsupported);
+            }
+        } else if let Err(error) = sftp.rename(temporary.clone(), remote).await {
+            if remote_destination(sftp, remote)
+                .await
+                .is_ok_and(|meta| meta.is_some_and(|meta| meta.is_regular()))
+            {
+                return Err(Error::DestinationExists(remote.into()));
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
     .await;
@@ -450,12 +508,28 @@ async fn upload(
     Ok(())
 }
 
+async fn remote_destination(sftp: &SftpSession, path: &str) -> Result<Option<FileAttributes>> {
+    match sftp.symlink_metadata(path).await {
+        Ok(metadata) => Ok(Some(metadata)),
+        Err(SftpError::Status(status)) if status.status_code == StatusCode::NoSuchFile => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+
 async fn download(
     sftp: &SftpSession,
     remote: &str,
     local: &Path,
+    overwrite: bool,
     progress: &watch::Sender<Progress>,
 ) -> Result<()> {
+    match tokio::fs::symlink_metadata(local).await {
+        Ok(metadata) if !metadata.is_file() => return Err(Error::InvalidPath),
+        Ok(_) if !overwrite => return Err(Error::DestinationExists(local.display().to_string())),
+        Ok(_) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
     if !sftp.metadata(remote).await?.is_regular() {
         return Err(Error::InvalidPath);
     }
@@ -467,7 +541,7 @@ async fn download(
     let total = attributes.size.filter(|&size| size != 0);
     let (mut output, temp) = local_destination(local).await?;
     copy(input, &mut output, total, progress, Some(TIMEOUT)).await?;
-    publish(output, temp, local).await
+    publish(output, temp, local, overwrite).await
 }
 
 #[cfg(test)]

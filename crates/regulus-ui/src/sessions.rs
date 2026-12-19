@@ -1,5 +1,7 @@
 use eframe::egui;
-use regulus_core::{Entry, Uuid};
+use regulus_core::{Entry, Session, SessionTarget, Uuid};
+
+use crate::design::{self, icons};
 
 #[derive(Clone, Copy)]
 pub enum TreeAction {
@@ -13,68 +15,231 @@ pub enum TreeAction {
 }
 
 pub fn new_menu(ui: &mut egui::Ui, parent: Option<Uuid>, action: &mut Option<TreeAction>) {
-    action_button(ui, "Nova sessão", TreeAction::AddSession(parent), action);
-    action_button(ui, "Nova pasta", TreeAction::AddFolder(parent), action);
+    action_button(
+        ui,
+        icons::PLUS,
+        "Novo host",
+        TreeAction::AddSession(parent),
+        action,
+    );
+    action_button(
+        ui,
+        icons::FOLDER_SIMPLE_PLUS,
+        "Nova pasta",
+        TreeAction::AddFolder(parent),
+        action,
+    );
 }
 
-pub fn show_tree(
-    ui: &mut egui::Ui,
-    entries: &[Entry],
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum ProtocolFilter {
+    #[default]
+    All,
+    Ssh,
+    Rdp,
+}
+
+impl ProtocolFilter {
+    pub const CHOICES: [(Self, &'static str); 3] = [
+        (Self::All, "Todos os protocolos"),
+        (Self::Ssh, "SSH"),
+        (Self::Rdp, "RDP"),
+    ];
+
+    fn accepts(self, session: &Session) -> bool {
+        matches!(
+            (self, &session.target),
+            (Self::All, _)
+                | (Self::Ssh, SessionTarget::Ssh(_))
+                | (Self::Rdp, SessionTarget::Rdp(_))
+        )
+    }
+}
+
+pub fn collect<'a>(
+    entries: &'a [Entry],
     query: &str,
-    selected: Option<Uuid>,
-    action: &mut Option<TreeAction>,
+    filter: ProtocolFilter,
+    hosts: &mut Vec<&'a Session>,
 ) {
-    for entry in entries.iter().filter(|entry| matches_tree(entry, query)) {
-        let id = entry.id();
-        let response = match entry {
-            Entry::Folder(folder) => {
-                egui::CollapsingHeader::new(&folder.name)
-                    .id_salt(id)
-                    .default_open(true)
-                    .open((!query.is_empty()).then_some(true))
-                    .show(ui, |ui| {
-                        let child_query = if name_matches(&folder.name, query) {
-                            ""
-                        } else {
-                            query
-                        };
-                        show_tree(ui, &folder.entries, child_query, selected, action);
-                    })
-                    .header_response
+    for entry in entries {
+        match entry {
+            Entry::Session(session) if filter.accepts(session) && matches_tree(entry, query) => {
+                hosts.push(session)
             }
-            Entry::Session(session) => {
-                let response = ui
-                    .push_id(id, |ui| {
-                        ui.selectable_label(selected == Some(id), &session.name)
-                    })
-                    .inner;
-                if response.double_clicked() {
-                    *action = Some(TreeAction::Connect(id));
-                } else if response.clicked() {
-                    *action = Some(TreeAction::Select(id));
-                }
-                response
-            }
-        };
-        response.context_menu(|ui| {
-            if matches!(entry, Entry::Folder(_)) {
-                new_menu(ui, Some(id), action);
-                ui.separator();
-            }
-            action_button(ui, "Editar", TreeAction::Edit(id), action);
-            action_button(ui, "Duplicar", TreeAction::Duplicate(id), action);
-            action_button(ui, "Excluir…", TreeAction::Delete(id), action);
+            Entry::Session(_) => {}
+            Entry::Folder(folder) => collect(
+                &folder.entries,
+                folder_query(&folder.name, query),
+                filter,
+                hosts,
+            ),
+        }
+    }
+}
+
+pub fn folder_query<'a>(name: &str, query: &'a str) -> &'a str {
+    if name_matches(name, query) { "" } else { query }
+}
+
+pub fn entry_menu(ui: &mut egui::Ui, id: Uuid, folder: bool, action: &mut Option<TreeAction>) {
+    ui.set_min_width(210.0);
+    if folder {
+        new_menu(ui, Some(id), action);
+        ui.separator();
+    }
+    if !folder {
+        action_button(ui, icons::PLAY, "Conectar", TreeAction::Connect(id), action);
+    }
+    action_button(
+        ui,
+        icons::PENCIL_SIMPLE,
+        "Editar",
+        TreeAction::Edit(id),
+        action,
+    );
+    action_button(
+        ui,
+        icons::COPY,
+        "Duplicar",
+        TreeAction::Duplicate(id),
+        action,
+    );
+    action_button(ui, icons::TRASH, "Excluir…", TreeAction::Delete(id), action);
+}
+
+pub fn card(
+    ui: &mut egui::Ui,
+    size: egui::Vec2,
+    icon: &str,
+    name: &str,
+    detail: &str,
+    pill: Option<&str>,
+    selected: bool,
+) -> Card {
+    let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
+    let visual = ui.visuals();
+    ui.painter().rect(
+        rect,
+        10,
+        if response.hovered() {
+            visual.faint_bg_color
+        } else {
+            visual.window_fill
+        },
+        if selected {
+            visual.selection.stroke
+        } else {
+            visual.window_stroke
+        },
+        egui::StrokeKind::Inside,
+    );
+    let accent = match (pill, visual.dark_mode) {
+        (Some("SSH"), true) => design::hex(0x67dbc1),
+        (Some("SSH"), false) => design::hex(0x106a5b),
+        (Some("RDP"), true) => design::hex(0xd4b9ff),
+        (Some("RDP"), false) => design::hex(0x634291),
+        _ => visual.hyperlink_color,
+    };
+    let tile = egui::Rect::from_center_size(
+        rect.left_center() + egui::vec2(30.0, 0.0),
+        egui::vec2(36.0, 36.0),
+    );
+    ui.painter()
+        .rect_filled(tile, 8, accent.gamma_multiply(0.18));
+    ui.painter().text(
+        tile.center(),
+        egui::Align2::CENTER_CENTER,
+        icon,
+        egui::FontId::proportional(20.0),
+        accent,
+    );
+    let text_end = rect.right() - if pill.is_some() { 89.0 } else { 35.0 };
+    let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
+        rect.min,
+        egui::pos2(text_end, rect.bottom()),
+    ));
+    let origin = rect.left_center() + egui::vec2(56.0, 0.0);
+    painter.text(
+        origin - egui::vec2(0.0, 9.0),
+        egui::Align2::LEFT_CENTER,
+        name,
+        egui::FontId::new(14.0, egui::FontFamily::Name("Inter SemiBold".into())),
+        visual.text_color(),
+    );
+    painter.text(
+        origin + egui::vec2(0.0, 10.0),
+        egui::Align2::LEFT_CENTER,
+        detail,
+        egui::FontId::proportional(11.0),
+        visual.weak_text_color(),
+    );
+    if let Some(pill) = pill {
+        let chip = egui::Rect::from_center_size(
+            rect.right_center() - egui::vec2(54.0, 0.0),
+            egui::vec2(38.0, 22.0),
+        );
+        ui.painter()
+            .rect_filled(chip, 6, accent.gamma_multiply(0.18));
+        ui.painter().text(
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
+            pill,
+            egui::FontId::proportional(12.0),
+            accent,
+        );
+    }
+    Card(response.on_hover_text(format!("{name}\n{detail}")))
+}
+
+pub struct Card(egui::Response);
+
+impl Card {
+    pub fn with_menu(
+        self,
+        ui: &mut egui::Ui,
+        mut content: impl FnMut(&mut egui::Ui),
+    ) -> egui::Response {
+        let area = egui::Rect::from_center_size(
+            self.0.rect.right_center() - egui::vec2(18.0, 0.0),
+            egui::vec2(26.0, 32.0),
+        );
+        let menu = ui.interact(area, self.0.id.with("actions"), egui::Sense::click());
+        menu.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Ações")
         });
+        if menu.hovered() || menu.has_focus() {
+            ui.painter()
+                .rect_filled(area, 6, ui.visuals().faint_bg_color);
+        }
+        ui.painter().text(
+            area.center(),
+            egui::Align2::CENTER_CENTER,
+            icons::DOTS_THREE_VERTICAL,
+            egui::FontId::proportional(17.0),
+            ui.visuals().weak_text_color(),
+        );
+        egui::Popup::menu(&menu).show(&mut content);
+        self.0.context_menu(content);
+        self.0
+    }
+}
+
+pub fn protocol(session: &Session) -> (&'static str, &'static str) {
+    match session.target {
+        SessionTarget::Ssh(_) => ("SSH", icons::TERMINAL_WINDOW),
+        SessionTarget::Rdp(_) => ("RDP", icons::WINDOWS_LOGO),
     }
 }
 
 fn action_button(
     ui: &mut egui::Ui,
+    icon: &str,
     label: &str,
     item: TreeAction,
     action: &mut Option<TreeAction>,
 ) {
-    if ui.button(label).clicked() {
+    if design::menu_item(ui, icon, label).clicked() {
         *action = Some(item);
         ui.close();
     }

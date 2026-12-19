@@ -11,7 +11,14 @@ use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
 
-use crate::{secret_input::password_field, sessions, ssh_files::FilePanel, terminal::Terminal};
+use crate::{
+    design::{self, ConnectionStatus, TabAction},
+    preferences::Preferences,
+    secret_input::password_field,
+    sessions,
+    ssh_files::FilePanel,
+    terminal::Terminal,
+};
 
 #[derive(Default)]
 pub struct SshTabs {
@@ -19,33 +26,26 @@ pub struct SshTabs {
     active: Option<Uuid>,
     focus: bool,
     client: Option<SshClient>,
+    rename: Option<(Uuid, String)>,
 }
 
 struct Tab {
     id: Uuid,
     session: Session,
+    alias: Option<String>,
     connection: Option<Connection>,
     terminal: Terminal,
     files: FilePanel,
     status: Status,
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
+    reconnect_error: Option<String>,
 }
 
 enum Status {
     Connecting,
     Connected,
     Closed(String),
-}
-
-impl Status {
-    fn label(&self) -> &'static str {
-        match self {
-            Self::Connecting => "Conectando",
-            Self::Connected => "Conectado",
-            Self::Closed(_) => "Desconectado",
-        }
-    }
 }
 
 enum Prompt {
@@ -73,7 +73,7 @@ impl Tab {
         }
     }
 
-    fn ready(&mut self, ctx: &egui::Context) {
+    fn ready(&mut self, ctx: &egui::Context, preferences: Preferences) {
         if matches!(self.status, Status::Connected) {
             self.files.poll(
                 ctx,
@@ -90,7 +90,7 @@ impl Tab {
                     ctx.request_repaint();
                 }
                 Ok(Event::Output(data)) => {
-                    for reply in self.terminal.advance(&data) {
+                    for reply in self.terminal.advance(&data, preferences.terminal_colors) {
                         if !connection.input(reply) {
                             self.input_busy = Some(Instant::now());
                         }
@@ -170,6 +170,8 @@ impl Tab {
         let ctx = ctx.clone();
         let size = self.terminal.size;
         self.terminal = Terminal::default();
+        self.files.disconnected();
+        self.prompt = None;
         self.connection =
             Some(
                 client.connect(settings.clone(), password, known_hosts, size, move || {
@@ -178,42 +180,51 @@ impl Tab {
             );
         self.status = Status::Connecting;
         self.input_busy = None;
+        self.reconnect_error = None;
         Ok(())
     }
 
-    fn show(&mut self, ui: &mut egui::Ui, focus: bool, allow_input: bool) -> bool {
-        let mut reconnect = false;
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        allow_input: bool,
+        preferences: Preferences,
+    ) {
         let online = matches!(self.status, Status::Connected);
-        ui.horizontal_wrapped(|ui| {
-            ui.strong(self.status.label());
-            if online && ui.toggle_value(&mut self.files.open, "Arquivos").changed() {
-                ui.ctx().request_repaint();
-            }
-            if let Status::Closed(message) = &self.status {
-                ui.label(message);
-                reconnect = ui.button("Reconectar").clicked();
-            }
-            if let Some(since) = self.input_busy
-                && since.elapsed() < Duration::from_secs(4)
-            {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Envio congestionado: parte da entrada não foi enviada.",
-                );
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs(4).saturating_sub(since.elapsed()));
-            }
-        });
+        if self.reconnect_error.is_some()
+            || self
+                .input_busy
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(4))
+        {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(error) = &self.reconnect_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some(since) = self.input_busy
+                    && since.elapsed() < Duration::from_secs(4)
+                {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Envio congestionado: parte da entrada não foi enviada.",
+                    );
+                    ui.ctx().request_repaint_after(
+                        Duration::from_secs(4).saturating_sub(since.elapsed()),
+                    );
+                }
+            });
+        }
         let client = self
             .connection
             .as_ref()
             .filter(|_| online)
             .map(|connection| &connection.files);
-        self.files.show(ui, client, allow_input);
+        self.files
+            .show(ui, client, allow_input, preferences.confirm_overwrite);
         let keyboard = allow_input && !self.files.has_dialog();
         let output = self
             .terminal
-            .show(ui, focus && keyboard, online && keyboard);
+            .show(ui, focus && keyboard, online && keyboard, preferences);
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
             for data in output {
@@ -224,14 +235,19 @@ impl Tab {
                 }
             }
         }
-        reconnect
     }
 }
 
 impl SshTabs {
-    fn start_tab(&mut self, ctx: &egui::Context, id: Uuid, vault: Option<&Vault>, dir: &Path) {
+    fn start_tab(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
-            return;
+            return false;
         };
         let result = (|| {
             if self.client.is_none() {
@@ -239,10 +255,18 @@ impl SshTabs {
             }
             tab.start(ctx, self.client.as_ref().unwrap(), vault, dir)
         })();
-        if let Err(error) = result {
-            tab.status = Status::Closed(error);
-        }
         self.focus = true;
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                if tab.connection.is_some() {
+                    tab.reconnect_error = Some(error);
+                } else {
+                    tab.status = Status::Closed(error);
+                }
+                false
+            }
+        }
     }
 
     pub fn open(
@@ -256,20 +280,22 @@ impl SshTabs {
         self.tabs.push(Tab {
             id,
             session,
+            alias: None,
             connection: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
+            reconnect_error: None,
         });
         self.active = Some(id);
         self.start_tab(ctx, id, vault, dir);
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self, ctx: &egui::Context, preferences: Preferences) {
         for tab in &mut self.tabs {
-            tab.ready(ctx);
+            tab.ready(ctx, preferences);
         }
     }
 
@@ -291,46 +317,49 @@ impl SshTabs {
     }
 
     pub fn blocks_shortcuts(&self) -> bool {
-        self.tabs.iter().any(|tab| {
-            tab.prompt.is_some()
-                || (Some(tab.id) == self.active
-                    && (tab.terminal.has_focus || tab.files.has_dialog()))
-        })
+        self.rename.is_some()
+            || self.tabs.iter().any(|tab| {
+                tab.prompt.is_some()
+                    || (Some(tab.id) == self.active
+                        && (tab.terminal.has_focus || tab.files.has_dialog()))
+            })
     }
 
-    pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
-        let mut close = None;
+    pub fn tabs(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+    ) -> bool {
+        let mut action = None;
         let mut selected = false;
-        egui::ScrollArea::horizontal()
-            .id_salt("ssh-tabs")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .selectable_label(self.active.is_none(), "Início")
-                        .clicked()
-                    {
-                        self.active = None;
-                        selected = true;
-                    }
-                    for tab in &self.tabs {
-                        ui.push_id(tab.id, |ui| {
-                            let label = format!("{} · {}", tab.session.name, tab.status.label());
-                            if ui
-                                .selectable_label(self.active == Some(tab.id), label)
-                                .clicked()
-                            {
-                                self.active = Some(tab.id);
-                                self.focus = true;
-                                selected = true;
-                            }
-                            if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
-                                close = Some(tab.id);
-                            }
-                        });
-                    }
-                });
+        for tab in &self.tabs {
+            ui.push_id(tab.id, |ui| {
+                let (status, detail) = match &tab.status {
+                    Status::Connecting => (ConnectionStatus::Connecting, ""),
+                    Status::Connected => (ConnectionStatus::Connected, ""),
+                    Status::Closed(message) => (ConnectionStatus::Disconnected, message.as_str()),
+                };
+                let (clicked, item) = design::connection_tab(
+                    ui,
+                    design::icons::TERMINAL_WINDOW,
+                    tab.alias.as_deref().unwrap_or(&tab.session.name),
+                    self.active == Some(tab.id),
+                    status,
+                    detail,
+                );
+                if clicked {
+                    self.active = Some(tab.id);
+                    self.focus = true;
+                    selected = true;
+                }
+                if let Some(item) = item {
+                    action = Some((tab.id, item));
+                }
             });
-        if let Some(id) = close
+        }
+        if let Some((id, TabAction::Close)) = action
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
         {
             self.tabs.remove(index);
@@ -343,35 +372,101 @@ impl SshTabs {
                 self.focus = true;
             }
         }
+        if let Some((id, item)) = action
+            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
+        {
+            match item {
+                TabAction::Close => {}
+                TabAction::Rename => {
+                    self.rename =
+                        Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
+                }
+                TabAction::Duplicate => {
+                    if let Some(dir) = dir {
+                        let session = tab.session.clone();
+                        self.open(ui.ctx(), session, vault, dir);
+                        selected = true;
+                    }
+                }
+                TabAction::Reconnect => {
+                    if let Some(dir) = dir {
+                        let previous = tab.session.clone();
+                        match tab.refresh_session(entries) {
+                            Ok(()) => {
+                                if !self.start_tab(ui.ctx(), id, vault, dir)
+                                    && let Some(tab) = self
+                                        .tabs
+                                        .iter_mut()
+                                        .find(|tab| tab.id == id && tab.connection.is_some())
+                                {
+                                    tab.session = previous;
+                                }
+                            }
+                            Err(error) => {
+                                tab.connection = None;
+                                tab.files.disconnected();
+                                tab.prompt = None;
+                                tab.reconnect_error = None;
+                                tab.status = Status::Closed(error);
+                            }
+                        }
+                        self.select(id);
+                        selected = true;
+                    }
+                }
+            }
+        }
         selected
+    }
+
+    pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
+            && matches!(tab.status, Status::Connected)
+            && ui
+                .add(
+                    egui::Button::new(format!("{}  SFTP", design::icons::FOLDER_SIMPLE))
+                        .selected(tab.files.open)
+                        .min_size(egui::vec2(82.0, 43.0)),
+                )
+                .on_hover_text("Alternar painel SFTP")
+                .clicked()
+        {
+            tab.files.open = !tab.files.open;
+        }
+    }
+
+    pub fn has_sftp_toggle(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| Some(tab.id) == self.active && matches!(tab.status, Status::Connected))
     }
 
     pub fn workspace(
         &mut self,
         ui: &mut egui::Ui,
-        entries: &[Entry],
-        vault: Option<&Vault>,
-        dir: Option<&Path>,
         blocked: bool,
+        preferences: Preferences,
     ) -> bool {
         let Some(id) = self.active else { return false };
         let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
-            if ui.push_id(id, |ui| tab.show(ui, focus, allow_input)).inner
-                && let Some(dir) = dir
-            {
-                match tab.refresh_session(entries) {
-                    Ok(()) => self.start_tab(ui.ctx(), id, vault, dir),
-                    Err(error) => tab.status = Status::Closed(error),
-                }
-            }
+            ui.push_id(id, |ui| tab.show(ui, focus, allow_input, preferences));
         }
         true
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) {
+        if let Some((id, draft)) = &mut self.rename {
+            if let Some(save) = design::rename_tab(ctx, *id, draft) {
+                if save && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == *id) {
+                    tab.alias = Some(draft.trim().to_owned());
+                }
+                self.rename = None;
+            }
+            return;
+        }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.prompt.is_some()) else {
             return;
         };
@@ -436,6 +531,90 @@ mod tests {
     use regulus_core::{ConnectionSettings, SshSettings};
 
     #[test]
+    fn reconnect_with_a_locked_vault_keeps_the_current_ssh_session_connected() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = SshTabs::default();
+        let mut session = Session {
+            id: Uuid::new_v4(),
+            name: "SSH".into(),
+            credential_id: Some(Uuid::new_v4()),
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+            }),
+        };
+        tabs.open(&ctx, session.clone(), None, dir.path());
+        tabs.tabs[0].status = Status::Connected;
+        let SessionTarget::Ssh(settings) = &mut session.target else {
+            unreachable!()
+        };
+        settings.auth = SshAuth::Password;
+        tabs.tabs[0].session = session;
+        let vault = Vault::new(dir.path().join("vault.bin"));
+        assert!(!vault.is_unlocked());
+        tabs.start_tab(&ctx, tabs.active().unwrap(), Some(&vault), dir.path());
+        assert!(tabs.tabs[0].connection.is_some());
+        assert!(matches!(tabs.tabs[0].status, Status::Connected));
+        assert!(
+            tabs.tabs[0]
+                .reconnect_error
+                .as_deref()
+                .unwrap()
+                .contains("Desbloqueie o cofre")
+        );
+    }
+
+    #[test]
+    fn reconnect_discards_the_old_servers_pending_sftp_confirmation() {
+        let ui = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let client = SshClient::new().unwrap();
+        let mut saved = Session {
+            id: Uuid::new_v4(),
+            name: "SSH".into(),
+            credential_id: None,
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+            }),
+        };
+        let mut tab = Tab {
+            alias: None,
+            id: Uuid::new_v4(),
+            session: saved.clone(),
+            connection: None,
+            terminal: Terminal::default(),
+            files: FilePanel::default(),
+            status: Status::Connecting,
+            prompt: None,
+            input_busy: None,
+            reconnect_error: None,
+        };
+        tab.start(&ui, &client, None, dir.path()).unwrap();
+        tab.status = Status::Connected;
+        tab.files = FilePanel::with_pending_overwrite();
+        assert!(tab.files.has_dialog());
+        if let SessionTarget::Ssh(settings) = &mut saved.target {
+            settings.connection.host = "127.0.0.2".into();
+        }
+        tab.refresh_session(&[Entry::Session(saved)]).unwrap();
+        tab.start(&ui, &client, None, dir.path()).unwrap();
+        assert!(!tab.files.has_dialog());
+        assert!(tab.files.open);
+    }
+
+    #[test]
     fn reconnect_refreshes_credential_and_does_not_use_a_deleted_session() {
         let mut saved = Session {
             id: Uuid::new_v4(),
@@ -452,6 +631,7 @@ mod tests {
             }),
         };
         let mut tab = Tab {
+            alias: None,
             id: Uuid::new_v4(),
             session: saved.clone(),
             connection: None,
@@ -460,6 +640,7 @@ mod tests {
             status: Status::Closed("Offline".into()),
             prompt: None,
             input_busy: None,
+            reconnect_error: None,
         };
         saved.credential_id = Some(Uuid::new_v4());
         tab.refresh_session(&[Entry::Session(saved.clone())])

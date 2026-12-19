@@ -4,7 +4,10 @@ use regulus_core::{
 };
 use zeroize::Zeroizing;
 
-use crate::secret_input::password_field;
+use crate::{
+    design::{self, icons},
+    secret_input::password_field,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Protocol {
@@ -86,17 +89,23 @@ impl SessionEditor {
         editor
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.existing.is_some() {
-            "Editar sessão"
+    pub fn title(&self) -> &'static str {
+        if self.existing.is_some() {
+            "Editar host"
         } else {
-            "Nova sessão"
-        });
+            "Novo host"
+        }
+    }
 
+    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str) {
         let mut protocol = self.protocol;
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut protocol, Protocol::Ssh, "SSH");
-            ui.selectable_value(&mut protocol, Protocol::Rdp, "RDP");
+        ui.horizontal_wrapped(|ui| {
+            design::segmented(
+                ui,
+                &mut protocol,
+                &[(Protocol::Ssh, "SSH"), (Protocol::Rdp, "RDP")],
+            );
+            ui.weak(format!("{}  Pasta: {folder}", icons::FOLDER_SIMPLE));
         });
         if protocol != self.protocol {
             if (protocol == Protocol::Ssh && self.port == "3389")
@@ -112,36 +121,51 @@ impl SessionEditor {
             self.protocol = protocol;
         }
 
-        egui::Grid::new("session_fields").show(ui, |ui| {
-            text_row(ui, "Nome", &mut self.name);
-            text_row(ui, "Host", &mut self.host);
-            text_row(ui, "Porta", &mut self.port);
-            text_row(ui, "Usuário", &mut self.username);
-
-            if self.protocol == Protocol::Rdp {
-                text_row(ui, "Domínio", &mut self.domain);
+        ui.separator();
+        ui.strong("Conexão");
+        let width = ui.available_width();
+        text_field(ui, "Nome", &mut self.name, width);
+        let wide = (width - ui.spacing().item_spacing.x) * 0.67;
+        let narrow = width - wide - ui.spacing().item_spacing.x;
+        ui.horizontal(|ui| {
+            text_field(ui, "Host", &mut self.host, wide);
+            text_field(ui, "Porta", &mut self.port, narrow);
+        });
+        ui.horizontal(|ui| {
+            text_field(ui, "Usuário (opcional)", &mut self.username, wide);
+            if protocol == Protocol::Rdp {
+                text_field(ui, "Domínio (opcional)", &mut self.domain, narrow);
             } else {
-                text_row(ui, "Keepalive (s, 0 desativa)", &mut self.keepalive);
-                ui.label("Autenticação");
-                self.show_auth(ui);
-                ui.end_row();
-                if self.auth == Auth::Key {
-                    text_row(ui, "Caminho da chave", &mut self.key_path);
-                }
-            }
-            if self.accepts_password() {
-                ui.label("Senha");
-                ui.add_enabled_ui(!self.forget_password, |ui| {
-                    let hint = if self.original_credential.is_some() {
-                        "Em branco para manter"
-                    } else {
-                        "Opcional"
-                    };
-                    password_field(ui, &mut self.password, hint);
-                });
-                ui.end_row();
+                text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
             }
         });
+        if protocol == Protocol::Ssh {
+            ui.weak("Use 0 para desativar o keepalive.");
+        }
+        ui.separator();
+        ui.strong("Autenticação");
+        if protocol == Protocol::Ssh {
+            self.show_auth(ui);
+            if self.auth == Auth::Key {
+                text_field(ui, "Caminho da chave", &mut self.key_path, width);
+            }
+        }
+        if self.accepts_password() {
+            ui.weak("Senha (opcional)");
+            ui.add_enabled_ui(!self.forget_password, |ui| {
+                ui.spacing_mut().text_edit_width = f32::INFINITY;
+                let hint = if self.original_credential.is_some() {
+                    "Em branco para manter"
+                } else {
+                    "Informe uma senha"
+                };
+                password_field(ui, &mut self.password, hint);
+            });
+            ui.weak(format!(
+                "{}  Se informada, a senha será salva no cofre desbloqueado.",
+                icons::VAULT
+            ));
+        }
 
         if self.original_credential.is_some() && self.accepts_password() {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
@@ -149,20 +173,15 @@ impl SessionEditor {
     }
 
     fn show_auth(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let modal_layer = ui.layer_id();
-        egui::ComboBox::from_id_salt("auth")
-            .selected_text(match self.auth {
-                Auth::Password => "Senha",
-                Auth::Key => "Chave",
-                Auth::Agent => "Agente SSH",
-            })
-            .show_ui(ui, |ui| {
-                ui.ctx().set_sublayer(modal_layer, ui.layer_id());
-                ui.selectable_value(&mut self.auth, Auth::Password, "Senha");
-                ui.selectable_value(&mut self.auth, Auth::Key, "Chave");
-                ui.selectable_value(&mut self.auth, Auth::Agent, "Agente SSH");
-            })
-            .response
+        design::segmented(
+            ui,
+            &mut self.auth,
+            &[
+                (Auth::Password, "Senha"),
+                (Auth::Key, "Chave"),
+                (Auth::Agent, "Agente SSH"),
+            ],
+        )
     }
 
     fn accepts_password(&self) -> bool {
@@ -239,10 +258,15 @@ impl SessionEditor {
     }
 }
 
-fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.label(label);
-    ui.text_edit_singleline(value);
-    ui.end_row();
+fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.weak(label);
+        ui.add_sized(
+            [width, 36.0],
+            design::input(egui::TextEdit::singleline(value)),
+        );
+    });
 }
 
 fn optional_field(value: &str) -> Option<String> {
@@ -255,7 +279,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authentication_popup_stays_interactive_above_its_modal() {
+    fn authentication_segment_changes_selection_without_closing_the_modal() {
         let ctx = egui::Context::default();
         let modal_id = egui::Id::new("session_action");
         let mut editor = SessionEditor::new(None, None);
@@ -275,17 +299,14 @@ mod tests {
                     if raise_modal {
                         ctx.move_to_top(modal.response.layer_id);
                     }
-                    response = Some((modal.inner.id, modal.should_close()));
+                    response = Some((modal.inner.rect, modal.should_close()));
                 },
             );
             response.unwrap()
         };
-        let popup_id = frame(vec![], false).0.with("popup");
-        egui::Popup::open_id(&ctx, popup_id);
         frame(vec![], false);
-        frame(vec![], true);
-        let pos = ctx.memory(|mem| mem.area_rect(popup_id)).unwrap().center();
-        assert_eq!(ctx.layer_id_at(pos).map(|layer| layer.id), Some(popup_id));
+        let rect = frame(vec![], true).0;
+        let pos = egui::pos2(rect.left() + 103.0, rect.center().y);
         for pressed in [true, false] {
             let (_, closed) = frame(
                 vec![
