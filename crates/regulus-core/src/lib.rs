@@ -35,6 +35,26 @@ mod tests {
                                 key_path: "/home/example/.ssh/id_ed25519".into(),
                             },
                             keepalive_seconds: 45,
+                            tunnels: vec![
+                                SshTunnel {
+                                    listen_port: 8111,
+                                    kind: SshTunnelKind::Dynamic,
+                                },
+                                SshTunnel {
+                                    listen_port: 8112,
+                                    kind: SshTunnelKind::Local {
+                                        host: "localhost".into(),
+                                        port: 80,
+                                    },
+                                },
+                                SshTunnel {
+                                    listen_port: 8113,
+                                    kind: SshTunnelKind::Remote {
+                                        host: "localhost".into(),
+                                        port: 443,
+                                    },
+                                },
+                            ],
                         }),
                     }),
                     Entry::Folder(Folder {

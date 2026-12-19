@@ -1230,6 +1230,7 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
+                tunnels: Vec::new(),
             },
             None,
             KnownHosts {

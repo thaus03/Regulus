@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
+use regulus_core::{ConnectionSettings, SshAuth, SshSettings, SshTunnel, SshTunnelKind};
 use regulus_ssh::files::{Command as FileCommand, Error as FileError, Protocol, Response};
 use regulus_ssh::{Connection, Event, KnownHosts, Size, SshClient, SshError, Trust};
 use zeroize::Zeroizing;
@@ -46,7 +47,7 @@ fn username() -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
+fn start_server(dir: &Path, username: &str, forwarding: bool) -> (Sshd, u16) {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -81,7 +82,13 @@ fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
                 "-o",
                 "PermitRootLogin=no",
                 "-o",
-                "DisableForwarding=yes",
+                if forwarding {
+                    "DisableForwarding=no"
+                } else {
+                    "DisableForwarding=yes"
+                },
+                "-o",
+                "GatewayPorts=no",
                 "-o",
                 "LogLevel=VERBOSE",
                 "-o",
@@ -344,7 +351,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
-    let (_server, port) = start_server(root, &user);
+    let (_server, port) = start_server(root, &user, false);
     let client = SshClient::new().unwrap();
     let paths = KnownHosts {
         openssh: None,
@@ -360,6 +367,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
             key_path: root.join("user"),
         },
         keepalive_seconds: 30,
+        tunnels: Vec::new(),
     };
     let connect = || {
         client.connect(
@@ -440,4 +448,200 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         next(&mut connect()),
         Event::Closed(Err(SshError::HostChanged(_)))
     ));
+}
+
+fn loopback_socket() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+}
+
+fn tcp_client(port: u16) -> TcpStream {
+    let stream =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(3))
+            .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+}
+
+fn echo(stream: &mut TcpStream) {
+    for message in [b"regulus", b"tunnels"] {
+        stream.write_all(message).unwrap();
+        let mut response = [0; 7];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, message);
+    }
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_tunnels_forward_local_remote_and_socks5_until_disconnect() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    make_key(&root.join("host"), "");
+    make_key(&root.join("host_rsa"), "");
+    make_key(&root.join("user"), "");
+    let user = username();
+    let (_server, ssh_port) = start_server(root, &user, true);
+    let destination = loopback_socket();
+    let target = destination.local_addr().unwrap().port();
+    destination.set_nonblocking(true).unwrap();
+    let echo_task = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for index in 0..3 {
+            let mut stream = loop {
+                match destination.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "no connection reached the echo server"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("echo accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for _ in 0..2 {
+                let mut message = [0; 7];
+                stream.read_exact(&mut message).unwrap();
+                stream.write_all(&message).unwrap();
+            }
+            if index == 2 {
+                assert_eq!(
+                    stream.read(&mut [0]).unwrap(),
+                    0,
+                    "disconnect must close the open tunnel"
+                );
+            }
+        }
+    });
+    let occupied = loopback_socket();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let reserved = [loopback_socket(), loopback_socket(), loopback_socket()];
+    let [local, remote, socks] = reserved
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().port());
+    let host = || "127.0.0.1".to_owned();
+    let rules = [
+        (
+            local,
+            SshTunnelKind::Local {
+                host: host(),
+                port: target,
+            },
+        ),
+        (
+            remote,
+            SshTunnelKind::Remote {
+                host: host(),
+                port: target,
+            },
+        ),
+        (socks, SshTunnelKind::Dynamic),
+        (occupied_port, SshTunnelKind::Dynamic),
+        (
+            occupied_port,
+            SshTunnelKind::Remote {
+                host: host(),
+                port: target,
+            },
+        ),
+    ];
+    let client = SshClient::new().unwrap();
+    drop(reserved);
+    let mut connection = client.connect(
+        SshSettings {
+            connection: ConnectionSettings {
+                host: host(),
+                port: ssh_port,
+                username: Some(user),
+            },
+            auth: SshAuth::Key {
+                key_path: root.join("user"),
+            },
+            keepalive_seconds: 30,
+            tunnels: rules
+                .into_iter()
+                .map(|(listen_port, kind)| SshTunnel { listen_port, kind })
+                .collect(),
+        },
+        None,
+        KnownHosts {
+            openssh: None,
+            regulus: root.join("known_hosts"),
+        },
+        Size::default(),
+        || {},
+    );
+    let mut statuses = [false; 5];
+    loop {
+        match next(&mut connection) {
+            Event::VerifyHost { reply, .. } => reply.send(Trust::Once).ok().unwrap(),
+            Event::Connected | Event::Output(_) => {}
+            Event::Tunnel { index, error } => {
+                match index {
+                    0..=2 => assert!(error.is_none(), "{error:?}"),
+                    3 => assert!(error.unwrap().contains("em uso")),
+                    4 => assert!(error.unwrap().contains("ocupada")),
+                    _ => panic!("unexpected tunnel index: {index}"),
+                }
+                statuses[index] = true;
+                if statuses.iter().all(|seen| *seen) {
+                    break;
+                }
+            }
+            Event::Closed(result) => panic!("session closed during tunnel setup: {result:?}"),
+            _ => panic!("unexpected SSH event"),
+        }
+    }
+    echo(&mut tcp_client(local));
+    echo(&mut tcp_client(remote));
+
+    let mut rejected = tcp_client(socks);
+    rejected.write_all(&[5, 1, 2]).unwrap();
+    let mut method = [0; 2];
+    rejected.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0xff]);
+    let mut unsupported = tcp_client(socks);
+    unsupported.write_all(&[5, 1, 0, 5, 3, 0, 1]).unwrap();
+    unsupported.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut response = [0; 10];
+    unsupported.read_exact(&mut response).unwrap();
+    assert_eq!(response[1], 7);
+
+    let mut proxy = tcp_client(socks);
+    let mut request = vec![5, 1, 0, 5, 1, 0, 3, 9];
+    request.extend(b"127.0.0.1");
+    request.extend(target.to_be_bytes());
+    proxy.write_all(&request).unwrap();
+    proxy.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    proxy.read_exact(&mut response).unwrap();
+    assert_eq!(response[1], 0);
+    echo(&mut proxy);
+
+    assert!(connection.input(b"printf '\\nregulus-%s\\n' tunnels-alive\r".to_vec()));
+    wait_for_line(&mut connection, "regulus-tunnels-alive");
+    drop(connection);
+    assert_eq!(proxy.read(&mut [0]).unwrap(), 0);
+    echo_task.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for port in [local, remote, socks] {
+        loop {
+            match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(error) => panic!("unexpected error checking closed port {port}: {error}"),
+                Ok(_) => assert!(Instant::now() < deadline, "port {port} remained open"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
 }

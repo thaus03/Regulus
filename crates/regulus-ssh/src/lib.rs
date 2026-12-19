@@ -1,5 +1,6 @@
 pub mod files;
 mod known_hosts;
+mod tunnels;
 
 use std::{
     io,
@@ -89,6 +90,10 @@ pub enum Event {
     },
     Passphrase(oneshot::Sender<Option<Zeroizing<String>>>),
     Connected,
+    Tunnel {
+        index: usize,
+        error: Option<String>,
+    },
     Output(Vec<u8>),
     Closed(Result<Option<u32>, SshError>),
 }
@@ -194,10 +199,39 @@ struct Handler {
     paths: KnownHosts,
     events: Events,
     awaiting_trust: watch::Sender<bool>,
+    routes: tunnels::RemoteRoutes,
 }
 
 impl client::Handler for Handler {
     type Error = SshError;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if connected_address == tunnels::REMOTE_BIND {
+            let destination = self
+                .routes
+                .destinations
+                .lock()
+                .unwrap()
+                .get(&connected_port)
+                .cloned();
+            if let Some(destination) = destination
+                && let Ok(slot) = self.routes.incoming.try_reserve()
+            {
+                reply.accept().await;
+                slot.send((channel, destination));
+            }
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -236,14 +270,12 @@ impl client::Handler for Handler {
     }
 }
 
-struct PendingHandshake(Option<TcpStream>);
+struct SessionSocket(TcpStream);
 
-impl Drop for PendingHandshake {
+impl Drop for SessionSocket {
     fn drop(&mut self) {
-        if let Some(socket) = &self.0 {
-            // russh starts its session task before it returns a handle to it.
-            let _ = socket.shutdown(Shutdown::Both);
-        }
+        // russh owns a separate task, including while the handshake is pending.
+        let _ = self.0.shutdown(Shutdown::Both);
     }
 }
 
@@ -253,9 +285,9 @@ async fn timed_handshake(
     handler: Handler,
     mut awaiting_trust: watch::Receiver<bool>,
     limit: Duration,
-) -> Result<client::Handle<Handler>, SshError> {
+) -> Result<(client::Handle<Handler>, SessionSocket), SshError> {
     let socket = stream.into_std()?;
-    let mut pending = PendingHandshake(Some(socket.try_clone()?));
+    let guard = SessionSocket(socket.try_clone()?);
     let stream = tokio::net::TcpStream::from_std(socket)?;
     let handshake = client::connect_stream(Arc::new(config), stream, handler);
     tokio::pin!(handshake);
@@ -272,10 +304,7 @@ async fn timed_handshake(
             () = tokio::time::sleep(limit), if !waiting => return Err(SshError::HandshakeTimeout),
         }
     };
-    if result.is_ok() {
-        pending.0 = None;
-    }
-    result
+    result.map(|session| (session, guard))
 }
 
 fn credentials(settings: &SshSettings, password: Option<&str>) -> Result<(), SshError> {
@@ -427,13 +456,16 @@ async fn run(
         )
     })??;
     let (awaiting_trust, trust_state) = watch::channel(false);
+    let (routes, incoming) = tunnels::remote_routes();
+    let destinations = Arc::clone(&routes.destinations);
     let handler = Handler {
         host,
         paths,
         events: events.clone(),
         awaiting_trust,
+        routes,
     };
-    let mut session = timed_handshake(
+    let (mut session, _socket) = timed_handshake(
         stream,
         config,
         handler,
@@ -467,6 +499,7 @@ async fn run(
     channel.request_shell(true).await?;
     await_terminal_request(&mut channel, "shell", events).await?;
     events.send(Event::Connected).await?;
+    let session = Arc::new(session);
     let mut exit = None;
     let (mut read, write) = channel.split();
     let receiver = async {
@@ -502,6 +535,7 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
+        () = tunnels::serve(Arc::clone(&session), settings.tunnels, destinations, incoming, events) => Ok(None),
     };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
@@ -532,6 +566,7 @@ mod tests {
             let (sender, _events) = mpsc::channel(1);
             let (awaiting_trust, trust_state) = watch::channel(false);
             let handler = Handler {
+                routes: tunnels::remote_routes().0,
                 host: "localhost".into(),
                 paths: KnownHosts {
                     openssh: None,
@@ -588,6 +623,7 @@ mod tests {
             let (sender, _events) = mpsc::channel(1);
             let (awaiting_trust, trust_state) = watch::channel(false);
             let handler = Handler {
+                routes: tunnels::remote_routes().0,
                 host: "localhost".into(),
                 paths: KnownHosts {
                     openssh: None,
@@ -621,6 +657,7 @@ mod tests {
             },
             auth: SshAuth::Password,
             keepalive_seconds: 30,
+            tunnels: Vec::new(),
         };
         assert!(matches!(
             credentials(&settings, None),
