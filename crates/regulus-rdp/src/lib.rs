@@ -451,6 +451,7 @@ async fn run(
     }
     .build();
     let mut input = Database::new();
+    let mut last_locks = None;
     let mut clipboard = LocalClipboard::default();
     let mut resize = None;
     let display_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -479,7 +480,7 @@ async fn run(
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
                 Some(Command::SynchronizeKeyboard(locks)) => {
-                    let keys = synchronize_keyboard(&input, locks);
+                    let keys = synchronize_keyboard(&input, last_locks.replace(locks), locks);
                     stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
                 }
                 Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
@@ -543,9 +544,28 @@ async fn run(
     }
 }
 
-fn synchronize_keyboard(input: &Database, locks: KeyboardLocks) -> Vec<FastPathInputEvent> {
+fn synchronize_keyboard(
+    input: &Database,
+    previous: Option<KeyboardLocks>,
+    locks: KeyboardLocks,
+) -> Vec<FastPathInputEvent> {
+    let toggles = previous.into_iter().flat_map(|previous| {
+        [
+            (previous.caps != locks.caps, 0x3a),
+            (previous.num != locks.num, 0x45),
+            (previous.scroll != locks.scroll, 0x46),
+        ]
+        .into_iter()
+        .filter(|&(changed, _)| changed)
+        .flat_map(|(_, code)| {
+            [KeyboardFlags::empty(), KeyboardFlags::RELEASE]
+                .map(|flags| FastPathInputEvent::KeyboardEvent(flags, code))
+        })
+    });
+    // Like FreeRDP's X11 Caps Lock path, send the key before the authoritative sync.
     let sync = ironrdp::input::synchronize_event(locks.scroll, locks.num, locks.caps, locks.kana);
-    std::iter::once(sync)
+    toggles
+        .chain(std::iter::once(sync))
         .chain(
             [0x1d, 0xe01d, 0x2a, 0x36, 0x38, 0xe038]
                 .map(Scancode::from_u16)
@@ -764,7 +784,7 @@ mod tests {
         let [ctrl, shift, right_alt, letter] = [0x1d, 0x2a, 0xe038, 0x1e].map(Scancode::from_u16);
         input.apply([ctrl, shift, right_alt, letter].map(Operation::KeyPressed));
         assert_eq!(
-            synchronize_keyboard(&input, locks),
+            synchronize_keyboard(&input, None, locks),
             [
                 FastPathInputEvent::SyncEvent(SynchronizeFlags::CAPS_LOCK),
                 FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d),
@@ -780,6 +800,51 @@ mod tests {
                 0x38,
             )]
         );
+    }
+
+    #[test]
+    fn changed_locks_send_scancodes_before_sync() {
+        use FastPathInputEvent::{KeyboardEvent, SyncEvent};
+        use ironrdp::pdu::input::fast_path::SynchronizeFlags;
+
+        let input = Database::new();
+        let off = KeyboardLocks {
+            scroll: false,
+            num: false,
+            caps: false,
+            kana: false,
+        };
+        let on = KeyboardLocks {
+            scroll: true,
+            num: true,
+            caps: true,
+            kana: false,
+        };
+        let on_flags = SynchronizeFlags::CAPS_LOCK
+            | SynchronizeFlags::NUM_LOCK
+            | SynchronizeFlags::SCROLL_LOCK;
+        for (previous, current, flags) in
+            [(off, on, on_flags), (on, off, SynchronizeFlags::empty())]
+        {
+            assert_eq!(
+                synchronize_keyboard(&input, Some(previous), current),
+                [
+                    KeyboardEvent(KeyboardFlags::empty(), 0x3a),
+                    KeyboardEvent(KeyboardFlags::RELEASE, 0x3a),
+                    KeyboardEvent(KeyboardFlags::empty(), 0x45),
+                    KeyboardEvent(KeyboardFlags::RELEASE, 0x45),
+                    KeyboardEvent(KeyboardFlags::empty(), 0x46),
+                    KeyboardEvent(KeyboardFlags::RELEASE, 0x46),
+                    SyncEvent(flags),
+                ]
+            );
+        }
+        for previous in [None, Some(on)] {
+            assert_eq!(
+                synchronize_keyboard(&input, previous, on),
+                [SyncEvent(on_flags)]
+            );
+        }
     }
 
     #[test]
