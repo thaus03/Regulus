@@ -426,7 +426,8 @@ impl Tab {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-        if allow_input && (response.is_pointer_button_down_on() || focus_canvas) {
+        if allow_input && (response.is_pointer_button_down_on() || focus_canvas || share_clipboard)
+        {
             response.request_focus();
         }
         let focused = allow_input

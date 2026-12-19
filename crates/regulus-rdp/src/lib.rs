@@ -4,7 +4,7 @@ mod trust;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use clipboard::{Clipboard, ClipboardAction};
+use clipboard::{Clipboard, ClipboardAction, LocalClipboard};
 pub use fallback::launch_system_client;
 pub use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::{
@@ -26,7 +26,7 @@ use regulus_core::RdpSettings;
 use tokio::{
     net::TcpStream,
     sync::{Mutex, mpsc, oneshot, watch},
-    time::timeout,
+    time::{Instant, timeout},
 };
 use tokio_rustls::{
     TlsConnector,
@@ -38,6 +38,7 @@ use x509_cert::der::Decode as _;
 use zeroize::Zeroizing;
 
 const NETWORK_TIMEOUT: Duration = Duration::from_secs(20);
+const CLIPBOARD_ACK_TIMEOUT: Duration = Duration::from_secs(3);
 type Result<T> = std::result::Result<T, RdpError>;
 type Transport = TokioFramed<TlsStream<TcpStream>>;
 
@@ -426,7 +427,7 @@ async fn run(
     }
     .build();
     let mut input = Database::new();
-    let mut clipboard = None;
+    let mut clipboard = LocalClipboard::default();
     let mut resize = None;
     let display_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
     let mut next_frame = tokio::time::Instant::now();
@@ -439,27 +440,32 @@ async fn run(
                 Some(command @ (Command::Clipboard(_) | Command::Paste(_))) => {
                     let paste = matches!(command, Command::Paste(_));
                     let (Command::Clipboard(text) | Command::Paste(text)) = command else { unreachable!() };
-                    if let Some(reason) = set_clipboard(&mut framed, &mut stage, &mut clipboard, text).await? {
-                        notify(events, wake, Event::ClipboardUnavailable(reason));
-                        Vec::new()
-                    } else if paste {
-                        let ctrl = Scancode::from_u16(0x1d);
-                        let v = Scancode::from_u16(0x2f);
-                        let held = input.is_key_pressed(ctrl);
-                        let keys = input.apply((!held).then_some(Operation::KeyPressed(ctrl)).into_iter()
-                            .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
-                            .chain((!held).then_some(Operation::KeyReleased(ctrl))));
-                        stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
+                    let deadline = paste.then(|| Instant::now() + CLIPBOARD_ACK_TIMEOUT);
+                    if clipboard.already_accepted(&text) {
+                        if paste { paste_keys(&mut stage, &mut image, &mut input)? } else { Vec::new() }
                     } else {
+                        if !clipboard.await_existing_offer(&text, deadline)
+                            && let Some(reason) = set_clipboard(&mut framed, &mut stage, &mut clipboard, text, deadline).await?
+                        {
+                            notify(events, wake, Event::ClipboardUnavailable(reason));
+                        }
                         Vec::new()
                     }
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
-                Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
+                Some(Command::ReleaseInput) => {
+                    clipboard.paste_deadline = None;
+                    stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?
+                }
             },
             packet = framed.read_pdu() => {
                 let (action, data) = packet.map_err(|_| RdpError("O servidor RDP fechou a conexão."))?;
                 stage.process(&mut image, action, &data, framed.last_read_at()).map_err(|_| SESSION_ERROR)?
+            }
+            () = tokio::time::sleep_until(clipboard.paste_deadline.unwrap_or_else(Instant::now)), if clipboard.paste_deadline.is_some() => {
+                clipboard.paste_deadline = None;
+                notify(events, wake, Event::ClipboardUnavailable(clipboard::ACK_TIMEOUT));
+                Vec::new()
             }
             () = tokio::time::sleep_until(display_deadline), if resize.is_some() && stage.display_control_capabilities().is_none() => Vec::new(),
             () = tokio::time::sleep_until(next_frame), if dirty => {
@@ -501,8 +507,42 @@ async fn run(
                 resize = None;
             }
         }
-        drain_clipboard(&mut framed, &mut stage, &clipboard, events, wake).await?;
+        if drain_clipboard(&mut framed, &mut stage, &mut clipboard, events, wake).await? {
+            for output in paste_keys(&mut stage, &mut image, &mut input)? {
+                if let ActiveStageOutput::ResponseFrame(bytes) = output {
+                    write(&mut framed, &bytes).await?;
+                }
+            }
+        }
     }
+}
+
+fn paste_keys(
+    stage: &mut ActiveStage,
+    image: &mut DecodedImage,
+    input: &mut Database,
+) -> Result<Vec<ActiveStageOutput>> {
+    let ctrl = Scancode::from_u16(0x1d);
+    let v = Scancode::from_u16(0x2f);
+    let held = input.is_key_pressed(ctrl);
+    let other_modifiers = [0x2a, 0x38, 0xe038]
+        .map(Scancode::from_u16)
+        .into_iter()
+        .filter(|&key| input.is_key_pressed(key))
+        .collect::<Vec<_>>();
+    let keys = input.apply(
+        other_modifiers
+            .iter()
+            .copied()
+            .map(Operation::KeyReleased)
+            .chain((!held).then_some(Operation::KeyPressed(ctrl)))
+            .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
+            .chain((!held).then_some(Operation::KeyReleased(ctrl)))
+            .chain(other_modifiers.iter().copied().map(Operation::KeyPressed)),
+    );
+    stage
+        .process_fastpath_input(image, &keys)
+        .map_err(|_| SESSION_ERROR)
 }
 
 fn new_image(size: DesktopSize) -> Result<DecodedImage> {
@@ -562,8 +602,9 @@ async fn reactivate(
 async fn set_clipboard(
     framed: &mut Transport,
     stage: &mut ActiveStage,
-    clipboard: &mut Option<String>,
+    clipboard: &mut LocalClipboard,
     text: String,
+    deadline: Option<Instant>,
 ) -> Result<Option<&'static str>> {
     let channel = stage
         .get_svc_processor_mut::<CliprdrClient>()
@@ -582,39 +623,58 @@ async fn set_clipboard(
             .map_err(|_| SESSION_ERROR)?,
     )
     .await?;
-    *clipboard = Some(text);
+    clipboard.advertised(Some(text), deadline);
     Ok(None)
 }
 
 async fn drain_clipboard(
     framed: &mut Transport,
     stage: &mut ActiveStage,
-    local: &Option<String>,
+    local: &mut LocalClipboard,
     events: &mpsc::UnboundedSender<Event>,
     wake: &impl Fn(),
-) -> Result<()> {
+) -> Result<bool> {
     use ironrdp::cliprdr::pdu::{FileContentsResponse, FormatDataResponse};
     let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else {
-        return Ok(());
+        return Ok(false);
     };
     let Some(backend) = channel.downcast_backend_mut::<Clipboard>() else {
-        return Ok(());
+        return Ok(false);
     };
+    let mut paste = false;
     for action in std::mem::take(&mut backend.actions) {
         let channel = stage
             .get_svc_processor_mut::<CliprdrClient>()
             .ok_or(SESSION_ERROR)?;
         let messages = match action {
-            ClipboardAction::Advertise => channel.initiate_copy(if local.is_some() {
-                &clipboard::FORMATS
-            } else {
-                &[]
-            }),
-            ClipboardAction::RemoteOffer(true) if channel.is_ready() => {
+            ClipboardAction::Advertise => {
+                local.advertised(None, None);
+                channel.initiate_copy(&[])
+            }
+            ClipboardAction::Acknowledged(accepted) => {
+                if let Some(should_paste) = local.acknowledge(accepted) {
+                    paste = should_paste;
+                    if !should_paste {
+                        notify(
+                            events,
+                            wake,
+                            Event::ClipboardUnavailable(clipboard::REJECTED),
+                        );
+                    }
+                }
+                continue;
+            }
+            ClipboardAction::RemoteOffer(has_text) => {
+                local.remote_offer();
+                paste = false;
+                if !has_text || !channel.is_ready() {
+                    continue;
+                }
                 channel.initiate_paste(clipboard::TEXT)
             }
             ClipboardAction::Provide(format) => channel.submit_format_data(
                 local
+                    .text
                     .as_deref()
                     .filter(|_| format == clipboard::TEXT)
                     .map_or_else(
@@ -629,7 +689,6 @@ async fn drain_clipboard(
                 notify(events, wake, Event::Clipboard(text));
                 continue;
             }
-            _ => continue,
         }
         .map_err(|_| SESSION_ERROR)?;
         write(
@@ -640,7 +699,7 @@ async fn drain_clipboard(
         )
         .await?;
     }
-    Ok(())
+    Ok(paste)
 }
 
 #[cfg(test)]

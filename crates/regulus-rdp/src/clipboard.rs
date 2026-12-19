@@ -5,10 +5,58 @@ use ironrdp::cliprdr::{
         FileContentsResponse, FormatDataRequest, FormatDataResponse, LockDataId,
     },
 };
+use tokio::time::Instant;
 
 pub(crate) const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
 pub(crate) static FORMATS: [ClipboardFormat; 1] = [ClipboardFormat::new(TEXT)];
 pub(crate) const LIMIT: usize = 1024 * 1024;
+pub(crate) const REJECTED: &str = "O servidor RDP recusou o texto da área de transferência.";
+pub(crate) const ACK_TIMEOUT: &str = "O servidor RDP não confirmou a área de transferência.";
+
+#[derive(Default)]
+pub(crate) struct LocalClipboard {
+    pub text: Option<String>,
+    outstanding: usize,
+    accepted: bool,
+    pub paste_deadline: Option<Instant>,
+}
+
+impl LocalClipboard {
+    pub fn already_accepted(&self, text: &str) -> bool {
+        self.accepted && self.text.as_deref() == Some(text)
+    }
+
+    pub fn await_existing_offer(&mut self, text: &str, deadline: Option<Instant>) -> bool {
+        if self.outstanding == 0 || self.text.as_deref() != Some(text) {
+            return false;
+        }
+        if deadline.is_some() {
+            self.paste_deadline = deadline;
+        }
+        true
+    }
+
+    pub fn advertised(&mut self, text: Option<String>, deadline: Option<Instant>) {
+        self.outstanding += 1;
+        self.accepted = false;
+        self.text = text;
+        self.paste_deadline = deadline;
+    }
+
+    pub fn acknowledge(&mut self, accepted: bool) -> Option<bool> {
+        self.outstanding = self.outstanding.checked_sub(1)?;
+        if self.outstanding != 0 {
+            return None;
+        }
+        self.accepted = accepted && self.text.is_some();
+        self.paste_deadline.take().map(|_| self.accepted)
+    }
+
+    pub fn remote_offer(&mut self) {
+        self.accepted = false;
+        self.paste_deadline = None;
+    }
+}
 
 pub(crate) fn unavailable_reason(ready: bool, text: &str) -> Option<&'static str> {
     if text.len() > (LIMIT - 32) / 2 {
@@ -30,10 +78,31 @@ mod tests {
         assert!(unavailable_reason(true, &"a".repeat((LIMIT - 32) / 2 + 1)).is_some());
         assert!(unavailable_reason(true, "local text").is_none());
     }
+
+    #[test]
+    fn paste_waits_for_the_latest_format_list_and_reuses_accepted_text() {
+        let mut local = LocalClipboard::default();
+        let deadline = Some(Instant::now());
+        local.advertised(None, None);
+        local.advertised(Some("new".into()), None);
+        assert!(local.await_existing_offer("new", deadline));
+        assert!(!local.await_existing_offer("other", deadline));
+        assert!(!local.already_accepted("new"));
+        assert_eq!(local.acknowledge(true), None);
+        assert_eq!(local.acknowledge(false), Some(false));
+        assert!(!local.already_accepted("new"));
+        local.advertised(Some("new".into()), deadline);
+        assert_eq!(local.acknowledge(true), Some(true));
+        assert!(local.already_accepted("new"));
+        assert_eq!(local.acknowledge(true), None);
+        local.remote_offer();
+        assert!(!local.already_accepted("new"));
+    }
 }
 
 pub(crate) enum ClipboardAction {
     Advertise,
+    Acknowledged(bool),
     RemoteOffer(bool),
     Provide(ClipboardFormatId),
     Receive(String),
@@ -73,6 +142,9 @@ impl CliprdrBackend for Clipboard {
     fn on_ready(&mut self) {}
     fn on_request_format_list(&mut self) {
         self.actions.push(ClipboardAction::Advertise);
+    }
+    fn on_format_list_response(&mut self, ok: bool) {
+        self.actions.push(ClipboardAction::Acknowledged(ok));
     }
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
