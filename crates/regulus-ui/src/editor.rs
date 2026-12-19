@@ -89,21 +89,22 @@ impl SessionEditor {
         editor
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str) {
-        ui.weak("CADASTRO DE SERVIDOR");
-        ui.label(design::title(
-            if self.existing.is_some() {
-                "Editar host"
-            } else {
-                "Novo host"
-            },
-            23.0,
-        ));
+    pub fn title(&self) -> &'static str {
+        if self.existing.is_some() {
+            "Editar host"
+        } else {
+            "Novo host"
+        }
+    }
 
+    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str) {
         let mut protocol = self.protocol;
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut protocol, Protocol::Ssh, "SSH");
-            ui.selectable_value(&mut protocol, Protocol::Rdp, "RDP");
+        ui.horizontal_wrapped(|ui| {
+            design::segmented(
+                ui,
+                &mut protocol,
+                &[(Protocol::Ssh, "SSH"), (Protocol::Rdp, "RDP")],
+            );
             ui.weak(format!("{}  Pasta: {folder}", icons::FOLDER_SIMPLE));
         });
         if protocol != self.protocol {
@@ -171,20 +172,15 @@ impl SessionEditor {
     }
 
     fn show_auth(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        let modal_layer = ui.layer_id();
-        egui::ComboBox::from_id_salt("auth")
-            .selected_text(match self.auth {
-                Auth::Password => "Senha",
-                Auth::Key => "Chave",
-                Auth::Agent => "Agente SSH",
-            })
-            .show_ui(ui, |ui| {
-                ui.ctx().set_sublayer(modal_layer, ui.layer_id());
-                ui.selectable_value(&mut self.auth, Auth::Password, "Senha");
-                ui.selectable_value(&mut self.auth, Auth::Key, "Chave");
-                ui.selectable_value(&mut self.auth, Auth::Agent, "Agente SSH");
-            })
-            .response
+        design::segmented(
+            ui,
+            &mut self.auth,
+            &[
+                (Auth::Password, "Senha"),
+                (Auth::Key, "Chave"),
+                (Auth::Agent, "Agente SSH"),
+            ],
+        )
     }
 
     fn accepts_password(&self) -> bool {
@@ -265,7 +261,10 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
     ui.vertical(|ui| {
         ui.set_width(width);
         ui.weak(label);
-        ui.add(egui::TextEdit::singleline(value).desired_width(width));
+        ui.add_sized(
+            [width, 36.0],
+            design::input(egui::TextEdit::singleline(value)),
+        );
     });
 }
 
@@ -279,7 +278,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn authentication_popup_stays_interactive_above_its_modal() {
+    fn authentication_segment_changes_selection_without_closing_the_modal() {
         let ctx = egui::Context::default();
         let modal_id = egui::Id::new("session_action");
         let mut editor = SessionEditor::new(None, None);
@@ -299,17 +298,14 @@ mod tests {
                     if raise_modal {
                         ctx.move_to_top(modal.response.layer_id);
                     }
-                    response = Some((modal.inner.id, modal.should_close()));
+                    response = Some((modal.inner.rect, modal.should_close()));
                 },
             );
             response.unwrap()
         };
-        let popup_id = frame(vec![], false).0.with("popup");
-        egui::Popup::open_id(&ctx, popup_id);
         frame(vec![], false);
-        frame(vec![], true);
-        let pos = ctx.memory(|mem| mem.area_rect(popup_id)).unwrap().center();
-        assert_eq!(ctx.layer_id_at(pos).map(|layer| layer.id), Some(popup_id));
+        let rect = frame(vec![], true).0;
+        let pos = egui::pos2(rect.left() + 103.0, rect.center().y);
         for pressed in [true, false] {
             let (_, closed) = frame(
                 vec![

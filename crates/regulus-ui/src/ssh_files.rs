@@ -411,7 +411,7 @@ impl FilePanel {
                     self.dialog = Some(Dialog::Folder(String::new()));
                 }
             });
-            let field = ui.text_edit_singleline(&mut self.address);
+            let field = ui.add(design::input(egui::TextEdit::singleline(&mut self.address)));
             if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
                 action = Some(Command::List(self.address.clone()));
             }
@@ -712,7 +712,7 @@ impl FilePanel {
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancelar").clicked();
                 let submit = ui
-                    .add_enabled(command.is_some(), egui::Button::new(label))
+                    .add_enabled(command.is_some(), design::primary(ui, label))
                     .clicked();
                 (cancel, command.filter(|_| submit))
             })
@@ -762,8 +762,10 @@ impl Transfer {
 
 fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     let label = ui.label(label);
-    ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
-        .labelled_by(label.id);
+    ui.add(design::input(
+        egui::TextEdit::singleline(value).desired_width(f32::INFINITY),
+    ))
+    .labelled_by(label.id);
 }
 
 #[cfg(feature = "scp")]

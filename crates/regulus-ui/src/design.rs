@@ -88,11 +88,14 @@ pub fn install(ctx: &egui::Context) {
         };
         style.spacing.item_spacing = egui::vec2(8.0, 8.0);
         style.spacing.button_padding = egui::vec2(10.0, 6.0);
-        style.spacing.interact_size.y = 29.0;
+        style.spacing.interact_size.y = 36.0;
+        style.spacing.text_edit_width = 250.0;
+        style.spacing.menu_margin = egui::Margin::same(8);
         let v = &mut style.visuals;
         v.panel_fill = bg;
         v.window_fill = surface;
         v.extreme_bg_color = nav;
+        v.text_edit_bg_color = Some(raised);
         v.faint_bg_color = raised;
         v.override_text_color = Some(text);
         v.window_corner_radius = 12.into();
@@ -127,12 +130,128 @@ pub fn title(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
-    ui.add_sized(
-        [ui.available_width(), 34.0],
-        egui::Button::new(format!("{icon}   {label}"))
-            .frame(false)
-            .wrap_mode(egui::TextWrapMode::Extend),
-    )
+    aligned_item(ui, icon, label, false)
+}
+
+pub fn aligned_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
+    });
+    let visual = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() || response.has_focus() {
+        ui.painter().rect_filled(rect, 8, visual.weak_bg_fill);
+    }
+    let painter = ui.painter().with_clip_rect(rect);
+    let color = if selected {
+        ui.visuals().hyperlink_color
+    } else {
+        visual.text_color()
+    };
+    painter.text(
+        rect.left_center() + egui::vec2(10.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        icon,
+        FontId::proportional(17.0),
+        color,
+    );
+    painter.text(
+        rect.left_center() + egui::vec2(38.0, 0.0),
+        egui::Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(14.0),
+        color,
+    );
+    response
+}
+
+pub fn input(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
+    edit.margin(egui::Margin::symmetric(11, 7))
+        .min_size(egui::vec2(0.0, 36.0))
+}
+
+pub fn badge(ui: &mut egui::Ui, text: impl Into<String>) {
+    egui::Frame::new()
+        .fill(ui.visuals().selection.bg_fill)
+        .corner_radius(6)
+        .inner_margin(egui::Margin::symmetric(8, 4))
+        .show(ui, |ui| {
+            ui.colored_label(
+                ui.visuals().hyperlink_color,
+                RichText::new(text.into()).size(11.0),
+            );
+        });
+}
+
+pub fn primary(ui: &egui::Ui, label: impl Into<String>) -> egui::Button<'static> {
+    let dark = ui.visuals().dark_mode;
+    egui::Button::new(RichText::new(label.into()).strong().color(if dark {
+        hex(0x122343)
+    } else {
+        Color32::WHITE
+    }))
+    .fill(if dark { hex(0x8eacff) } else { hex(0x3357a2) })
+    .min_size(egui::vec2(110.0, 40.0))
+}
+
+pub fn segmented<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    choices: &[(T, &str)],
+) -> egui::Response {
+    egui::Frame::new()
+        .fill(ui.visuals().extreme_bg_color)
+        .corner_radius(9)
+        .inner_margin(4)
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 3.0;
+                for &(choice, label) in choices {
+                    if ui
+                        .add(
+                            egui::Button::new(label)
+                                .selected(*value == choice)
+                                .min_size(egui::vec2(64.0, 32.0)),
+                        )
+                        .clicked()
+                    {
+                        *value = choice;
+                    }
+                }
+            });
+        })
+        .response
+}
+
+pub fn dialog_heading(ui: &mut egui::Ui, icon: &str, title_text: &str, subtitle: &str) -> bool {
+    ui.horizontal(|ui| {
+        egui::Frame::new()
+            .fill(ui.visuals().selection.bg_fill)
+            .corner_radius(10)
+            .inner_margin(12)
+            .show(ui, |ui| {
+                ui.colored_label(ui.visuals().hyperlink_color, RichText::new(icon).size(21.0));
+            });
+        ui.vertical(|ui| {
+            ui.label(title(title_text, 23.0));
+            if !subtitle.is_empty() {
+                ui.label(RichText::new(subtitle).size(11.0).weak());
+            }
+        });
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.add(egui::Button::new(icons::X).min_size(egui::vec2(34.0, 34.0)))
+                .on_hover_text("Fechar")
+                .clicked()
+        })
+        .inner
+    })
+    .inner
+}
+
+pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
+    egui::Modal::new(id)
+        .frame(egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::same(16)))
 }
 
 #[derive(Clone, Copy)]
@@ -205,15 +324,17 @@ pub fn connection_tab(
 }
 
 pub fn rename_tab(ctx: &egui::Context, id: regulus_core::Uuid, draft: &mut String) -> Option<bool> {
-    let modal = egui::Modal::new(egui::Id::new(("rename-tab", id))).show(ctx, |ui| {
+    let modal = modal(ctx, egui::Id::new(("rename-tab", id))).show(ctx, |ui| {
         ui.heading("Renomear aba");
-        let edit = ui.add(egui::TextEdit::singleline(draft).desired_width(260.0));
+        let edit = ui.add(input(
+            egui::TextEdit::singleline(draft).desired_width(260.0),
+        ));
         let enter = edit.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter));
         ui.horizontal(|ui| {
             if ui.button("Cancelar").clicked() {
                 Some(false)
             } else if ui
-                .add_enabled(!draft.trim().is_empty(), egui::Button::new("Renomear"))
+                .add_enabled(!draft.trim().is_empty(), primary(ui, "Renomear"))
                 .clicked()
                 || (enter && !draft.trim().is_empty())
             {

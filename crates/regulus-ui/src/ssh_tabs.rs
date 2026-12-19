@@ -313,7 +313,11 @@ impl SshTabs {
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
                     if ui
-                        .selectable_label(self.active.is_none(), "Início")
+                        .add(
+                            egui::Button::new(format!("{}  Início", design::icons::HOUSE_SIMPLE))
+                                .selected(self.active.is_none())
+                                .min_size(egui::vec2(104.0, 43.0)),
+                        )
                         .clicked()
                     {
                         self.active = None;

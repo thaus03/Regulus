@@ -15,8 +15,20 @@ pub enum TreeAction {
 }
 
 pub fn new_menu(ui: &mut egui::Ui, parent: Option<Uuid>, action: &mut Option<TreeAction>) {
-    action_button(ui, "Nova sessão", TreeAction::AddSession(parent), action);
-    action_button(ui, "Nova pasta", TreeAction::AddFolder(parent), action);
+    action_button(
+        ui,
+        icons::PLUS,
+        "Novo host",
+        TreeAction::AddSession(parent),
+        action,
+    );
+    action_button(
+        ui,
+        icons::FOLDER_SIMPLE_PLUS,
+        "Nova pasta",
+        TreeAction::AddFolder(parent),
+        action,
+    );
 }
 
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -71,17 +83,29 @@ pub fn collect<'a>(
 }
 
 pub fn entry_menu(ui: &mut egui::Ui, id: Uuid, folder: bool, action: &mut Option<TreeAction>) {
-    ui.set_min_width(178.0);
+    ui.set_min_width(210.0);
     if folder {
         new_menu(ui, Some(id), action);
         ui.separator();
     }
     if !folder {
-        action_button(ui, "Conectar", TreeAction::Connect(id), action);
+        action_button(ui, icons::PLAY, "Conectar", TreeAction::Connect(id), action);
     }
-    action_button(ui, "Editar", TreeAction::Edit(id), action);
-    action_button(ui, "Duplicar", TreeAction::Duplicate(id), action);
-    action_button(ui, "Excluir…", TreeAction::Delete(id), action);
+    action_button(
+        ui,
+        icons::PENCIL_SIMPLE,
+        "Editar",
+        TreeAction::Edit(id),
+        action,
+    );
+    action_button(
+        ui,
+        icons::COPY,
+        "Duplicar",
+        TreeAction::Duplicate(id),
+        action,
+    );
+    action_button(ui, icons::TRASH, "Excluir…", TreeAction::Delete(id), action);
 }
 
 pub fn card(
@@ -92,7 +116,7 @@ pub fn card(
     detail: &str,
     pill: Option<&str>,
     selected: bool,
-) -> egui::Response {
+) -> Card {
     let (rect, response) = ui.allocate_exact_size(size, egui::Sense::click());
     let visual = ui.visuals();
     ui.painter().rect(
@@ -130,7 +154,7 @@ pub fn card(
         egui::FontId::proportional(20.0),
         accent,
     );
-    let text_end = rect.right() - if pill.is_some() { 53.0 } else { 12.0 };
+    let text_end = rect.right() - if pill.is_some() { 89.0 } else { 35.0 };
     let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
         rect.min,
         egui::pos2(text_end, rect.bottom()),
@@ -151,15 +175,54 @@ pub fn card(
         visual.weak_text_color(),
     );
     if let Some(pill) = pill {
+        let chip = egui::Rect::from_center_size(
+            rect.right_center() - egui::vec2(54.0, 0.0),
+            egui::vec2(38.0, 22.0),
+        );
+        ui.painter()
+            .rect_filled(chip, 6, accent.gamma_multiply(0.18));
         ui.painter().text(
-            rect.right_center() - egui::vec2(12.0, 0.0),
-            egui::Align2::RIGHT_CENTER,
+            chip.center(),
+            egui::Align2::CENTER_CENTER,
             pill,
             egui::FontId::proportional(12.0),
             accent,
         );
     }
-    response.on_hover_text(format!("{name}\n{detail}"))
+    Card(response.on_hover_text(format!("{name}\n{detail}")))
+}
+
+pub struct Card(egui::Response);
+
+impl Card {
+    pub fn with_menu(
+        self,
+        ui: &mut egui::Ui,
+        mut content: impl FnMut(&mut egui::Ui),
+    ) -> egui::Response {
+        let area = egui::Rect::from_center_size(
+            self.0.rect.right_center() - egui::vec2(18.0, 0.0),
+            egui::vec2(26.0, 32.0),
+        );
+        let menu = ui.interact(area, self.0.id.with("actions"), egui::Sense::click());
+        menu.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Ações")
+        });
+        if menu.hovered() || menu.has_focus() {
+            ui.painter()
+                .rect_filled(area, 6, ui.visuals().faint_bg_color);
+        }
+        ui.painter().text(
+            area.center(),
+            egui::Align2::CENTER_CENTER,
+            icons::DOTS_THREE_VERTICAL,
+            egui::FontId::proportional(17.0),
+            ui.visuals().weak_text_color(),
+        );
+        egui::Popup::menu(&menu).show(&mut content);
+        self.0.context_menu(content);
+        self.0
+    }
 }
 
 pub fn protocol(session: &Session) -> (&'static str, &'static str) {
@@ -171,11 +234,12 @@ pub fn protocol(session: &Session) -> (&'static str, &'static str) {
 
 fn action_button(
     ui: &mut egui::Ui,
+    icon: &str,
     label: &str,
     item: TreeAction,
     action: &mut Option<TreeAction>,
 ) {
-    if ui.button(label).clicked() {
+    if design::menu_item(ui, icon, label).clicked() {
         *action = Some(item);
         ui.close();
     }

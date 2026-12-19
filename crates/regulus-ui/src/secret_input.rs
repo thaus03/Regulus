@@ -23,7 +23,7 @@ pub fn password_field(
         password,
     };
     ui.add(
-        egui::TextEdit::singleline(&mut buffer)
+        crate::design::input(egui::TextEdit::singleline(&mut buffer))
             .id(id)
             .password(true)
             .hint_text(hint)
