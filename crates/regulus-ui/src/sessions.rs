@@ -70,16 +70,16 @@ pub fn collect<'a>(
             Entry::Session(_) => {}
             Entry::Folder(folder) => collect(
                 &folder.entries,
-                if name_matches(&folder.name, query) {
-                    ""
-                } else {
-                    query
-                },
+                folder_query(&folder.name, query),
                 filter,
                 hosts,
             ),
         }
     }
+}
+
+pub fn folder_query<'a>(name: &str, query: &'a str) -> &'a str {
+    if name_matches(name, query) { "" } else { query }
 }
 
 pub fn entry_menu(ui: &mut egui::Ui, id: Uuid, folder: bool, action: &mut Option<TreeAction>) {

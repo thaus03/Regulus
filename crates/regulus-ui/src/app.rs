@@ -331,6 +331,12 @@ impl RegulusApp {
                         });
                     }
                     let query = self.search.trim().to_lowercase();
+                    let query = match current_folder {
+                        Some((_, Entry::Folder(folder))) => {
+                            sessions::folder_query(&folder.name, &query)
+                        }
+                        _ => &query,
+                    };
                     let columns = if self.list_hosts {
                         1
                     } else {
@@ -342,7 +348,7 @@ impl RegulusApp {
                     let groups: Vec<_> = entries
                         .iter()
                         .filter_map(|entry| match entry {
-                            Entry::Folder(folder) if sessions::matches_tree(entry, &query) => {
+                            Entry::Folder(folder) if sessions::matches_tree(entry, query) => {
                                 Some(folder)
                             }
                             _ => None,
@@ -385,7 +391,7 @@ impl RegulusApp {
                     }
                     ui.add_space(12.0);
                     let mut hosts = Vec::new();
-                    sessions::collect(entries, &query, self.protocol_filter, &mut hosts);
+                    sessions::collect(entries, query, self.protocol_filter, &mut hosts);
                     ui.horizontal(|ui| {
                         ui.label(design::title(
                             if self.folder.is_none() {
@@ -1157,6 +1163,42 @@ mod tests {
         assert_eq!(count_label(0, "host", "hosts"), "0 hosts");
         assert_eq!(count_label(1, "host", "hosts"), "1 host");
         assert_eq!(count_label(3, "grupo", "grupos"), "3 grupos");
+    }
+
+    #[test]
+    fn opening_a_group_found_by_name_displays_its_hosts() {
+        let config = Config::from_toml(
+            r#"
+            [[entries]]
+            kind = "folder"
+            id = "b0000000-0000-4000-8000-000000000001"
+            name = "Produção"
+            [[entries.entries]]
+            kind = "session"
+            id = "b0000000-0000-4000-8000-000000000002"
+            name = "edge-01"
+            [entries.entries.target]
+            protocol = "rdp"
+            host = "edge.example.test"
+            port = 3389
+        "#,
+        )
+        .unwrap();
+        let mut app = RegulusApp {
+            folder: Some(config.entries[0].id()),
+            config,
+            search: "  PRODUÇÃO  ".into(),
+            protocol_filter: ProtocolFilter::Rdp,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.hosts(ui));
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "edge-01"
+        )));
     }
 
     #[test]
