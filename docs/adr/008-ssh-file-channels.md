@@ -17,14 +17,18 @@ arquivos temporários antes de publicar o nome final, sem substituir destinos
 existentes. Uma interrupção da conexão pode deixar um temporário remoto
 `.regulus-*` para remoção manual.
 
-O SCP legado é uma opção explícita para transferir arquivos individuais quando
-SFTP não está disponível. Usa um canal de execução próprio no mesmo SSH,
-sem fallback silencioso. Como o protocolo legado não oferece criação
-exclusiva nem publicação atômica, um envio SCP pode sobrescrever o destino
-ou deixar um arquivo parcial.
-
 ## Consequências
 
 A confiança do servidor e as credenciais são compartilhadas; abas distintas
 mantêm filas e diretórios independentes. Fechar a aba ou perder o SSH
 interrompe as transferências e não retoma a fila em uma nova conexão.
+
+## Transferências exclusivamente por SFTP
+
+Por decisão de produto, o Regulus removeu o SCP legado e usa somente SFTP
+sobre SSH para operações de arquivos. O SCP legado depende da execução de um
+comando pelo shell remoto; o SFTP usa um subsistema SSH, sem executar comandos
+de shell para transferir arquivos. Servidores sem SFTP continuam acessíveis
+pelo terminal SSH, mas não pelo painel de transferências.
+
+Este adendo substitui a [ADR 004](004-sftp-scp.md).

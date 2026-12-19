@@ -1,9 +1,7 @@
 use std::{path::PathBuf, time::Duration};
 
 use eframe::egui;
-use regulus_ssh::files::{
-    Client, Command, Directory, Error, Protocol, Request, Response, remote_child,
-};
+use regulus_ssh::files::{Client, Command, Directory, Error, Request, Response, remote_child};
 use tokio::sync::oneshot::error::TryRecvError;
 
 const QUEUE_LIMIT: usize = 64;
@@ -49,25 +47,11 @@ enum TransferState {
 }
 
 enum Dialog {
-    Upload {
-        local: String,
-        remote: String,
-        protocol: Protocol,
-    },
-    Download {
-        remote: String,
-        local: String,
-        protocol: Protocol,
-    },
+    Upload { local: String, remote: String },
+    Download { remote: String, local: String },
     Folder(String),
-    Rename {
-        path: String,
-        name: String,
-    },
-    Delete {
-        path: String,
-        directory: bool,
-    },
+    Rename { path: String, name: String },
+    Delete { path: String, directory: bool },
 }
 
 impl FilePanel {
@@ -254,11 +238,7 @@ impl FilePanel {
         for (local, remote) in std::mem::take(&mut self.dropped) {
             self.queue(
                 format!("↑ {remote}"),
-                Command::Upload {
-                    protocol: Protocol::Sftp,
-                    local,
-                    remote,
-                },
+                Command::Upload { local, remote },
                 true,
             );
         }
@@ -323,14 +303,12 @@ impl FilePanel {
                 self.dialog = Some(Dialog::Upload {
                     local: String::new(),
                     remote: remote.clone(),
-                    protocol: Protocol::Sftp,
                 });
             }
             if ui.button("Baixar…").clicked() {
                 self.dialog = Some(Dialog::Download {
                     remote,
                     local: String::new(),
-                    protocol: Protocol::Sftp,
                 });
             }
         });
@@ -362,7 +340,6 @@ impl FilePanel {
                                         self.dialog = Some(Dialog::Download {
                                             remote: path.clone(),
                                             local: String::new(),
-                                            protocol: Protocol::Sftp,
                                         });
                                         ui.close();
                                     }
@@ -408,9 +385,7 @@ impl FilePanel {
                         });
                     }
                 } else {
-                    ui.weak(
-                        "Sem listagem SFTP. SCP está disponível nos diálogos de transferência.",
-                    );
+                    ui.weak("Sem listagem SFTP.");
                 }
             });
         if let Some(action) = action {
@@ -493,41 +468,49 @@ impl FilePanel {
         let modal = egui::Modal::new(id.with("dialog")).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             let (command, label) = match &mut dialog {
-                Dialog::Upload { local, remote, protocol } => {
+                Dialog::Upload { local, remote } => {
                     ui.heading("Enviar arquivo");
                     path_field(ui, "Arquivo local", local);
                     path_field(ui, "Destino remoto (inclua o nome do arquivo)", remote);
-                    protocol_choice(ui, protocol);
-                    if *protocol == Protocol::Scp {
-                        ui.label("SCP pode sobrescrever arquivos remotos e deixar arquivos parciais se interrompido.");
-                    }
-                    let command = (!local.is_empty() && remote_name(remote)).then(|| Command::Upload {
-                        protocol: *protocol, local: PathBuf::from(&*local), remote: remote.clone(),
-                    });
+                    let command =
+                        (!local.is_empty() && remote_name(remote)).then(|| Command::Upload {
+                            local: PathBuf::from(&*local),
+                            remote: remote.clone(),
+                        });
                     (command, "Adicionar à fila")
                 }
-                Dialog::Download { remote, local, protocol } => {
+                Dialog::Download { remote, local } => {
                     ui.heading("Baixar arquivo");
                     path_field(ui, "Arquivo remoto", remote);
                     path_field(ui, "Destino local (inclua o nome do arquivo)", local);
-                    protocol_choice(ui, protocol);
-                    let command = (!local.is_empty() && remote_name(remote)).then(|| Command::Download {
-                        protocol: *protocol, remote: remote.clone(), local: PathBuf::from(&*local),
-                    });
+                    let command =
+                        (!local.is_empty() && remote_name(remote)).then(|| Command::Download {
+                            remote: remote.clone(),
+                            local: PathBuf::from(&*local),
+                        });
                     (command, "Adicionar à fila")
                 }
                 Dialog::Folder(name) => {
                     ui.heading("Nova pasta remota");
                     path_field(ui, "Nome", name);
-                    let command = self.directory.as_ref().and_then(|dir| remote_child(&dir.path, name)).map(Command::MakeDir);
+                    let command = self
+                        .directory
+                        .as_ref()
+                        .and_then(|dir| remote_child(&dir.path, name))
+                        .map(Command::MakeDir);
                     (command, "Criar pasta")
                 }
                 Dialog::Rename { path, name } => {
                     ui.heading("Renomear");
                     ui.label(path.as_str());
                     path_field(ui, "Novo nome", name);
-                    let command = path.rsplit_once('/').and_then(|(dir, _)| remote_child(dir, name))
-                        .map(|to| Command::Rename { from: path.clone(), to });
+                    let command = path
+                        .rsplit_once('/')
+                        .and_then(|(dir, _)| remote_child(dir, name))
+                        .map(|to| Command::Rename {
+                            from: path.clone(),
+                            to,
+                        });
                     (command, "Renomear")
                 }
                 Dialog::Delete { path, directory } => {
@@ -536,24 +519,30 @@ impl FilePanel {
                     if *directory {
                         ui.label("Somente pastas vazias podem ser apagadas.");
                     }
-                    (Some(Command::Remove { path: path.clone(), directory: *directory }), "Apagar")
+                    (
+                        Some(Command::Remove {
+                            path: path.clone(),
+                            directory: *directory,
+                        }),
+                        "Apagar",
+                    )
                 }
             };
             ui.horizontal(|ui| {
                 let cancel = ui.button("Cancelar").clicked();
-                let submit = ui.add_enabled(command.is_some(), egui::Button::new(label)).clicked();
+                let submit = ui
+                    .add_enabled(command.is_some(), egui::Button::new(label))
+                    .clicked();
                 (cancel, command.filter(|_| submit))
-            }).inner
+            })
+            .inner
         });
         let dismiss = modal.should_close();
         let (cancel, command) = modal.inner;
         if let Some(command) = command {
             match &command {
-                Command::Upload {
-                    protocol, remote, ..
-                } => {
-                    let refresh = *protocol == Protocol::Sftp;
-                    self.queue(format!("↑ {remote}"), command, refresh);
+                Command::Upload { remote, .. } => {
+                    self.queue(format!("↑ {remote}"), command, true);
                 }
                 Command::Download { remote, .. } => {
                     self.queue(format!("↓ {remote}"), command, false)
@@ -571,13 +560,6 @@ fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     let label = ui.label(label);
     ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
         .labelled_by(label.id);
-}
-
-fn protocol_choice(ui: &mut egui::Ui, protocol: &mut Protocol) {
-    ui.horizontal_wrapped(|ui| {
-        ui.radio_value(protocol, Protocol::Sftp, "SFTP");
-        ui.radio_value(protocol, Protocol::Scp, "SCP (compatibilidade)");
-    });
 }
 
 fn remote_name(path: &str) -> bool {
@@ -606,7 +588,7 @@ mod tests {
         panel.confirm_dropped();
         assert!(matches!(
             &panel.queue[0].state,
-            TransferState::Queued(Command::Upload { remote, protocol: Protocol::Sftp, .. })
+            TransferState::Queued(Command::Upload { remote, .. })
                 if remote == "/first/file.txt"
         ));
         assert!(panel.dropped.is_empty());

@@ -11,7 +11,7 @@ use std::{
 };
 
 use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
-use regulus_ssh::files::{Command as FileCommand, Error as FileError, Protocol, Response};
+use regulus_ssh::files::{Command as FileCommand, Error as FileError, Response};
 use regulus_ssh::{Connection, Event, KnownHosts, Size, SshClient, SshError, Trust};
 use zeroize::Zeroizing;
 
@@ -172,73 +172,54 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     let data = (0..=255_u8).cycle().take(131_074).collect::<Vec<_>>();
     fs::write(&source, &data).unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
-    for protocol in [Protocol::Sftp, Protocol::Scp] {
-        let upload = || FileCommand::Upload {
-            protocol,
-            local: source.clone(),
-            remote: remote.clone(),
-        };
-        request(upload()).unwrap();
-        assert_eq!(
-            fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        if protocol == Protocol::Sftp {
-            assert!(request(upload()).is_err(), "SFTP upload must not overwrite");
-        }
-        let Response::Directory(listing) = request(FileCommand::List(parent.clone())).unwrap()
-        else {
-            panic!("expected remote listing");
-        };
-        assert_eq!(listing.path, parent);
-        assert_eq!(listing.entries.len(), 1);
-        assert_eq!(listing.entries[0].name, "arquivo '1'");
-        assert_eq!(listing.entries[0].size, Some(data.len() as u64));
-
-        let local = root.join("download");
-        let download = || FileCommand::Download {
-            protocol,
-            remote: remote.clone(),
-            local: local.clone(),
-        };
-        let mut cancelled = connection.files.request(download()).unwrap();
-        cancelled.cancel();
-        assert!(matches!(file_result(cancelled), Err(FileError::Cancelled)));
-        assert!(!local.exists());
-        let transfer = connection.files.request(download()).unwrap();
-        let progress = transfer.progress.clone();
-        file_result(transfer).unwrap();
-        assert_eq!(progress.borrow().bytes, data.len() as u64);
-        assert_eq!(fs::read(&local).unwrap(), data);
-        assert!(request(download()).is_err(), "download must not overwrite");
-        assert_eq!(fs::read(&local).unwrap(), data);
-        fs::remove_file(local).unwrap();
-
-        let renamed = format!("{parent}/renamed");
-        request(FileCommand::Rename {
-            from: remote.clone(),
-            to: renamed.clone(),
-        })
-        .unwrap();
-        assert!(!Path::new(&remote).exists());
-        request(FileCommand::Remove {
-            path: renamed,
-            directory: false,
-        })
-        .unwrap();
-    }
-    fs::create_dir(&remote).unwrap();
-    let nested = Path::new(&remote).join("arquivo '1'");
-    fs::write(&nested, b"keep this file").unwrap();
-    let nested_upload = FileCommand::Upload {
-        protocol: Protocol::Scp,
-        local: source,
+    let upload = || FileCommand::Upload {
+        local: source.clone(),
         remote: remote.clone(),
     };
-    assert!(request(nested_upload).is_err());
-    assert_eq!(fs::read(nested).unwrap(), b"keep this file");
-    fs::remove_dir_all(remote).unwrap();
+    request(upload()).unwrap();
+    assert_eq!(
+        fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(request(upload()).is_err(), "SFTP upload must not overwrite");
+    let Response::Directory(listing) = request(FileCommand::List(parent.clone())).unwrap() else {
+        panic!("expected remote listing");
+    };
+    assert_eq!(listing.path, parent);
+    assert_eq!(listing.entries.len(), 1);
+    assert_eq!(listing.entries[0].name, "arquivo '1'");
+    assert_eq!(listing.entries[0].size, Some(data.len() as u64));
 
+    let local = root.join("download");
+    let download = || FileCommand::Download {
+        remote: remote.clone(),
+        local: local.clone(),
+    };
+    let mut cancelled = connection.files.request(download()).unwrap();
+    cancelled.cancel();
+    assert!(matches!(file_result(cancelled), Err(FileError::Cancelled)));
+    assert!(!local.exists());
+    let transfer = connection.files.request(download()).unwrap();
+    let progress = transfer.progress.clone();
+    file_result(transfer).unwrap();
+    assert_eq!(progress.borrow().bytes, data.len() as u64);
+    assert_eq!(fs::read(&local).unwrap(), data);
+    assert!(request(download()).is_err(), "download must not overwrite");
+    assert_eq!(fs::read(&local).unwrap(), data);
+    fs::remove_file(local).unwrap();
+
+    let renamed = format!("{parent}/renamed");
+    request(FileCommand::Rename {
+        from: remote.clone(),
+        to: renamed.clone(),
+    })
+    .unwrap();
+    assert!(!Path::new(&remote).exists());
+    request(FileCommand::Remove {
+        path: renamed,
+        directory: false,
+    })
+    .unwrap();
     let fifo = format!("{parent}/fifo");
     assert!(
         Command::new("mkfifo")
@@ -249,7 +230,6 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     );
     assert!(matches!(
         request(FileCommand::Download {
-            protocol: Protocol::Sftp,
             remote: fifo.clone(),
             local: root.join("fifo-download"),
         }),
@@ -265,7 +245,6 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     assert_eq!(fs::metadata(virtual_file).unwrap().len(), 0);
     let local = root.join("proc-version");
     request(FileCommand::Download {
-        protocol: Protocol::Sftp,
         remote: virtual_file.into(),
         local: local.clone(),
     })
