@@ -209,7 +209,13 @@ impl Terminal {
         }
         self.size = size;
         if response.hovered() {
-            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            let scroll = ui.input_mut(|input| {
+                let scroll = input.smooth_scroll_delta.y;
+                if scroll.abs() >= 1.0 {
+                    input.smooth_scroll_delta.y = 0.0;
+                }
+                scroll
+            });
             if scroll.abs() >= 1.0 {
                 self.term.scroll_display(Scroll::Delta(
                     (scroll / cell.y).round().abs().max(1.0) as i32 * scroll.signum() as i32,
@@ -657,6 +663,44 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_scroll_consumes_the_grid_scroll_delta() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let mut frame = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        terminal.show_input(
+                            ui,
+                            false,
+                            true,
+                            Preferences {
+                                terminal_custom_font: false,
+                                ..Preferences::default()
+                            },
+                        );
+                    });
+                },
+            );
+        };
+        let pointer = egui::Event::PointerMoved(egui::pos2(60.0, 60.0));
+        frame(vec![pointer.clone()]);
+        frame(vec![
+            pointer,
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -4.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(ctx.input(|input| input.smooth_scroll_delta.y), 0.0);
+    }
 
     #[test]
     fn multi_exec_zoom_resizes_only_the_focused_terminal() {
