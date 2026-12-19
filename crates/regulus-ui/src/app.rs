@@ -1022,6 +1022,8 @@ impl RegulusApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        ui.ctx()
+            .options_mut(|options| options.zoom_with_keyboard = true);
         let dir = self.config_path.as_deref().and_then(Path::parent);
         let new_host = ui
             .horizontal(|ui| {
@@ -1078,9 +1080,6 @@ impl RegulusApp {
         if new_host {
             self.tree_action(ui.ctx(), TreeAction::AddSession(self.folder));
         }
-        ui.ctx().options_mut(|options| {
-            options.zoom_with_keyboard = self.ssh.active().is_none();
-        });
         ui.separator();
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
@@ -1267,6 +1266,91 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zoom_workspace() -> (egui::Context, RegulusApp, tempfile::TempDir) {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = RegulusApp {
+            config_path: Some(directory.path().join("sessions.toml")),
+            config: Config::from_toml(
+                r#"
+                [[entries]]
+                kind = "session"
+                id = "b0000000-0000-4000-8000-000000000001"
+                name = "SSH de teste"
+                [entries.target]
+                protocol = "ssh"
+                host = "ssh.example.test"
+                port = 22
+                [entries.target.auth]
+                auth_method = "password"
+                [[entries]]
+                kind = "session"
+                id = "b0000000-0000-4000-8000-000000000002"
+                name = "RDP de teste"
+                [entries.target]
+                protocol = "rdp"
+                host = "rdp.example.test"
+                port = 3389
+            "#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        app.connect(&ctx, app.config.entries[1].id());
+        app.connect(&ctx, app.config.entries[0].id());
+        (ctx, app, directory)
+    }
+
+    fn workspace_frame(
+        ctx: &egui::Context,
+        app: &mut RegulusApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 650.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_workspace(ui));
+                app.show_help(ctx);
+                app.show_settings(ctx);
+                app.rdp.prompt(ctx);
+            },
+        )
+    }
+
+    fn workspace_zoom_key() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Equals,
+            physical_key: Some(egui::Key::Equals),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn app_zoom_works_with_a_modal_over_the_selected_ssh_tab() {
+        for settings in [false, true] {
+            let (ctx, mut app, _directory) = zoom_workspace();
+            if settings {
+                app.settings = Some((app.theme, app.preferences));
+            } else {
+                app.help = Some(Help::Shortcuts);
+            }
+            workspace_frame(&ctx, &mut app, vec![]);
+            workspace_frame(&ctx, &mut app, vec![workspace_zoom_key()]);
+            workspace_frame(&ctx, &mut app, vec![]);
+            assert_eq!(ctx.zoom_factor(), 1.1);
+        }
+    }
 
     #[test]
     fn minimum_window_toolbar_leaves_one_row_for_the_menus() {

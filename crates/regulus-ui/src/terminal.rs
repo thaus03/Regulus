@@ -115,6 +115,10 @@ impl Terminal {
             let editing_text = ui
                 .memory(|memory| memory.focused())
                 .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+            if !editing_text {
+                ui.ctx()
+                    .options_mut(|options| options.zoom_with_keyboard = false);
+            }
             ui.input_mut(|input| {
                 input.events.retain(|event| {
                     let change = match event {
