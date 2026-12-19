@@ -7,6 +7,7 @@ use regulus_rdp::{MouseButton, MousePosition, Operation, Scancode};
 pub struct Keyboard {
     pressed: BTreeMap<Key, Scancode>,
     modifiers: Modifiers,
+    suppress_shortcut_text: bool,
 }
 
 impl Keyboard {
@@ -33,6 +34,7 @@ impl Keyboard {
     }
 
     pub fn key(&mut self, event: &Event, next: Option<&Event>) -> Vec<Operation> {
+        let suppress_shortcut_text = std::mem::take(&mut self.suppress_shortcut_text);
         let mut operations = Vec::new();
         match event {
             Event::Key {
@@ -47,16 +49,19 @@ impl Keyboard {
                     if let Some(code) = self.pressed.remove(&physical) {
                         operations.push(Operation::KeyReleased(code));
                     }
-                } else if let Some((code, printable)) = scancode(physical)
-                    && (!printable
-                        || ((modifiers.ctrl || modifiers.alt)
-                            && !matches!(next, Some(Event::Text(_)))))
-                {
-                    self.modifiers(*modifiers, &mut operations);
-                    self.pressed.insert(physical, code);
-                    operations.push(Operation::KeyPressed(code));
+                } else if let Some((code, printable)) = scancode(physical) {
+                    let has_text = matches!(next, Some(Event::Text(_)));
+                    let alt_gr_text = modifiers.ctrl && modifiers.alt && has_text;
+                    let shortcut = (modifiers.ctrl || modifiers.alt) && !alt_gr_text;
+                    if !printable || shortcut {
+                        self.modifiers(*modifiers, &mut operations);
+                        self.pressed.insert(physical, code);
+                        operations.push(Operation::KeyPressed(code));
+                        self.suppress_shortcut_text = shortcut && has_text;
+                    }
                 }
             }
+            Event::Text(_) if suppress_shortcut_text => {}
             Event::Text(text) | Event::Ime(egui::ImeEvent::Commit(text)) => {
                 self.modifiers(Modifiers::NONE, &mut operations);
                 for character in text.chars().filter(|character| !character.is_control()) {
@@ -244,6 +249,27 @@ mod tests {
             Operation::MouseMove(MousePosition { x: 25, y: 50 }),
             Operation::MouseButtonPressed(MouseButton::Left)
         ] if ctrl.as_u16() == 0x1d && shift.as_u16() == 0x2a && alt.as_u16() == 0x38));
+    }
+
+    #[test]
+    fn alt_and_ctrl_shortcuts_suppress_their_paired_text_only() {
+        for (modifier, expected) in [(Modifiers::ALT, 0x38), (Modifiers::CTRL, 0x1d)] {
+            let mut keyboard = Keyboard::default();
+            let text = Event::Text("f".into());
+            let keys = keyboard.key(&key(Key::F, Key::F, true, modifier), Some(&text));
+            assert!(
+                matches!(keys.as_slice(), [Operation::KeyPressed(modifier), Operation::KeyPressed(f)] if modifier.as_u16() == expected && f.as_u16() == 0x21)
+            );
+            assert!(keyboard.key(&text, None).is_empty());
+            assert!(matches!(
+                keyboard.key(&text, None).as_slice(),
+                [
+                    Operation::KeyReleased(_),
+                    Operation::UnicodeKeyPressed('f'),
+                    Operation::UnicodeKeyReleased('f')
+                ]
+            ));
+        }
     }
 
     #[test]
