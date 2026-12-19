@@ -451,7 +451,7 @@ async fn run(
     }
     .build();
     let mut input = Database::new();
-    let mut last_locks = None;
+    let mut lock_sync = KeyboardLockSync::default();
     let mut clipboard = LocalClipboard::default();
     let mut resize = None;
     let display_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
@@ -480,10 +480,13 @@ async fn run(
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
                 Some(Command::SynchronizeKeyboard(locks)) => {
-                    let keys = synchronize_keyboard(&input, last_locks.replace(locks), locks);
+                    let keys = lock_sync.events(&input, locks);
                     stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
                 }
-                Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
+                Some(Command::ReleaseInput) => {
+                    lock_sync.reset();
+                    stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?
+                }
             },
             packet = framed.read_pdu() => {
                 let (action, data) = packet.map_err(|_| RdpError("O servidor RDP fechou a conexão."))?;
@@ -541,6 +544,19 @@ async fn run(
                 }
             }
         }
+    }
+}
+
+#[derive(Default)]
+struct KeyboardLockSync(Option<KeyboardLocks>);
+
+impl KeyboardLockSync {
+    fn reset(&mut self) {
+        self.0 = None;
+    }
+
+    fn events(&mut self, input: &Database, locks: KeyboardLocks) -> Vec<FastPathInputEvent> {
+        synchronize_keyboard(input, self.0.replace(locks), locks)
     }
 }
 
@@ -845,6 +861,38 @@ mod tests {
                 [SyncEvent(on_flags)]
             );
         }
+    }
+
+    #[test]
+    fn refocus_synchronizes_without_replaying_an_unfocused_lock_change() {
+        use ironrdp::pdu::input::fast_path::SynchronizeFlags;
+
+        let input = Database::new();
+        let mut sync = KeyboardLockSync::default();
+        let off = KeyboardLocks {
+            scroll: false,
+            num: false,
+            caps: false,
+            kana: false,
+        };
+        let caps = KeyboardLocks { caps: true, ..off };
+        assert_eq!(
+            sync.events(&input, off),
+            [FastPathInputEvent::SyncEvent(SynchronizeFlags::empty())]
+        );
+        sync.reset();
+        assert_eq!(
+            sync.events(&input, caps),
+            [FastPathInputEvent::SyncEvent(SynchronizeFlags::CAPS_LOCK)]
+        );
+        assert_eq!(
+            sync.events(&input, off),
+            [
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x3a),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::RELEASE, 0x3a),
+                FastPathInputEvent::SyncEvent(SynchronizeFlags::empty()),
+            ]
+        );
     }
 
     #[test]
