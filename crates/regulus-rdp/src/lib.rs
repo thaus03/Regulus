@@ -18,7 +18,12 @@ use ironrdp::{
     dvc::DrdynvcClient,
     graphics::image_processing::PixelFormat,
     input::Database,
-    pdu::{gcc, nego::SecurityProtocol, rdp::capability_sets::MajorPlatformType},
+    pdu::{
+        gcc,
+        input::fast_path::{FastPathInputEvent, KeyboardFlags},
+        nego::SecurityProtocol,
+        rdp::capability_sets::MajorPlatformType,
+    },
     session::{ActiveStage, ActiveStageBuilder, ActiveStageOutput, image::DecodedImage},
 };
 use ironrdp_tokio::{FramedWrite as _, TokioFramed};
@@ -474,8 +479,8 @@ async fn run(
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
                 Some(Command::SynchronizeKeyboard(locks)) => {
-                    let sync = ironrdp::input::synchronize_event(locks.scroll, locks.num, locks.caps, locks.kana);
-                    stage.process_fastpath_input(&mut image, &[sync]).map_err(|_| SESSION_ERROR)?
+                    let keys = synchronize_keyboard(&input, locks);
+                    stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
                 }
                 Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
             },
@@ -536,6 +541,24 @@ async fn run(
             }
         }
     }
+}
+
+fn synchronize_keyboard(input: &Database, locks: KeyboardLocks) -> Vec<FastPathInputEvent> {
+    let sync = ironrdp::input::synchronize_event(locks.scroll, locks.num, locks.caps, locks.kana);
+    std::iter::once(sync)
+        .chain(
+            [0x1d, 0xe01d, 0x2a, 0x36, 0x38, 0xe038]
+                .map(Scancode::from_u16)
+                .into_iter()
+                .filter(|&key| input.is_key_pressed(key))
+                .map(|key| {
+                    let (extended, code) = key.as_u8();
+                    let mut flags = KeyboardFlags::empty();
+                    flags.set(KeyboardFlags::EXTENDED, extended);
+                    FastPathInputEvent::KeyboardEvent(flags, code)
+                }),
+        )
+        .collect()
 }
 
 fn paste_keys(
@@ -726,6 +749,38 @@ async fn drain_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keyboard_sync_replays_held_modifiers_as_key_downs() {
+        use ironrdp::pdu::input::fast_path::SynchronizeFlags;
+
+        let mut input = Database::new();
+        let locks = KeyboardLocks {
+            scroll: false,
+            num: false,
+            caps: true,
+            kana: false,
+        };
+        let [ctrl, shift, right_alt, letter] = [0x1d, 0x2a, 0xe038, 0x1e].map(Scancode::from_u16);
+        input.apply([ctrl, shift, right_alt, letter].map(Operation::KeyPressed));
+        assert_eq!(
+            synchronize_keyboard(&input, locks),
+            [
+                FastPathInputEvent::SyncEvent(SynchronizeFlags::CAPS_LOCK),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x1d),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::empty(), 0x2a),
+                FastPathInputEvent::KeyboardEvent(KeyboardFlags::EXTENDED, 0x38),
+            ]
+        );
+        let released = input.apply([Operation::KeyReleased(right_alt)]);
+        assert_eq!(
+            released.as_slice(),
+            [FastPathInputEvent::KeyboardEvent(
+                KeyboardFlags::EXTENDED | KeyboardFlags::RELEASE,
+                0x38,
+            )]
+        );
+    }
 
     #[test]
     fn pointer_motion_keeps_queue_space_for_input_during_paste_wait() {
