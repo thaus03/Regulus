@@ -782,9 +782,8 @@ async fn drain_clipboard(
                 continue;
             }
             ClipboardAction::RemoteOffer(has_text) => {
-                local.remote_offer();
                 paste = None;
-                if !has_text || !channel.is_ready() {
+                if !local.remote_offer(has_text && channel.is_ready()) {
                     continue;
                 }
                 channel.initiate_paste(clipboard::TEXT)
@@ -803,9 +802,14 @@ async fn drain_clipboard(
                 channel.submit_file_contents(FileContentsResponse::new_error(stream_id))
             }
             ClipboardAction::Receive(text) => {
-                local.received(&text);
-                notify(events, wake, Event::Clipboard(text));
-                continue;
+                let (text, request_latest) = local.remote_response(text);
+                if let Some(text) = text {
+                    notify(events, wake, Event::Clipboard(text));
+                }
+                if !request_latest {
+                    continue;
+                }
+                channel.initiate_paste(clipboard::TEXT)
             }
         }
         .map_err(|_| SESSION_ERROR)?;

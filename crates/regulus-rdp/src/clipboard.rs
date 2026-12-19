@@ -19,9 +19,20 @@ pub(crate) const ACK_TIMEOUT: &str = "O servidor RDP não confirmou a área de t
 pub(crate) struct LocalClipboard {
     pub text: Option<String>,
     remote_text: Option<String>,
+    remote_request: RemoteTextRequest,
     outstanding: usize,
     accepted: bool,
     pub pending_paste: Option<PendingPaste>,
+}
+
+#[derive(Default)]
+enum RemoteTextRequest {
+    #[default]
+    Idle,
+    Current,
+    Superseded {
+        request_latest: bool,
+    },
 }
 
 #[derive(Clone, Copy)]
@@ -31,9 +42,21 @@ pub(crate) struct PendingPaste {
 }
 
 impl LocalClipboard {
-    pub fn received(&mut self, text: &str) {
-        // egui normalizes CRLF before emitting a paste event.
-        self.remote_text = Some(text.replace("\r\n", "\n"));
+    pub fn remote_response(&mut self, text: Option<String>) -> (Option<String>, bool) {
+        match std::mem::take(&mut self.remote_request) {
+            RemoteTextRequest::Current => {
+                // egui normalizes CRLF before emitting a paste event.
+                self.remote_text = text.as_ref().map(|text| text.replace("\r\n", "\n"));
+                (text, false)
+            }
+            RemoteTextRequest::Superseded {
+                request_latest: true,
+            } => {
+                self.remote_request = RemoteTextRequest::Current;
+                (None, true)
+            }
+            _ => (None, false),
+        }
     }
 
     pub fn can_paste_without_offer(&mut self, text: &str) -> bool {
@@ -62,6 +85,11 @@ impl LocalClipboard {
         self.outstanding += 1;
         self.accepted = false;
         self.remote_text = None;
+        if !matches!(self.remote_request, RemoteTextRequest::Idle) {
+            self.remote_request = RemoteTextRequest::Superseded {
+                request_latest: false,
+            };
+        }
         self.text = text;
         self.pending_paste = paste;
     }
@@ -77,9 +105,23 @@ impl LocalClipboard {
             .map(|paste| self.accepted.then_some(paste.modifiers).ok_or(()))
     }
 
-    pub fn remote_offer(&mut self) {
+    pub fn remote_offer(&mut self, request_text: bool) -> bool {
         self.accepted = false;
+        self.remote_text = None;
         self.pending_paste = None;
+        match self.remote_request {
+            RemoteTextRequest::Idle if request_text => {
+                self.remote_request = RemoteTextRequest::Current;
+                true
+            }
+            RemoteTextRequest::Idle => false,
+            _ => {
+                self.remote_request = RemoteTextRequest::Superseded {
+                    request_latest: request_text,
+                };
+                false
+            }
+        }
     }
 }
 
@@ -109,18 +151,53 @@ mod tests {
         let mut local = LocalClipboard::default();
         assert!(!local.can_paste_without_offer("remote\ntext"));
 
-        local.remote_offer();
-        local.received("remote\r\ntext");
+        assert!(local.remote_offer(true));
+        local.remote_response(Some("remote\r\ntext".into()));
         assert!(local.can_paste_without_offer("remote\ntext"));
         assert!(local.can_paste_without_offer("remote\ntext"));
         assert!(!local.can_paste_without_offer("different local text"));
         assert!(!local.can_paste_without_offer("remote\ntext"));
 
-        local.received("remote\r\ntext");
+        assert!(local.remote_offer(true));
+        local.remote_response(Some("remote\r\ntext".into()));
         local.advertised(Some("remote\ntext".into()), None);
         assert!(!local.can_paste_without_offer("remote\ntext"));
         local.acknowledge(true);
         assert!(local.can_paste_without_offer("remote\ntext"));
+    }
+
+    #[test]
+    fn new_remote_offer_invalidates_mirrored_text_and_discards_stale_responses() {
+        let mut local = LocalClipboard::default();
+        assert!(local.remote_offer(true));
+        assert_eq!(
+            local.remote_response(Some("old".into())),
+            (Some("old".into()), false)
+        );
+        assert!(local.can_paste_without_offer("old"));
+
+        // An image-only offer replaces the remote text but cannot replace the local mirror.
+        assert!(!local.remote_offer(false));
+        assert!(!local.can_paste_without_offer("old"));
+
+        assert!(local.remote_offer(true));
+        assert!(!local.remote_offer(false));
+        assert_eq!(local.remote_response(Some("stale".into())), (None, false));
+        assert!(!local.can_paste_without_offer("stale"));
+
+        assert!(local.remote_offer(true));
+        assert!(!local.remote_offer(true));
+        assert_eq!(local.remote_response(None), (None, true));
+        assert_eq!(
+            local.remote_response(Some("latest".into())),
+            (Some("latest".into()), false)
+        );
+        assert!(local.can_paste_without_offer("latest"));
+
+        assert!(local.remote_offer(true));
+        local.advertised(Some("local".into()), None);
+        assert_eq!(local.remote_response(Some("stale".into())), (None, false));
+        assert!(!local.can_paste_without_offer("stale"));
     }
 
     #[test]
@@ -146,7 +223,7 @@ mod tests {
         assert_eq!(local.acknowledge(true), Some(Ok(modifiers)));
         assert!(local.already_accepted("new"));
         assert_eq!(local.acknowledge(true), None);
-        local.remote_offer();
+        assert!(!local.remote_offer(false));
         assert!(!local.already_accepted("new"));
     }
 }
@@ -156,7 +233,7 @@ pub(crate) enum ClipboardAction {
     Acknowledged(bool),
     RemoteOffer(bool),
     Provide(ClipboardFormatId),
-    Receive(String),
+    Receive(Option<String>),
     DenyFile(u32),
 }
 
@@ -207,11 +284,12 @@ impl CliprdrBackend for Clipboard {
         self.actions.push(ClipboardAction::Provide(request.format));
     }
     fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        if !response.is_error()
-            && let Ok(text) = response.to_unicode_string()
-        {
-            self.actions.push(ClipboardAction::Receive(text));
-        }
+        let text = if response.is_error() {
+            None
+        } else {
+            response.to_unicode_string().ok()
+        };
+        self.actions.push(ClipboardAction::Receive(text));
     }
     fn on_file_contents_request(&mut self, request: FileContentsRequest) {
         self.actions
