@@ -434,7 +434,8 @@ async fn run(
     let mut dirty = true;
     loop {
         let mut outputs = tokio::select! {
-            command = commands.recv() => match command {
+            // Keep input in the command FIFO until the earlier paste is sent or expires.
+            command = commands.recv(), if clipboard.paste_deadline.is_none() => match command {
                 None => return Ok(()),
                 Some(Command::Resize(size)) => { resize = Some(size); Vec::new() }
                 Some(command @ (Command::Clipboard(_) | Command::Paste(_))) => {
@@ -453,10 +454,7 @@ async fn run(
                     }
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
-                Some(Command::ReleaseInput) => {
-                    clipboard.paste_deadline = None;
-                    stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?
-                }
+                Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
             },
             packet = framed.read_pdu() => {
                 let (action, data) = packet.map_err(|_| RdpError("O servidor RDP fechou a conexão."))?;
