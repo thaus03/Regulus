@@ -9,6 +9,8 @@ use tokio::sync::oneshot::error::TryRecvError;
 use crate::design::{self, icons};
 
 const QUEUE_LIMIT: usize = 64;
+const PATH_MIN_WIDTH: f32 = 80.0;
+const TOOLBAR_ACTIONS_WIDTH: f32 = 140.0;
 
 pub struct FilePanel {
     pub open: bool,
@@ -319,7 +321,17 @@ impl FilePanel {
                     }),
             )
             .show_inside(ui, |ui| {
-                ui.add_enabled_ui(enabled, |ui| self.content(ui, client))
+                ui.add_enabled_ui(enabled, |ui| {
+                    let compact = ui.available_height() < 180.0;
+                    if compact {
+                        egui::ScrollArea::vertical()
+                            .id_salt("compact-panel")
+                            .min_scrolled_height(0.0)
+                            .show(ui, |ui| self.content(ui, client, true));
+                    } else {
+                        self.content(ui, client, false);
+                    }
+                })
             });
         if enabled {
             self.show_dialog(ui, id, client);
@@ -397,9 +409,24 @@ impl FilePanel {
         }
     }
 
-    fn content(&mut self, ui: &mut egui::Ui, client: &Client) {
+    fn content(&mut self, ui: &mut egui::Ui, client: &Client, short: bool) {
+        let compact = ui.available_width() < PATH_MIN_WIDTH + TOOLBAR_ACTIONS_WIDTH;
         ui.horizontal(|ui| {
-            ui.strong("Arquivos remotos");
+            if compact {
+                ui.spacing_mut().interact_size.y = 26.0;
+                ui.spacing_mut().button_padding = egui::vec2(4.0, 2.0);
+            }
+            ui.allocate_ui_with_layout(
+                egui::vec2((ui.available_width() - 43.0).max(0.0), 26.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.add(
+                        egui::Label::new(egui::RichText::new("Arquivos remotos").strong())
+                            .truncate(),
+                    )
+                    .on_hover_text("Arquivos remotos");
+                },
+            );
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if icon_button(ui, icons::X, "Fechar painel SFTP", true) {
                     self.open = false;
@@ -430,16 +457,21 @@ impl FilePanel {
                 .iter()
                 .any(|t| matches!(t.state, TransferState::Running { .. }));
         let mut action = None;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
+            if compact {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.spacing_mut().button_padding.y = 2.0;
+            }
             ui.spacing_mut().button_padding.x = 4.0;
             ui.spacing_mut().interact_size.y = 26.0;
-            let width = (ui.available_width() - 140.0).max(0.0);
+            let width = path_width(ui.available_width());
             if self.editing_address {
                 let field = ui.add_enabled(
                     available,
                     egui::TextEdit::singleline(&mut self.address)
-                        .desired_width(width)
+                        .margin(egui::Margin::symmetric(4, 2))
+                        .desired_width((width - 8.0).max(0.0))
                         .min_size(egui::vec2(0.0, 26.0)),
                 );
                 if field.lost_focus() {
@@ -520,7 +552,7 @@ impl FilePanel {
         };
         let columns = FileColumns::new(ui.available_width() - 10.0);
         columns.header(ui);
-        let height = (ui.available_height() - reserve).max(0.0);
+        let height = (ui.available_height() - reserve).max(if short { 96.0 } else { 0.0 });
         egui::ScrollArea::vertical()
             .id_salt("directory")
             .max_height(height)
@@ -843,6 +875,15 @@ fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> boo
     .clicked()
 }
 
+fn path_width(available: f32) -> f32 {
+    let inline = available - TOOLBAR_ACTIONS_WIDTH;
+    if inline >= PATH_MIN_WIDTH {
+        inline
+    } else {
+        available
+    }
+}
+
 fn path_tail(ui: &egui::Ui, path: &str, width: f32) -> String {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let fits = |text: &str| {
@@ -1059,6 +1100,13 @@ mod tests {
                 assert!(shortened.ends_with("/backup.txt"));
             });
         });
+    }
+
+    #[test]
+    fn sftp_path_fills_the_line_when_the_actions_do_not_fit() {
+        assert_eq!(path_width(112.0), 112.0);
+        assert_eq!(path_width(214.0), 214.0);
+        assert_eq!(path_width(440.0), 300.0);
     }
 
     use super::*;
