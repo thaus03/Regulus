@@ -42,6 +42,7 @@ impl EventListener for Listener {
 
 pub struct Terminal {
     pub size: Size,
+    pub has_focus: bool,
     term: Term<Listener>,
     parser: Processor,
     replies: mpsc::Receiver<Event>,
@@ -54,6 +55,7 @@ impl Default for Terminal {
         let (sender, replies) = mpsc::channel();
         Self {
             size,
+            has_focus: false,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
             parser: Processor::new(),
@@ -156,7 +158,8 @@ impl Terminal {
         }
 
         let mut output = Vec::new();
-        if response.has_focus() {
+        self.has_focus = response.has_focus();
+        if self.has_focus {
             if enabled {
                 ui.memory_mut(|memory| {
                     memory.set_focus_lock_filter(
@@ -509,6 +512,32 @@ mod tests {
                 [vec![0x1b, character]]
             );
         }
+    }
+
+    #[test]
+    fn same_frame_primary_click_focuses_ssh_terminal() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let mut draw = |input| {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    terminal.show(ui, false, true);
+                });
+            });
+            terminal.has_focus
+        };
+        assert!(!draw(egui::RawInput::default()));
+        assert!(draw(egui::RawInput {
+            events: [true, false]
+                .map(|pressed| egui::Event::PointerButton {
+                    pos: egui::pos2(100.0, 100.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                })
+                .into(),
+            ..Default::default()
+        }));
     }
 
     #[test]

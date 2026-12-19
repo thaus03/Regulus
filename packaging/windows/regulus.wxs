@@ -1,0 +1,33 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Regulus" Manufacturer="Regulus contributors"
+           Version="$(var.Version)" UpgradeCode="70b45f77-2c55-4ff1-9fef-3defce857417"
+           Scope="perUser">
+    <MajorUpgrade DowngradeErrorMessage="Uma versão mais recente do Regulus já está instalada." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="InstallFolder" Name="Regulus">
+        <Component Id="RegulusFiles" Guid="4fc3fa57-0499-45c2-9430-207ec7549ebf">
+          <File Id="RegulusExe" Source="$(var.RegulusExe)" />
+          <File Source="$(var.LicensePath)" />
+          <RemoveFolder Id="RemoveInstallFolder" On="uninstall" />
+          <RegistryValue Root="HKCU" Key="Software\Regulus\Installer"
+                         Name="Installed" Type="integer" Value="1" KeyPath="yes" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="RegulusShortcut">
+        <Shortcut Id="StartRegulus" Name="Regulus" Target="[#RegulusExe]" WorkingDirectory="InstallFolder" />
+        <RegistryValue Root="HKCU" Key="Software\Regulus\Installer"
+                       Name="StartMenuShortcut" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="Regulus" Title="Regulus">
+      <ComponentRef Id="RegulusFiles" />
+      <ComponentRef Id="RegulusShortcut" />
+    </Feature>
+  </Package>
+</Wix>

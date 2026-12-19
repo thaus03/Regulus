@@ -6,6 +6,7 @@
 mod app;
 mod editor;
 mod instance;
+mod preferences;
 mod rdp_input;
 mod rdp_layout;
 mod rdp_tabs;

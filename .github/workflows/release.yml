@@ -1,0 +1,129 @@
+name: Release packages
+
+on:
+  push:
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+
+jobs:
+  metadata:
+    runs-on: ubuntu-22.04
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check package version
+        id: version
+        run: |
+          set -euo pipefail
+          version=$(cargo metadata --locked --no-deps --format-version=1 |
+            jq -er '.packages[] | select(.name == "regulus-ui") | .version')
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          if [[ "$GITHUB_REF_TYPE" == tag && "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match package version $version"
+            exit 1
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  windows:
+    needs: metadata
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '6.0.x'
+      - name: Install Rust and WiX v4
+        run: |
+          rustup toolchain install stable-x86_64-pc-windows-msvc --profile minimal
+          rustup override set stable-x86_64-pc-windows-msvc
+          dotnet tool install --global wix --version 4.0.6
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Join-Path $HOME '.dotnet/tools' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+      - name: Build MSI
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+        run: ./packaging/windows/build.ps1 -Version $env:VERSION -OutputDirectory dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regulus-windows
+          path: dist/*.msi
+          if-no-files-found: error
+
+  linux:
+    needs: metadata
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and system dependencies
+        run: |
+          rustup toolchain install stable --profile minimal
+          sudo apt-get update
+          sudo apt-get install -y pkg-config libx11-dev libxcursor-dev libxi-dev libxrandr-dev libxkbcommon-dev libxkbcommon-x11-0 libgl1-mesa-dev
+      - name: Install package tools
+        run: |
+          bash packaging/linux/install-tools.sh "$RUNNER_TEMP/regulus-tools"
+          printf '%s\n' "$RUNNER_TEMP/regulus-tools" "$RUNNER_TEMP/regulus-tools/usr/bin" >> "$GITHUB_PATH"
+      - name: Build Debian package and AppImage
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: bash packaging/linux/build.sh "$VERSION" dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regulus-linux
+          path: |
+            dist/*.deb
+            dist/*.AppImage
+          if-no-files-found: error
+
+  checksums:
+    needs: [metadata, windows, linux]
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: regulus-*
+          path: dist
+          merge-multiple: true
+      - name: Generate and verify SHA256SUMS
+        working-directory: dist
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          sha256sum "Regulus-$VERSION-x86_64.msi" "regulus_${VERSION}-1_amd64.deb" \
+            "Regulus-$VERSION-x86_64.AppImage" > SHA256SUMS
+          sha256sum --check --strict SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: regulus-${{ needs.metadata.outputs.version }}-release
+          path: dist/
+          if-no-files-found: error
+
+  draft:
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
+    needs: [metadata, checksums]
+    runs-on: ubuntu-22.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: regulus-${{ needs.metadata.outputs.version }}-release
+          path: dist
+      - name: Verify assets and create draft release
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check --strict SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
+            --title "Regulus $GITHUB_REF_NAME" --generate-notes ./*.msi ./*.deb ./*.AppImage SHA256SUMS

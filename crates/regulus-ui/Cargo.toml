@@ -3,6 +3,22 @@ name = "regulus-ui"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "Desktop client for SSH, SFTP, and RDP"
+repository = "https://github.com/thaus03/Regulus"
+
+[package.metadata.deb]
+name = "regulus"
+maintainer = "Regulus contributors"
+copyright = "Regulus contributors"
+license-file = ["../../LICENSE", "0"]
+section = "net"
+depends = "$auto, libegl1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0"
+recommends = "libgl1-mesa-dri, libvulkan1"
+assets = [
+    ["target/release/regulus", "usr/bin/", "755"],
+    ["../../packaging/linux/regulus.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/regulus.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+]
 
 [[bin]]
 name = "regulus"
@@ -33,4 +49,6 @@ wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
 windows-sys = { version = "0.61", features = ["Win32_UI_Input_KeyboardAndMouse"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
+tokio = { version = "1", features = ["rt", "time"] }
 x11rb = { version = "0.13", features = ["xkb"] }
+zbus = "4.4"

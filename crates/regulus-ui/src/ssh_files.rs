@@ -255,7 +255,7 @@ impl FilePanel {
     fn confirm_dropped(&mut self) {
         for (local, remote) in std::mem::take(&mut self.dropped) {
             self.queue(
-                format!("↑ {remote}"),
+                format!("Enviar: {remote}"),
                 Command::Upload {
                     protocol: Protocol::Sftp,
                     local,
@@ -294,7 +294,7 @@ impl FilePanel {
         let mut action = None;
         ui.add_enabled_ui(available, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("↑ Pasta").clicked()
+                if ui.small_button("Pasta superior").clicked()
                     && let Some(dir) = &self.directory
                 {
                     action = Some(Command::List(format!(
@@ -359,7 +359,7 @@ impl FilePanel {
                         let is_dir = entry.kind.is_dir();
                         ui.push_id(&entry.name, |ui| {
                             ui.horizontal(|ui| {
-                                ui.menu_button("⋯", |ui| {
+                                ui.menu_button("...", |ui| {
                                     if (entry.kind.is_file() || entry.kind.is_symlink())
                                         && ui.button("Baixar…").clicked()
                                     {
@@ -603,10 +603,10 @@ impl FilePanel {
                     protocol, remote, ..
                 } => {
                     let refresh = *protocol == Protocol::Sftp;
-                    self.queue(format!("↑ {remote}"), command, refresh);
+                    self.queue(format!("Enviar: {remote}"), command, refresh);
                 }
                 Command::Download { remote, .. } => {
-                    self.queue(format!("↓ {remote}"), command, false)
+                    self.queue(format!("Baixar: {remote}"), command, false)
                 }
                 _ => self.request(client, command),
             }

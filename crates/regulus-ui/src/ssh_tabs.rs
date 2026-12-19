@@ -277,6 +277,27 @@ impl SshTabs {
         self.active = None;
     }
 
+    pub fn tab_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
+    pub fn active(&self) -> Option<Uuid> {
+        self.active
+    }
+
+    pub fn select(&mut self, id: Uuid) {
+        self.active = Some(id);
+        self.focus = true;
+    }
+
+    pub fn blocks_shortcuts(&self) -> bool {
+        self.tabs.iter().any(|tab| {
+            tab.prompt.is_some()
+                || (Some(tab.id) == self.active
+                    && (tab.terminal.has_focus || tab.files.has_dialog()))
+        })
+    }
+
     pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = None;
         let mut selected = false;

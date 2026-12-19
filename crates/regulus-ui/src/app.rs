@@ -10,6 +10,7 @@ use regulus_vault::Vault;
 use crate::{
     editor::SessionEditor,
     instance::Activation,
+    preferences::{THEMES, load_theme, save_theme},
     rdp_tabs::RdpTabs,
     sessions::{self, TreeAction},
     ssh_tabs::SshTabs,
@@ -27,6 +28,8 @@ pub struct RegulusApp {
     error: Option<String>,
     selected: Option<Uuid>,
     search: String,
+    theme: egui::ThemePreference,
+    theme_path: Option<PathBuf>,
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
@@ -45,6 +48,62 @@ enum Dialog {
     },
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shortcut {
+    FindSession,
+    NewSession,
+    NextTab,
+}
+
+const SHORTCUTS: [(Shortcut, egui::Key, &str, &str); 3] = [
+    (
+        Shortcut::FindSession,
+        egui::Key::F,
+        "Ctrl+Shift+F",
+        "Buscar sessões",
+    ),
+    (
+        Shortcut::NewSession,
+        egui::Key::N,
+        "Ctrl+Shift+N",
+        "Nova sessão",
+    ),
+    (
+        Shortcut::NextTab,
+        egui::Key::ArrowRight,
+        "Ctrl+Shift+Seta direita",
+        "Próxima aba",
+    ),
+];
+
+fn take_shortcut(events: &mut Vec<egui::Event>, blocked: bool) -> Option<Shortcut> {
+    if blocked {
+        return None;
+    }
+    let modifiers = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+    let (index, action) = events.iter().enumerate().find_map(|(index, event)| {
+        let egui::Event::Key {
+            key,
+            modifiers: held,
+            pressed: true,
+            repeat: false,
+            ..
+        } = event
+        else {
+            return None;
+        };
+        SHORTCUTS.iter().find_map(|&(action, binding, _, _)| {
+            (*key == binding && held.matches_exact(modifiers)).then_some((index, action))
+        })
+    })?;
+    events.remove(index);
+    Some(action)
+}
+
+fn search_id() -> egui::Id {
+    egui::Id::new("session-search")
+}
+
 impl RegulusApp {
     pub fn load(dir: &Path, ctx: &egui::Context) -> Self {
         let mut app = Self::default();
@@ -56,6 +115,15 @@ impl RegulusApp {
             }
             Err(error) => app.error = Some(error.to_string()),
         }
+        let theme_path = dir.join("theme");
+        match load_theme(&theme_path) {
+            Ok(theme) => app.theme = theme,
+            Err(error) => eprintln!("Não foi possível ler o tema: {error}"),
+        }
+        app.theme_path = Some(theme_path);
+        ctx.set_theme(app.theme);
+        #[cfg(target_os = "linux")]
+        crate::preferences::detect_system_theme(ctx.clone());
         app.vault = Some(Vault::new(dir.join("vault.bin")));
         app.vault_dialog = Some(VaultDialog::default());
         match Activation::watch(dir, ctx.clone()) {
@@ -77,6 +145,7 @@ impl RegulusApp {
                 });
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
+                        .id(search_id())
                         .desired_width(ui.available_width())
                         .hint_text("Buscar nome ou host"),
                 );
@@ -389,6 +458,25 @@ impl RegulusApp {
                     }
                 });
             }
+            ui.menu_button("Aparência", |ui| {
+                for (theme, label) in THEMES {
+                    if ui.selectable_label(self.theme == theme, label).clicked() {
+                        if let Some(path) = &self.theme_path
+                            && let Err(error) = save_theme(path, theme)
+                        {
+                            self.error = Some(format!("Não foi possível salvar o tema: {error}"));
+                        }
+                        self.theme = theme;
+                        ui.ctx().set_theme(theme);
+                        ui.close();
+                    }
+                }
+            });
+            ui.menu_button("Atalhos", |ui| {
+                for (_, _, binding, label) in SHORTCUTS {
+                    ui.label(format!("{binding} — {label}"));
+                }
+            });
         });
         if self.ssh.tabs(ui) {
             self.rdp.hide();
@@ -438,6 +526,47 @@ impl RegulusApp {
             ui.centered_and_justified(|ui| ui.label("Nenhuma sessão aberta."));
         }
     }
+
+    fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
+        self.dialog.is_some()
+            || self.vault_dialog.is_some()
+            || self.ssh.blocks_shortcuts()
+            || self.rdp.blocks_shortcuts()
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || ctx
+                .memory(|memory| memory.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
+    }
+
+    fn next_tab(&mut self) {
+        let current = self.ssh.active().or(self.rdp.active());
+        let next = {
+            let mut tabs = self
+                .ssh
+                .tab_ids()
+                .map(|id| (id, false))
+                .chain(self.rdp.tab_ids().map(|id| (id, true)));
+            let first = tabs.next();
+            if first.is_some_and(|(id, _)| Some(id) == current) {
+                tabs.next().or(first)
+            } else {
+                tabs.find(|(id, _)| Some(*id) == current)
+                    .and_then(|_| tabs.next())
+                    .or(first)
+            }
+        };
+        if let Some((id, rdp)) = next
+            && Some(id) != current
+        {
+            if rdp {
+                self.ssh.hide();
+                self.rdp.select(id);
+            } else {
+                self.rdp.hide();
+                self.ssh.select(id);
+            }
+        }
+    }
 }
 
 impl eframe::App for RegulusApp {
@@ -447,6 +576,7 @@ impl eframe::App for RegulusApp {
         }
         self.ssh.poll(ctx);
         self.rdp.poll(ctx);
+        let blocked = self.shortcuts_blocked(ctx);
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 
@@ -461,6 +591,21 @@ impl eframe::App for RegulusApp {
         }
         if self.vault_dialog.is_none() && self.dialog.is_none() && !self.rdp.prompt(ctx) {
             self.ssh.prompt(ctx);
+        }
+        let blocked = blocked || self.shortcuts_blocked(ctx);
+        match ctx.input_mut(|input| take_shortcut(&mut input.events, blocked)) {
+            Some(Shortcut::FindSession) => {
+                ctx.memory_mut(|memory| memory.request_focus(search_id()))
+            }
+            Some(Shortcut::NewSession) if self.config_path.is_some() => {
+                self.tree_action(ctx, TreeAction::AddSession(None));
+                ctx.request_repaint();
+            }
+            Some(Shortcut::NextTab) => {
+                self.next_tab();
+                ctx.request_repaint();
+            }
+            _ => {}
         }
     }
 }
@@ -477,5 +622,117 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
         }
     } else {
         siblings.push(entry);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shortcut_labels_use_glyphs_in_the_default_ui_font() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let font = egui::TextStyle::Body.resolve(&ctx.style());
+            for (_, _, binding, label) in SHORTCUTS {
+                let text = format!("{binding} — {label}");
+                assert!(
+                    ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, &text)),
+                    "{text}"
+                );
+            }
+        });
+    }
+
+    #[test]
+    fn app_shortcuts_leave_word_selection_to_the_focused_text_edit() {
+        use eframe::App as _;
+
+        let mut app = RegulusApp {
+            search: "one two".into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        let mut frame = eframe::Frame::_new_kittest();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            ctx.memory_mut(|memory| memory.request_focus(search_id()));
+            app.update(ctx, &mut frame);
+            let mut state = egui::TextEdit::load_state(ctx, search_id()).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(0),
+                )));
+            egui::TextEdit::store_state(ctx, search_id(), state);
+        });
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Default::default()
+        };
+        let event = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: Some(egui::Key::ArrowRight),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![event.clone()],
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| {
+            assert!(ctx.memory(|memory| memory.has_focus(search_id())));
+            app.update(ctx, &mut frame);
+            let state = egui::TextEdit::load_state(ctx, search_id()).unwrap();
+            let selected = state.cursor.char_range().unwrap().as_sorted_char_range();
+            assert_eq!(&app.search[selected], "one");
+            assert!(ctx.input(|input| input.events.contains(&event)));
+        });
+        let mut input = input;
+        input.events.insert(
+            0,
+            egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: Some(egui::Key::ArrowRight),
+                pressed: false,
+                repeat: false,
+                modifiers,
+            },
+        );
+        let _ = ctx.run(input, |ctx| {
+            ctx.memory_mut(|memory| memory.surrender_focus(search_id()));
+            app.update(ctx, &mut frame);
+            assert!(!ctx.input(|input| input.events.contains(&event)));
+        });
+    }
+
+    #[test]
+    fn app_shortcuts_preserve_blocked_input_and_match_exactly() {
+        let event = |modifiers, repeat| egui::Event::Key {
+            key: egui::Key::F,
+            physical_key: Some(egui::Key::F),
+            pressed: true,
+            repeat,
+            modifiers,
+        };
+        let chord = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let mut events = vec![event(chord, false)];
+        assert_eq!(take_shortcut(&mut events, true), None);
+        assert_eq!(events, vec![event(chord, false)]);
+        assert_eq!(
+            take_shortcut(&mut events, false),
+            Some(Shortcut::FindSession)
+        );
+        assert!(events.is_empty());
+
+        let mut events = vec![
+            event(chord | egui::Modifiers::ALT, false),
+            event(chord, true),
+        ];
+        assert_eq!(take_shortcut(&mut events, false), None);
+        assert_eq!(events.len(), 2);
     }
 }

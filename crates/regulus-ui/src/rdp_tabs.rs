@@ -148,6 +148,25 @@ impl RdpTabs {
         self.active = None;
     }
 
+    pub fn tab_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
+    pub fn active(&self) -> Option<Uuid> {
+        self.active
+    }
+
+    pub fn select(&mut self, id: Uuid) {
+        self.hide();
+        self.active = Some(id);
+    }
+
+    pub fn blocks_shortcuts(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.certificate.is_some() || tab.input_active)
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         for tab in &mut self.tabs {
             tab.poll(ctx);
@@ -189,8 +208,7 @@ impl RdpTabs {
             }
         }
         if let Some(id) = select {
-            self.hide();
-            self.active = Some(id);
+            self.select(id);
         }
         select.is_some()
     }
@@ -508,7 +526,17 @@ impl Tab {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-        if allow_input && (response.is_pointer_button_down_on() || focus_canvas || share_clipboard)
+        let clicked = [
+            egui::PointerButton::Primary,
+            egui::PointerButton::Secondary,
+            egui::PointerButton::Middle,
+            egui::PointerButton::Extra1,
+            egui::PointerButton::Extra2,
+        ]
+        .into_iter()
+        .any(|button| response.clicked_by(button));
+        if allow_input
+            && (response.is_pointer_button_down_on() || clicked || focus_canvas || share_clipboard)
         {
             response.request_focus();
         }
@@ -773,6 +801,60 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn same_frame_pointer_click_focuses_rdp_and_blocks_local_shortcuts() {
+        let dir = tempfile::tempdir().unwrap();
+        for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
+            let ctx = egui::Context::default();
+            let mut tabs = RdpTabs::default();
+            let session = Session {
+                id: Uuid::new_v4(),
+                name: "RDP".into(),
+                credential_id: None,
+                target: SessionTarget::Rdp(RdpSettings {
+                    connection: ConnectionSettings {
+                        host: "unused.example".into(),
+                        port: 3389,
+                        username: None,
+                    },
+                    domain: None,
+                }),
+            };
+            tabs.open(&ctx, session, None, dir.path());
+            let tab = &mut tabs.tabs[0];
+            tab.connected = true;
+            tab.client_keyboard = None;
+            tab.frame_size = Some(Size::new(2, 2));
+            tab.texture = Some(ctx.load_texture(
+                "test-rdp-frame",
+                egui::ColorImage::filled([2, 2], egui::Color32::BLACK),
+                Default::default(),
+            ));
+            let mut draw = |input| {
+                let _ = ctx.run(input, |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tabs.tabs[0].show(ui, tabs.client.as_ref().unwrap(), &[], None, true);
+                    });
+                });
+                tabs.blocks_shortcuts()
+            };
+
+            assert!(!draw(egui::RawInput::default()));
+            let pos = egui::pos2(100.0, 100.0);
+            assert!(draw(egui::RawInput {
+                events: [true, false]
+                    .map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    })
+                    .into(),
+                ..Default::default()
+            }));
+        }
+    }
 
     #[test]
     fn empty_remote_format_list_leaves_paste_on_the_local_offer_path() {
