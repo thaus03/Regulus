@@ -195,7 +195,15 @@ fn connector_config(settings: &RdpSettings, size: Size) -> connector::Config {
             height: size.height,
         },
         monitor_layout: None,
-        bitmap: None,
+        bitmap: Some(connector::BitmapConfig {
+            lossy_compression: false,
+            color_depth: 32,
+            codecs: ironrdp::pdu::rdp::capability_sets::client_codecs_capabilities(&[
+                "remotefx:on",
+            ])
+            .expect("built-in RemoteFX codec"),
+            drawing_orders: false,
+        }),
         client_build: 0,
         client_name: "Regulus".into(),
         client_dir: "C:\\Windows\\System32\\mstscax.dll".into(),
@@ -647,8 +655,12 @@ mod smoke {
         let settings = RdpSettings {
             connection: ConnectionSettings {
                 host: "127.0.0.1".into(),
-                port: 33991,
-                username: Some("regulus-smoke".into()),
+                port: std::env::var("REGULUS_RDP_SMOKE_PORT")
+                    .map_or(33991, |port| port.parse().unwrap()),
+                username: Some(
+                    std::env::var("REGULUS_RDP_SMOKE_USER")
+                        .unwrap_or_else(|_| "regulus-smoke".into()),
+                ),
             },
             domain: None,
         };
