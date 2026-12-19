@@ -111,8 +111,18 @@ pub struct Connection {
 
 impl Connection {
     pub fn send(&self, command: Command) -> bool {
-        self.commands.try_send(command).is_ok()
+        send_command(&self.commands, command)
     }
+}
+
+fn send_command(commands: &mpsc::Sender<Command>, command: Command) -> bool {
+    // Keep room for input transitions while a clipboard paste pauses the receiver.
+    if commands.capacity() <= commands.max_capacity() / 2
+        && matches!(&command, Command::Input(ops) if ops.iter().all(|op| matches!(op, Operation::MouseMove(_))))
+    {
+        return !commands.is_closed();
+    }
+    commands.try_send(command).is_ok()
 }
 
 pub struct RdpClient {
@@ -711,6 +721,37 @@ async fn drain_clipboard(
         .await?;
     }
     Ok(paste)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pointer_motion_keeps_queue_space_for_input_during_paste_wait() {
+        let (tx, mut rx) = mpsc::channel(4);
+        let motion = || Operation::MouseMove(MousePosition { x: 10, y: 20 });
+        for _ in 0..128 {
+            assert!(send_command(&tx, Command::Input(vec![motion()])));
+        }
+        let key = Scancode::from_u16(0x1d);
+        assert!(send_command(
+            &tx,
+            Command::Input(vec![motion(), Operation::KeyReleased(key)])
+        ));
+        assert!(send_command(&tx, Command::ReleaseInput));
+        for _ in 0..2 {
+            assert!(
+                matches!(rx.try_recv(), Ok(Command::Input(ops)) if matches!(ops.as_slice(), [Operation::MouseMove(_)]))
+            );
+        }
+        assert!(
+            matches!(rx.try_recv(), Ok(Command::Input(ops)) if matches!(ops.as_slice(), [Operation::MouseMove(_), Operation::KeyReleased(released)] if *released == key))
+        );
+        assert!(matches!(rx.try_recv(), Ok(Command::ReleaseInput)));
+        drop(rx);
+        assert!(!send_command(&tx, Command::Input(vec![motion()])));
+    }
 }
 
 #[cfg(test)]
