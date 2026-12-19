@@ -347,7 +347,7 @@ impl Tab {
                 let input = self.terminal.show_input(
                     ui,
                     focus && allow_input,
-                    connected && allow_input,
+                    connected && allow_input && ui.clip_rect().is_positive(),
                     preferences,
                 );
                 if let Some(connection) = &self.connection {
@@ -675,11 +675,19 @@ impl SshTabs {
                                     .layout(egui::Layout::top_down(egui::Align::Min))
                                     .max_rect(rect),
                             );
+                            let focus = self.focus && self.active == Some(tab.id) && allow_input;
+                            if focus {
+                                ui.scroll_to_rect_animation(
+                                    rect,
+                                    None,
+                                    egui::style::ScrollAnimation::none(),
+                                );
+                            }
                             tile.set_clip_rect(tile.clip_rect().intersect(rect));
                             let mut receiving = mode.receiving.contains(&tab.id) && tab.connected();
                             let events = tab.tile(
                                 &mut tile,
-                                self.focus && self.active == Some(tab.id),
+                                focus,
                                 allow_input,
                                 &mut receiving,
                                 amber,
@@ -904,6 +912,25 @@ mod tests {
             },
         );
         grid
+    }
+
+    #[test]
+    fn selecting_an_offscreen_terminal_scrolls_the_grid() {
+        let ctx = egui::Context::default();
+        let mut tabs = multi_exec_tabs(6);
+        tabs.select(tabs.tabs[0].id);
+        let grid = draw_multi_exec(&ctx, &mut tabs, 550.0);
+        let offset = || egui::scroll_area::State::load(&ctx, grid).unwrap().offset.y;
+        let start = offset();
+        tabs.select(tabs.tabs[5].id);
+        for _ in 0..3 {
+            draw_multi_exec(&ctx, &mut tabs, 550.0);
+        }
+        assert!(offset() > start, "scroll offset stayed at {start}");
+        assert_eq!(
+            ctx.memory(|memory| memory.focused()),
+            tabs.tabs[5].terminal.focus_id
+        );
     }
 
     #[test]
