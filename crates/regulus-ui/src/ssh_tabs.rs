@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     env,
     path::Path,
     time::{Duration, Instant},
@@ -17,7 +18,7 @@ use crate::{
     secret_input::password_field,
     sessions,
     ssh_files::FilePanel,
-    terminal::Terminal,
+    terminal::{Terminal, TerminalInput},
 };
 
 #[derive(Default)]
@@ -27,6 +28,40 @@ pub struct SshTabs {
     focus: bool,
     client: Option<SshClient>,
     rename: Option<(Uuid, String)>,
+    multi_exec: Option<MultiExec>,
+}
+
+struct MultiExec {
+    receiving: HashSet<Uuid>,
+}
+
+impl MultiExec {
+    fn new(connected: impl IntoIterator<Item = Uuid>) -> Self {
+        Self {
+            receiving: connected.into_iter().collect(),
+        }
+    }
+
+    fn targets<'a>(
+        &'a self,
+        source: Uuid,
+        connected: &'a [Uuid],
+    ) -> impl Iterator<Item = Uuid> + 'a {
+        let broadcast = self.receiving.contains(&source);
+        let live = connected.contains(&source);
+        connected
+            .iter()
+            .copied()
+            .filter(move |id| live && (*id == source || (broadcast && self.receiving.contains(id))))
+    }
+
+    fn set_receiving(&mut self, id: Uuid, enabled: bool) {
+        if enabled {
+            self.receiving.insert(id);
+        } else {
+            self.receiving.remove(&id);
+        }
+    }
 }
 
 struct Tab {
@@ -61,6 +96,22 @@ enum Prompt {
 }
 
 impl Tab {
+    fn connected(&self) -> bool {
+        self.connection.is_some() && matches!(self.status, Status::Connected)
+    }
+
+    fn send_user_input(&mut self, ctx: &egui::Context, events: &[TerminalInput]) {
+        if let Some(connection) = &self.connection {
+            for data in self.terminal.encode_input(events) {
+                if !connection.input(data) {
+                    self.input_busy = Some(Instant::now());
+                    ctx.request_repaint();
+                    break;
+                }
+            }
+        }
+    }
+
     fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
         match sessions::locate(entries, self.session.id, None) {
             Some((_, Entry::Session(session)))
@@ -192,28 +243,7 @@ impl Tab {
         preferences: Preferences,
     ) {
         let online = matches!(self.status, Status::Connected);
-        if self.reconnect_error.is_some()
-            || self
-                .input_busy
-                .is_some_and(|since| since.elapsed() < Duration::from_secs(4))
-        {
-            ui.horizontal_wrapped(|ui| {
-                if let Some(error) = &self.reconnect_error {
-                    ui.colored_label(ui.visuals().error_fg_color, error);
-                }
-                if let Some(since) = self.input_busy
-                    && since.elapsed() < Duration::from_secs(4)
-                {
-                    ui.colored_label(
-                        ui.visuals().error_fg_color,
-                        "Envio congestionado: parte da entrada não foi enviada.",
-                    );
-                    ui.ctx().request_repaint_after(
-                        Duration::from_secs(4).saturating_sub(since.elapsed()),
-                    );
-                }
-            });
-        }
+        self.show_input_warning(ui);
         let client = self
             .connection
             .as_ref()
@@ -236,6 +266,97 @@ impl Tab {
             }
         }
     }
+
+    fn show_input_warning(&self, ui: &mut egui::Ui) {
+        if self.reconnect_error.is_some()
+            || self
+                .input_busy
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(4))
+        {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(error) = &self.reconnect_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some(since) = self.input_busy
+                    && since.elapsed() < Duration::from_secs(4)
+                {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Envio congestionado: parte da entrada não foi enviada.",
+                    );
+                    ui.ctx().request_repaint_after(
+                        Duration::from_secs(4).saturating_sub(since.elapsed()),
+                    );
+                }
+            });
+        }
+    }
+
+    fn tile(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        allow_input: bool,
+        receiving: &mut bool,
+        amber: egui::Color32,
+        preferences: Preferences,
+    ) -> Vec<TerminalInput> {
+        let connected = self.connected();
+        let stroke = if *receiving {
+            egui::Stroke::new(1.0_f32, amber)
+        } else {
+            ui.visuals().widgets.noninteractive.bg_stroke
+        };
+        egui::Frame::new()
+            .stroke(stroke)
+            .corner_radius(10)
+            .inner_margin(6)
+            .show(ui, |ui| {
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let label = if *receiving { "Recebendo" } else { "Excluído" };
+                    if ui
+                        .add_enabled(
+                            allow_input && connected,
+                            egui::Checkbox::new(receiving, label),
+                        )
+                        .changed()
+                    {
+                        ui.ctx().request_repaint();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(format!(
+                                "{}  {}",
+                                design::icons::TERMINAL_WINDOW,
+                                self.alias.as_deref().unwrap_or(&self.session.name)
+                            ))
+                            .truncate(),
+                        );
+                    });
+                });
+                match &self.status {
+                    Status::Closed(error) => {
+                        ui.weak(error);
+                    }
+                    Status::Connecting => {
+                        ui.weak("Conectando…");
+                    }
+                    Status::Connected => {}
+                }
+                self.show_input_warning(ui);
+                let input = self.terminal.show_input(
+                    ui,
+                    focus && allow_input,
+                    connected && allow_input,
+                    preferences,
+                );
+                if let Some(connection) = &self.connection {
+                    connection.resize(self.terminal.size);
+                }
+                input
+            })
+            .inner
+    }
 }
 
 impl SshTabs {
@@ -257,7 +378,12 @@ impl SshTabs {
         })();
         self.focus = true;
         match result {
-            Ok(()) => true,
+            Ok(()) => {
+                if let Some(mode) = &mut self.multi_exec {
+                    mode.set_receiving(id, false);
+                }
+                true
+            }
             Err(error) => {
                 if tab.connection.is_some() {
                     tab.reconnect_error = Some(error);
@@ -296,11 +422,17 @@ impl SshTabs {
     pub fn poll(&mut self, ctx: &egui::Context, preferences: Preferences) {
         for tab in &mut self.tabs {
             tab.ready(ctx, preferences);
+            if !tab.connected()
+                && let Some(mode) = &mut self.multi_exec
+            {
+                mode.set_receiving(tab.id, false);
+            }
         }
     }
 
     pub fn hide(&mut self) {
         self.active = None;
+        self.multi_exec = None;
     }
 
     pub fn tab_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
@@ -321,7 +453,8 @@ impl SshTabs {
             || self.tabs.iter().any(|tab| {
                 tab.prompt.is_some()
                     || (Some(tab.id) == self.active
-                        && (tab.terminal.has_focus || tab.files.has_dialog()))
+                        && (tab.terminal.has_focus
+                            || (self.multi_exec.is_none() && tab.files.has_dialog())))
             })
     }
 
@@ -363,6 +496,12 @@ impl SshTabs {
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
         {
             self.tabs.remove(index);
+            if let Some(mode) = &mut self.multi_exec {
+                mode.set_receiving(id, false);
+                if self.tabs.is_empty() {
+                    self.multi_exec = None;
+                }
+            }
             if self.active == Some(id) {
                 self.active = self
                     .tabs
@@ -423,7 +562,8 @@ impl SshTabs {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
             && matches!(tab.status, Status::Connected)
             && ui
-                .add(
+                .add_enabled(
+                    self.multi_exec.is_none(),
                     egui::Button::new(format!("{}  SFTP", design::icons::FOLDER_SIMPLE))
                         .selected(tab.files.open)
                         .min_size(egui::vec2(82.0, 43.0)),
@@ -432,6 +572,148 @@ impl SshTabs {
                 .clicked()
         {
             tab.files.open = !tab.files.open;
+        }
+    }
+
+    pub fn has_multi_exec_toggle(&self) -> bool {
+        !self.tabs.is_empty()
+    }
+
+    pub fn multi_exec_toggle(&mut self, ui: &mut egui::Ui) -> bool {
+        let active = self.multi_exec.is_some();
+        let mut button = egui::Button::new("MultiExec")
+            .selected(active)
+            .min_size(egui::vec2(82.0, 43.0));
+        if active {
+            button = button.stroke(egui::Stroke::new(1.0_f32, multi_exec_amber(ui)));
+        }
+        if !ui.add(button).clicked() {
+            return false;
+        }
+        if active {
+            self.stop_multi_exec();
+            return false;
+        }
+        self.multi_exec = Some(MultiExec::new(
+            self.tabs
+                .iter()
+                .filter(|tab| tab.connected())
+                .map(|tab| tab.id),
+        ));
+        self.active = self.active.or_else(|| self.tabs.first().map(|tab| tab.id));
+        self.focus = true;
+        true
+    }
+
+    fn stop_multi_exec(&mut self) {
+        self.multi_exec = None;
+        self.focus = true;
+    }
+
+    fn multi_exec_workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        allow_input: bool,
+        preferences: Preferences,
+    ) {
+        let amber = multi_exec_amber(ui);
+        let mode = self.multi_exec.as_mut().unwrap();
+        let recipients = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.connected() && mode.receiving.contains(&tab.id))
+            .count();
+        let exit = egui::Frame::new()
+            .fill(ui.visuals().panel_fill.lerp_to_gamma(amber, 0.18))
+            .corner_radius(8)
+            .inner_margin(8)
+            .show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.colored_label(
+                        amber,
+                        format!("MultiExec ativo · {recipients} terminais recebendo"),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.button("Sair do MultiExec").clicked()
+                    })
+                    .inner
+                })
+                .inner
+            })
+            .inner;
+        if exit {
+            self.stop_multi_exec();
+            ui.ctx().request_repaint();
+            return;
+        }
+        ui.add_space(6.0);
+        let columns = if ui.available_width() >= 600.0 && self.tabs.len() > 1 {
+            2
+        } else {
+            1
+        };
+        let rows = self.tabs.len().div_ceil(columns).clamp(1, 2);
+        let gap = ui.spacing().item_spacing;
+        let height = ((ui.available_height() - gap.y * (rows - 1) as f32) / rows as f32).max(130.0);
+        let width = ((ui.available_width() - gap.x * (columns - 1) as f32 - 10.0) / columns as f32)
+            .max(1.0);
+        let mut pending = Vec::new();
+        egui::ScrollArea::vertical()
+            .id_salt("multi-exec-grid")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                for row in self.tabs.chunks_mut(columns) {
+                    ui.horizontal(|ui| {
+                        for tab in row {
+                            let (rect, _) = ui.allocate_exact_size(
+                                egui::vec2(width, height),
+                                egui::Sense::hover(),
+                            );
+                            let mut tile = ui.new_child(
+                                egui::UiBuilder::new()
+                                    .id_salt(("multi-exec-tile", tab.id))
+                                    .layout(egui::Layout::top_down(egui::Align::Min))
+                                    .max_rect(rect),
+                            );
+                            tile.set_clip_rect(tile.clip_rect().intersect(rect));
+                            let mut receiving = mode.receiving.contains(&tab.id) && tab.connected();
+                            let events = tab.tile(
+                                &mut tile,
+                                self.focus && self.active == Some(tab.id),
+                                allow_input,
+                                &mut receiving,
+                                amber,
+                                preferences,
+                            );
+                            mode.set_receiving(tab.id, receiving);
+                            if !events.is_empty() {
+                                pending.push((tab.id, events));
+                            }
+                        }
+                    });
+                }
+            });
+        self.focus &= !allow_input;
+        let focused = ui.ctx().memory(|memory| memory.focused());
+        let source = self
+            .tabs
+            .iter()
+            .find(|tab| focused.is_some() && tab.terminal.focus_id == focused)
+            .map(|tab| tab.id);
+        if let Some(source) = source {
+            self.active = Some(source);
+            if let Some((_, events)) = pending.into_iter().find(|(id, _)| *id == source) {
+                let connected = self
+                    .tabs
+                    .iter()
+                    .filter(|tab| tab.connected())
+                    .map(|tab| tab.id)
+                    .collect::<Vec<_>>();
+                let targets = mode.targets(source, &connected).collect::<HashSet<_>>();
+                for tab in self.tabs.iter_mut().filter(|tab| targets.contains(&tab.id)) {
+                    tab.send_user_input(ui.ctx(), &events);
+                }
+            }
         }
     }
 
@@ -448,7 +730,12 @@ impl SshTabs {
         preferences: Preferences,
     ) -> bool {
         let Some(id) = self.active else { return false };
-        let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.prompt.is_some());
+        let allow_input =
+            !blocked && self.rename.is_none() && !self.tabs.iter().any(|tab| tab.prompt.is_some());
+        if self.multi_exec.is_some() {
+            self.multi_exec_workspace(ui, allow_input, preferences);
+            return true;
+        }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
@@ -525,10 +812,34 @@ impl SshTabs {
     }
 }
 
+fn multi_exec_amber(ui: &egui::Ui) -> egui::Color32 {
+    if ui.visuals().dark_mode {
+        egui::Color32::from_rgb(251, 191, 94)
+    } else {
+        egui::Color32::from_rgb(145, 81, 12)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use regulus_core::{ConnectionSettings, SshSettings};
+
+    #[test]
+    fn multi_exec_routes_only_between_live_participants() {
+        let [first, second, late, offline] = std::array::from_fn(|_| Uuid::new_v4());
+        let mut mode = MultiExec::new([first, second, offline]);
+        let live = [first, second, late];
+        let route = |mode: &MultiExec, origin| mode.targets(origin, &live).collect::<Vec<_>>();
+        assert_eq!(route(&mode, first), [first, second]);
+        assert_eq!(route(&mode, second), [first, second]);
+        assert_eq!(route(&mode, late), [late]);
+        assert!(route(&mode, offline).is_empty());
+        mode.set_receiving(second, false);
+        assert_eq!(route(&mode, second), [second]);
+        mode.set_receiving(late, true);
+        assert_eq!(route(&mode, late), [first, late]);
+    }
 
     #[test]
     fn reconnect_with_a_locked_vault_keeps_the_current_ssh_session_connected() {

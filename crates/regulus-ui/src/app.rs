@@ -1014,11 +1014,17 @@ impl RegulusApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        ui.ctx()
+            .options_mut(|options| options.zoom_with_keyboard = true);
         let dir = self.config_path.as_deref().and_then(Path::parent);
         let new_host = ui
             .horizontal(|ui| {
                 let sftp = self.ssh.has_sftp_toggle();
-                let width = (ui.available_width() - if sftp { 92.0 } else { 0.0 }).max(0.0);
+                let multi_exec = self.ssh.has_multi_exec_toggle();
+                let width = (ui.available_width()
+                    - if sftp { 92.0 } else { 0.0 }
+                    - if multi_exec { 92.0 } else { 0.0 })
+                .max(0.0);
                 let new_host = egui::ScrollArea::horizontal()
                     .id_salt("workspace-tabs")
                     .max_width(width)
@@ -1061,6 +1067,9 @@ impl RegulusApp {
                         .inner
                     })
                     .inner;
+                if multi_exec && self.ssh.multi_exec_toggle(ui) {
+                    self.rdp.hide();
+                }
                 if sftp {
                     self.ssh.sftp_toggle(ui);
                 }
@@ -1090,7 +1099,8 @@ impl RegulusApp {
             self.dialog.is_some()
                 || self.vault_dialog.is_some()
                 || self.help.is_some()
-                || self.settings.is_some(),
+                || self.settings.is_some()
+                || self.rdp.blocks_shortcuts(),
             self.preferences,
         ) {
             return;
