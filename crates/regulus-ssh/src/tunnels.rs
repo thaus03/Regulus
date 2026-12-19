@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     io,
     net::{Ipv4Addr, Ipv6Addr},
     sync::{Arc, Mutex},
@@ -11,7 +11,7 @@ use russh::{Channel, client};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy_bidirectional},
     net::{TcpListener, TcpStream},
-    sync::mpsc,
+    sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc},
     task::JoinSet,
     time::timeout,
 };
@@ -23,12 +23,41 @@ pub(super) const REMOTE_BIND: &str = "127.0.0.1";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_LIMIT: usize = 64;
 type Destination = (String, u16);
-type Forwarding = (Channel<client::Msg>, Destination);
+type Forwarding = (Channel<client::Msg>, Destination, OwnedSemaphorePermit);
 type Session = Arc<client::Handle<Handler>>;
 
+#[derive(Clone)]
 pub(super) struct RemoteRoutes {
-    pub(super) destinations: Arc<Mutex<HashMap<u32, Destination>>>,
+    destinations: Arc<Mutex<HashMap<u32, (usize, Destination)>>>,
+    permits: Arc<Semaphore>,
+    limit_status: Arc<LimitStatus>,
     pub(super) incoming: mpsc::Sender<Forwarding>,
+}
+
+#[derive(Default)]
+struct LimitStatus {
+    reported: Mutex<HashSet<usize>>,
+    pending: Mutex<HashSet<usize>>,
+    wake: Notify,
+}
+
+impl RemoteRoutes {
+    pub(super) fn admit(
+        &self,
+        port: u32,
+    ) -> Option<Result<(Destination, OwnedSemaphorePermit), ()>> {
+        let (index, destination) = self.destinations.lock().unwrap().get(&port).cloned()?;
+        Some(match Arc::clone(&self.permits).try_acquire_owned() {
+            Ok(permit) => Ok((destination, permit)),
+            Err(_) => {
+                if self.limit_status.reported.lock().unwrap().insert(index) {
+                    self.limit_status.pending.lock().unwrap().insert(index);
+                    self.limit_status.wake.notify_one();
+                }
+                Err(())
+            }
+        })
+    }
 }
 
 pub(super) fn remote_routes() -> (RemoteRoutes, mpsc::Receiver<Forwarding>) {
@@ -36,6 +65,8 @@ pub(super) fn remote_routes() -> (RemoteRoutes, mpsc::Receiver<Forwarding>) {
     (
         RemoteRoutes {
             destinations: Arc::default(),
+            permits: Arc::new(Semaphore::new(CONNECTION_LIMIT)),
+            limit_status: Arc::default(),
             incoming,
         },
         receiver,
@@ -45,10 +76,15 @@ pub(super) fn remote_routes() -> (RemoteRoutes, mpsc::Receiver<Forwarding>) {
 pub(super) async fn serve(
     session: Session,
     rules: Vec<SshTunnel>,
-    destinations: Arc<Mutex<HashMap<u32, Destination>>>,
+    routes: RemoteRoutes,
     mut incoming: mpsc::Receiver<Forwarding>,
     events: &Events,
 ) {
+    let RemoteRoutes {
+        destinations,
+        limit_status,
+        ..
+    } = routes;
     let mut listeners = JoinSet::new();
     let mut clients = JoinSet::new();
     for (index, rule) in rules.into_iter().enumerate() {
@@ -69,7 +105,7 @@ pub(super) async fn serve(
                         destinations
                             .lock()
                             .unwrap()
-                            .insert(port, (host, target_port));
+                            .insert(port, (index, (host, target_port)));
                         Ok(())
                     }
                     Err(error) => Err(format!(
@@ -112,15 +148,25 @@ pub(super) async fn serve(
     }
     loop {
         tokio::select! {
-            received = incoming.recv(), if clients.len() < CONNECTION_LIMIT => {
-                let Some((channel, (host, port))) = received else { break };
+            received = incoming.recv() => {
+                let Some((channel, (host, port), permit)) = received else { break };
                 clients.spawn(async move {
+                    let _permit = permit;
                     if let Ok(Ok(mut local)) = timeout(OPEN_TIMEOUT, TcpStream::connect((host.as_str(), port))).await {
                         let _ = copy_bidirectional(&mut local, &mut channel.into_stream()).await;
                     } else {
                         let _ = channel.close().await;
                     }
                 });
+            }
+            () = limit_status.wake.notified() => {
+                let pending = std::mem::take(&mut *limit_status.pending.lock().unwrap());
+                for index in pending {
+                    let error = Some("Túnel ativo; conexão recusada porque o limite de conexões remotas foi atingido.".into());
+                    if events.send(Event::Tunnel { index, error }).await.is_err() {
+                        return;
+                    }
+                }
             }
             _ = listeners.join_next(), if !listeners.is_empty() => {}
             _ = clients.join_next(), if !clients.is_empty() => {}
@@ -237,4 +283,30 @@ async fn socks_destination(stream: &mut TcpStream) -> io::Result<Destination> {
         return Err(invalid());
     }
     Ok((host, port))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn remote_admission_reserves_capacity_before_enqueuing_and_reports_the_rule() {
+        let (routes, _incoming) = remote_routes();
+        routes
+            .destinations
+            .lock()
+            .unwrap()
+            .insert(9000, (3, ("127.0.0.1".into(), 9001)));
+        assert!(routes.admit(9001).is_none());
+        let mut jobs = (0..CONNECTION_LIMIT)
+            .map(|_| routes.admit(9000).unwrap().unwrap())
+            .collect::<Vec<_>>();
+        assert!(matches!(routes.admit(9000), Some(Err(()))));
+        assert_eq!(
+            *routes.limit_status.pending.lock().unwrap(),
+            HashSet::from([3])
+        );
+        jobs.pop();
+        assert!(matches!(routes.admit(9000), Some(Ok(_))));
+    }
 }

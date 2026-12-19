@@ -216,18 +216,19 @@ impl client::Handler for Handler {
         _session: &mut client::Session,
     ) -> Result<(), Self::Error> {
         if connected_address == tunnels::REMOTE_BIND {
-            let destination = self
-                .routes
-                .destinations
-                .lock()
-                .unwrap()
-                .get(&connected_port)
-                .cloned();
-            if let Some(destination) = destination
-                && let Ok(slot) = self.routes.incoming.try_reserve()
-            {
-                reply.accept().await;
-                slot.send((channel, destination));
+            match self.routes.admit(connected_port) {
+                Some(Ok((destination, permit))) => {
+                    if let Ok(slot) = self.routes.incoming.try_reserve() {
+                        reply.accept().await;
+                        slot.send((channel, destination, permit));
+                    }
+                }
+                Some(Err(())) => {
+                    reply
+                        .reject(russh::ChannelOpenFailure::ResourceShortage)
+                        .await
+                }
+                None => {}
             }
         }
         Ok(())
@@ -457,13 +458,12 @@ async fn run(
     })??;
     let (awaiting_trust, trust_state) = watch::channel(false);
     let (routes, incoming) = tunnels::remote_routes();
-    let destinations = Arc::clone(&routes.destinations);
     let handler = Handler {
         host,
         paths,
         events: events.clone(),
         awaiting_trust,
-        routes,
+        routes: routes.clone(),
     };
     let (mut session, _socket) = timed_handshake(
         stream,
@@ -535,7 +535,7 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
-        () = tunnels::serve(Arc::clone(&session), settings.tunnels, destinations, incoming, events) => Ok(None),
+        () = tunnels::serve(Arc::clone(&session), settings.tunnels, routes, incoming, events) => Ok(None),
     };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
