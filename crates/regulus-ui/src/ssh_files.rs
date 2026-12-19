@@ -2,7 +2,7 @@ use std::{path::PathBuf, time::Duration};
 
 use eframe::egui;
 use regulus_ssh::files::{
-    Client, Command, Directory, Error, Protocol, Request, Response, remote_child,
+    Client, Command, Directory, Error, Progress, Protocol, Request, Response, remote_child,
 };
 use tokio::sync::oneshot::error::TryRecvError;
 
@@ -626,7 +626,8 @@ impl FilePanel {
                     .retain(|t| !matches!(t.state, TransferState::Finished(_)));
             }
         };
-        if ui.available_width() < 244.0 {
+        let compact = ui.available_width() < 320.0;
+        if compact {
             ui.vertical(|ui| {
                 ui.strong("Transferências");
                 clear(ui);
@@ -638,22 +639,24 @@ impl FilePanel {
             });
         }
         for transfer in &mut self.queue {
+            let name = format!(
+                "{}  {}",
+                if transfer.refresh {
+                    icons::UPLOAD_SIMPLE
+                } else {
+                    icons::DOWNLOAD_SIMPLE
+                },
+                transfer.label
+            );
+            if compact {
+                ui.add(egui::Label::new(&name).wrap());
+            }
             ui.horizontal_wrapped(|ui| {
-                let name_width = (ui.available_width() * 0.46).max(24.0);
-                ui.add_sized(
-                    [name_width, 26.0],
-                    egui::Label::new(format!(
-                        "{}  {}",
-                        if transfer.refresh {
-                            icons::UPLOAD_SIMPLE
-                        } else {
-                            icons::DOWNLOAD_SIMPLE
-                        },
-                        transfer.label
-                    ))
-                    .truncate(),
-                )
-                .on_hover_text(&transfer.label);
+                if !compact {
+                    let name_width = ui.available_width() * 0.46;
+                    ui.add_sized([name_width, 26.0], egui::Label::new(&name).truncate())
+                        .on_hover_text(&transfer.label);
+                }
                 match &mut transfer.state {
                     TransferState::Queued(_) => {
                         ui.label("Na fila");
@@ -667,33 +670,25 @@ impl FilePanel {
                         cancelling,
                         ..
                     } => {
-                        let progress = *request.progress.borrow();
-                        if let Some(total) = progress.total {
-                            let fraction = if total == 0 {
-                                1.0
-                            } else {
-                                (progress.bytes as f64 / total as f64) as f32
-                            };
-                            ui.add(
-                                egui::ProgressBar::new(fraction)
-                                    .show_percentage()
-                                    .desired_width((ui.available_width() - 76.0).max(28.0)),
-                            )
-                            .on_hover_text(format!("{} / {total} B", progress.bytes));
-                        } else if progress.bytes != 0 {
-                            ui.label(format!("{} B", progress.bytes));
+                        let cancel_label = if *cancelling {
+                            "Cancelando…"
                         } else {
-                            ui.label("Preparando…");
-                        }
+                            "Cancelar"
+                        };
+                        let control_width = ui.fonts_mut(|fonts| {
+                            fonts
+                                .layout_no_wrap(
+                                    cancel_label.into(),
+                                    egui::TextStyle::Button.resolve(ui.style()),
+                                    ui.visuals().text_color(),
+                                )
+                                .size()
+                                .x
+                        }) + 2.0 * ui.spacing().button_padding.x
+                            + ui.spacing().item_spacing.x;
+                        show_transfer_progress(ui, *request.progress.borrow(), control_width);
                         if ui
-                            .add_enabled(
-                                !*cancelling,
-                                egui::Button::new(if *cancelling {
-                                    "Cancelando…"
-                                } else {
-                                    "Cancelar"
-                                }),
-                            )
+                            .add_enabled(!*cancelling, egui::Button::new(cancel_label))
                             .clicked()
                         {
                             request.cancel();
@@ -701,8 +696,7 @@ impl FilePanel {
                         }
                     }
                     TransferState::Finished(text) => {
-                        ui.add(egui::Label::new(text.as_str()).truncate())
-                            .on_hover_text(text.as_str());
+                        ui.label(text.as_str());
                     }
                     TransferState::ConfirmOverwrite { .. } => {
                         ui.weak("Aguardando confirmação");
@@ -860,6 +854,30 @@ impl FilePanel {
             ui.ctx().request_repaint();
         } else if !cancel && !dismiss {
             self.dialog = Some(dialog);
+        }
+    }
+}
+
+fn show_transfer_progress(ui: &mut egui::Ui, progress: Progress, control_width: f32) {
+    match progress.total {
+        Some(total) if progress.bytes >= total => {
+            ui.label("Finalizando…")
+                .on_hover_text(format!("{} / {total} B", progress.bytes));
+        }
+        Some(total) => {
+            let percent = u128::from(progress.bytes) * 100 / u128::from(total);
+            ui.add(
+                egui::ProgressBar::new((progress.bytes as f64 / total as f64) as f32)
+                    .text(format!("{percent}%"))
+                    .desired_width((ui.available_width() - control_width).max(40.0)),
+            )
+            .on_hover_text(format!("{} / {total} B", progress.bytes));
+        }
+        None if progress.bytes != 0 => {
+            ui.label(format!("{} B", progress.bytes));
+        }
+        None => {
+            ui.label("Preparando…");
         }
     }
 }
@@ -1128,6 +1146,74 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn narrow_queue_wraps_labels_and_keeps_finalizing_distinct_from_complete() {
+        let ctx = egui::Context::default();
+        let filename = "relatorio-de-backup-com-um-nome-bem-comprido.tar.gz";
+        let status = "Não foi possível salvar no diretório escolhido.";
+        let mut panel = FilePanel {
+            queue: vec![Transfer {
+                label: filename.into(),
+                state: TransferState::Finished(status.into()),
+                refresh: true,
+            }],
+            ..Default::default()
+        };
+        let total = 2 * 1024 * 1024 * 1024;
+        let output = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(175.0, 320.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    panel.show_queue(ui);
+                    show_transfer_progress(
+                        ui,
+                        Progress {
+                            bytes: total - 1,
+                            total: Some(total),
+                        },
+                        65.0,
+                    );
+                    show_transfer_progress(
+                        ui,
+                        Progress {
+                            bytes: total,
+                            total: Some(total),
+                        },
+                        65.0,
+                    );
+                });
+            },
+        );
+        let labels = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) => Some((text, shape.clip_rect)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        for label in [filename, status] {
+            let (text, clip) = labels
+                .iter()
+                .find(|(text, _)| text.galley.text().contains(label))
+                .unwrap();
+            assert!(text.galley.rows.len() > 1);
+            assert!(
+                clip.expand(1.0)
+                    .contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+            );
+        }
+        for label in ["99%", "Finalizando…"] {
+            assert!(labels.iter().any(|(text, _)| text.galley.text() == label));
+        }
+    }
 
     fn test_connection() -> (regulus_ssh::SshClient, regulus_ssh::Connection) {
         use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
