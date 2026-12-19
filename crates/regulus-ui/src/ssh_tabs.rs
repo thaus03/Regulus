@@ -671,7 +671,7 @@ impl SshTabs {
                             );
                             let mut tile = ui.new_child(
                                 egui::UiBuilder::new()
-                                    .id_salt(("multi-exec-tile", tab.id))
+                                    .id(("multi-exec-tile", tab.id))
                                     .layout(egui::Layout::top_down(egui::Align::Min))
                                     .max_rect(rect),
                             );
@@ -839,6 +839,98 @@ mod tests {
         assert_eq!(route(&mode, second), [second]);
         mode.set_receiving(late, true);
         assert_eq!(route(&mode, late), [first, late]);
+    }
+
+    fn multi_exec_tabs(count: usize) -> SshTabs {
+        let tabs = (0..count)
+            .map(|index| {
+                let id = Uuid::new_v4();
+                Tab {
+                    id,
+                    session: Session {
+                        id,
+                        name: format!("Host {index}"),
+                        credential_id: None,
+                        target: SessionTarget::Ssh(SshSettings {
+                            connection: ConnectionSettings {
+                                host: "localhost".into(),
+                                port: 22,
+                                username: None,
+                            },
+                            auth: SshAuth::Agent,
+                            keepalive_seconds: 30,
+                        }),
+                    },
+                    alias: None,
+                    connection: None,
+                    terminal: Terminal::default(),
+                    files: FilePanel::default(),
+                    status: Status::Connecting,
+                    prompt: None,
+                    input_busy: None,
+                    reconnect_error: None,
+                }
+            })
+            .collect();
+        SshTabs {
+            tabs,
+            multi_exec: Some(MultiExec::new([])),
+            ..Default::default()
+        }
+    }
+
+    fn draw_multi_exec(ctx: &egui::Context, tabs: &mut SshTabs, width: f32) -> egui::Id {
+        let mut grid = egui::Id::NULL;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(width, 500.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    grid = ui.make_persistent_id(egui::Id::new("multi-exec-grid"));
+                    tabs.workspace(
+                        ui,
+                        false,
+                        Preferences {
+                            terminal_custom_font: false,
+                            ..Preferences::default()
+                        },
+                    );
+                });
+            },
+        );
+        grid
+    }
+
+    #[test]
+    fn focused_terminal_keeps_its_id_when_reflowed_into_one_column() {
+        let ctx = egui::Context::default();
+        let mut tabs = multi_exec_tabs(2);
+        tabs.select(tabs.tabs[1].id);
+        draw_multi_exec(&ctx, &mut tabs, 800.0);
+        let id = tabs.tabs[1].terminal.focus_id.unwrap();
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+        let first = tabs.tabs[0].terminal.focus_id.unwrap();
+        let rect = |id| ctx.read_response(id).unwrap().rect;
+        assert!(
+            rect(id).left() > rect(first).left(),
+            "{:?} {:?}",
+            rect(first),
+            rect(id)
+        );
+        draw_multi_exec(&ctx, &mut tabs, 550.0);
+        assert_eq!(tabs.tabs[1].terminal.focus_id, Some(id));
+        assert!(
+            rect(id).top() > rect(first).top(),
+            "{:?} {:?}",
+            rect(first),
+            rect(id)
+        );
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
     }
 
     #[test]
