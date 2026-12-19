@@ -456,7 +456,7 @@ impl Tab {
                     pos,
                     button,
                     pressed,
-                    ..
+                    modifiers,
                 } if !pressed || rect.contains(*pos) => {
                     let button = match button {
                         egui::PointerButton::Primary => MouseButton::Left,
@@ -465,12 +465,13 @@ impl Tab {
                         egui::PointerButton::Extra1 => MouseButton::X1,
                         egui::PointerButton::Extra2 => MouseButton::X2,
                     };
-                    operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
-                    operations.push(if *pressed {
-                        Operation::MouseButtonPressed(button)
-                    } else {
-                        Operation::MouseButtonReleased(button)
-                    });
+                    self.keyboard.pointer_button(
+                        pointer(rect, remote, *pos),
+                        button,
+                        *pressed,
+                        *modifiers,
+                        &mut operations,
+                    );
                 }
                 egui::Event::MouseWheel { unit, delta, .. } if response.hovered() => {
                     let factor = match unit {

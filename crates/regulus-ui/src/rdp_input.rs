@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Event, Key, Modifiers};
-use regulus_rdp::{Operation, Scancode};
+use regulus_rdp::{MouseButton, MousePosition, Operation, Scancode};
 
 #[derive(Default)]
 pub struct Keyboard {
@@ -93,6 +93,23 @@ impl Keyboard {
             &mut ops,
         );
         ops
+    }
+
+    pub fn pointer_button(
+        &mut self,
+        position: MousePosition,
+        button: MouseButton,
+        pressed: bool,
+        modifiers: Modifiers,
+        operations: &mut Vec<Operation>,
+    ) {
+        self.modifiers(modifiers, operations);
+        operations.push(Operation::MouseMove(position));
+        operations.push(if pressed {
+            Operation::MouseButtonPressed(button)
+        } else {
+            Operation::MouseButtonReleased(button)
+        });
     }
 }
 
@@ -207,6 +224,26 @@ mod tests {
         let release = keyboard.key(&key(Key::A, Key::Q, false, Modifiers::NONE), None);
         assert!(matches!(release.as_slice(), [Operation::KeyReleased(q)] if q.as_u16() == 0x10));
         assert_eq!(scancode(Key::ArrowLeft).unwrap().0.as_u16(), 0xe04b);
+    }
+
+    #[test]
+    fn pointer_buttons_send_held_modifiers_first() {
+        let mut keyboard = Keyboard::default();
+        let mut operations = Vec::new();
+        keyboard.pointer_button(
+            MousePosition { x: 25, y: 50 },
+            MouseButton::Left,
+            true,
+            Modifiers::CTRL | Modifiers::SHIFT | Modifiers::ALT,
+            &mut operations,
+        );
+        assert!(matches!(operations.as_slice(), [
+            Operation::KeyPressed(ctrl),
+            Operation::KeyPressed(shift),
+            Operation::KeyPressed(alt),
+            Operation::MouseMove(MousePosition { x: 25, y: 50 }),
+            Operation::MouseButtonPressed(MouseButton::Left)
+        ] if ctrl.as_u16() == 0x1d && shift.as_u16() == 0x2a && alt.as_u16() == 0x38));
     }
 
     #[test]
