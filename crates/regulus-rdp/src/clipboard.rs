@@ -10,6 +10,28 @@ pub(crate) const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
 pub(crate) static FORMATS: [ClipboardFormat; 1] = [ClipboardFormat::new(TEXT)];
 pub(crate) const LIMIT: usize = 1024 * 1024;
 
+pub(crate) fn unavailable_reason(ready: bool, text: &str) -> Option<&'static str> {
+    if text.len() > (LIMIT - 32) / 2 {
+        Some("O texto excede o limite da área de transferência RDP.")
+    } else if !ready {
+        Some("A área de transferência RDP não está disponível.")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn clipboard_requires_a_ready_channel_and_bounded_text() {
+        assert!(unavailable_reason(false, "local text").is_some());
+        assert!(unavailable_reason(true, &"a".repeat((LIMIT - 32) / 2 + 1)).is_some());
+        assert!(unavailable_reason(true, "local text").is_none());
+    }
+}
+
 pub(crate) enum ClipboardAction {
     Advertise,
     RemoteOffer(bool),

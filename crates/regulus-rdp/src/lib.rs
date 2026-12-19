@@ -80,6 +80,7 @@ pub enum Event {
     Connected,
     ResizeUnsupported,
     Clipboard(String),
+    ClipboardUnavailable(&'static str),
     Closed(String),
 }
 
@@ -424,19 +425,23 @@ async fn run(
             command = commands.recv() => match command {
                 None => return Ok(()),
                 Some(Command::Resize(size)) => { resize = Some(size); Vec::new() }
-                Some(Command::Clipboard(text)) => {
-                    set_clipboard(&mut framed, &mut stage, &mut clipboard, text).await?;
-                    Vec::new()
-                }
-                Some(Command::Paste(text)) => {
-                    set_clipboard(&mut framed, &mut stage, &mut clipboard, text).await?;
-                    let ctrl = Scancode::from_u16(0x1d);
-                    let v = Scancode::from_u16(0x2f);
-                    let held = input.is_key_pressed(ctrl);
-                    let keys = input.apply((!held).then_some(Operation::KeyPressed(ctrl)).into_iter()
-                        .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
-                        .chain((!held).then_some(Operation::KeyReleased(ctrl))));
-                    stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
+                Some(command @ (Command::Clipboard(_) | Command::Paste(_))) => {
+                    let paste = matches!(command, Command::Paste(_));
+                    let (Command::Clipboard(text) | Command::Paste(text)) = command else { unreachable!() };
+                    if let Some(reason) = set_clipboard(&mut framed, &mut stage, &mut clipboard, text).await? {
+                        notify(events, wake, Event::ClipboardUnavailable(reason));
+                        Vec::new()
+                    } else if paste {
+                        let ctrl = Scancode::from_u16(0x1d);
+                        let v = Scancode::from_u16(0x2f);
+                        let held = input.is_key_pressed(ctrl);
+                        let keys = input.apply((!held).then_some(Operation::KeyPressed(ctrl)).into_iter()
+                            .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
+                            .chain((!held).then_some(Operation::KeyReleased(ctrl))));
+                        stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
+                    } else {
+                        Vec::new()
+                    }
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
                 Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
@@ -548,25 +553,26 @@ async fn set_clipboard(
     stage: &mut ActiveStage,
     clipboard: &mut Option<String>,
     text: String,
-) -> Result<()> {
-    if text.len() <= (clipboard::LIMIT - 32) / 2 && clipboard.as_ref() != Some(&text) {
-        *clipboard = Some(text);
-        if let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>()
-            && channel.is_ready()
-        {
-            let messages = channel
-                .initiate_copy(&clipboard::FORMATS)
-                .map_err(|_| SESSION_ERROR)?;
-            write(
-                framed,
-                &stage
-                    .process_svc_processor_messages(messages)
-                    .map_err(|_| SESSION_ERROR)?,
-            )
-            .await?;
-        }
+) -> Result<Option<&'static str>> {
+    let channel = stage
+        .get_svc_processor_mut::<CliprdrClient>()
+        .filter(|channel| channel.is_ready());
+    if let Some(reason) = clipboard::unavailable_reason(channel.is_some(), &text) {
+        return Ok(Some(reason));
     }
-    Ok(())
+    let messages = channel
+        .ok_or(SESSION_ERROR)?
+        .initiate_copy(&clipboard::FORMATS)
+        .map_err(|_| SESSION_ERROR)?;
+    write(
+        framed,
+        &stage
+            .process_svc_processor_messages(messages)
+            .map_err(|_| SESSION_ERROR)?,
+    )
+    .await?;
+    *clipboard = Some(text);
+    Ok(None)
 }
 
 async fn drain_clipboard(

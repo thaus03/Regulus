@@ -272,6 +272,7 @@ impl Tab {
                 }
                 Event::ResizeUnsupported => self.reconnect = true,
                 Event::Clipboard(text) => self.clipboard = Some(text),
+                Event::ClipboardUnavailable(reason) => self.status = reason.into(),
                 Event::Closed(status) => {
                     self.status = status;
                     closed = true;
