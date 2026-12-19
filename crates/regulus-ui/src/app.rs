@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Config, Entry, Folder, SessionTarget, Uuid};
+use regulus_core::{Config, Entry, Folder, Session, SessionTarget, Uuid, resolve_jump_hosts};
 use regulus_vault::Vault;
 
 use crate::{
@@ -637,19 +637,24 @@ impl RegulusApp {
         match dialog {
             Dialog::Session(editor) => {
                 let mut session = editor.session()?;
-                regulus_core::resolve_jump_hosts(&config.entries, &session)
-                    .map_err(|error| error.to_string())?;
+                let credential = editor.password().map(|password| (Uuid::new_v4(), password));
+                if let Some((id, _)) = credential {
+                    session.credential_id = Some(id);
+                }
+                selected = Some(session.id);
                 let siblings = session_children(&mut config, editor.parent)?;
-                if let Some(password) = editor.password() {
-                    let id = Uuid::new_v4();
+                update_entry(siblings, editor.existing, Entry::Session(session));
+                for session in saved_sessions(&config.entries) {
+                    resolve_jump_hosts(&config.entries, session).map_err(|error| {
+                        format!("Rota SSH de «{}» inválida: {error}", session.name)
+                    })?;
+                }
+                if let Some((id, password)) = credential {
                     self.unlocked_vault()?
                         .set_password(id, password.clone())
                         .map_err(|error| error.to_string())?;
-                    session.credential_id = Some(id);
                     new_credential = Some(id);
                 }
-                selected = Some(session.id);
-                update_entry(siblings, editor.existing, Entry::Session(session));
             }
             Dialog::Folder {
                 parent,
@@ -676,7 +681,14 @@ impl RegulusApp {
                 }
             }
             Dialog::Delete { id, .. } => {
-                if let Some((parent, _)) = sessions::locate(&config.entries, *id, None) {
+                if let Some((parent, entry)) = sessions::locate(&config.entries, *id, None) {
+                    let dependents = jump_dependents(&config.entries, entry);
+                    if !dependents.is_empty() {
+                        return Err(format!(
+                            "Não é possível excluir: estes hosts dependem dos saltos selecionados: {}.",
+                            dependents.join(", ")
+                        ));
+                    }
                     session_children(&mut config, parent)?.retain(|entry| entry.id() != *id);
                     selected = selected
                         .filter(|id| sessions::locate(&config.entries, *id, None).is_some());
@@ -1244,6 +1256,53 @@ fn session_children(config: &mut Config, parent: Option<Uuid>) -> Result<&mut Ve
         .ok_or_else(|| "A pasta não está mais disponível.".into())
 }
 
+fn saved_sessions(entries: &[Entry]) -> Vec<&Session> {
+    let mut pending = vec![entries.iter()];
+    let mut sessions = Vec::new();
+    while let Some(entries) = pending.last_mut() {
+        match entries.next() {
+            Some(Entry::Session(session)) => sessions.push(session),
+            Some(Entry::Folder(folder)) => pending.push(folder.entries.iter()),
+            None => {
+                pending.pop();
+            }
+        }
+    }
+    sessions
+}
+
+fn jump_dependents<'a>(entries: &'a [Entry], removed: &Entry) -> Vec<&'a str> {
+    let sessions = saved_sessions(entries);
+    let mut reverse = HashMap::<Uuid, Vec<Uuid>>::new();
+    for session in &sessions {
+        if let SessionTarget::Ssh(settings) = &session.target {
+            for &jump in &settings.jump_hosts {
+                reverse.entry(jump).or_default().push(session.id);
+            }
+        }
+    }
+    let mut pending: Vec<_> = saved_sessions(std::slice::from_ref(removed))
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    let removed: HashSet<_> = pending.iter().copied().collect();
+    let mut affected = removed.clone();
+    while let Some(id) = pending.pop() {
+        for dependent in reverse.remove(&id).into_iter().flatten() {
+            if affected.insert(dependent) {
+                pending.push(dependent);
+            }
+        }
+    }
+    sessions
+        .into_iter()
+        .filter_map(|session| {
+            (affected.contains(&session.id) && !removed.contains(&session.id))
+                .then_some(session.name.as_str())
+        })
+        .collect()
+}
+
 fn count_label(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
@@ -1269,6 +1328,97 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regulus_core::{ConnectionSettings, RdpSettings, SshAuth, SshSettings};
+
+    fn jump_session(name: &str, jump_hosts: Vec<Uuid>) -> Session {
+        Session {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            credential_id: None,
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "example.test".into(),
+                    port: 22,
+                    username: None,
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+                jump_hosts,
+            }),
+        }
+    }
+
+    #[test]
+    fn cannot_edit_a_jump_into_rdp_when_other_hosts_depend_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut jump = jump_session("Salto", vec![]);
+        let dependent = jump_session("Aplicação", vec![jump.id]);
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![Entry::Session(jump.clone()), Entry::Session(dependent)],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        let original = app.config.clone();
+        jump.target = SessionTarget::Rdp(RdpSettings {
+            connection: jump.target.connection().clone(),
+            domain: None,
+        });
+        let editor = SessionEditor::new(None, Some(&jump));
+        let error = app
+            .submit_dialog(&Dialog::Session(Box::new(editor)))
+            .unwrap_err();
+        assert!(
+            error.contains("Aplicação") && error.contains("host SSH salvo"),
+            "{error}"
+        );
+        assert_eq!(app.config, original);
+        assert!(!app.config_path.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn deleting_a_jump_or_its_folder_lists_external_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let jump = jump_session("Salto", vec![]);
+        let inside = jump_session("Interno", vec![jump.id]);
+        let outside = jump_session("Aplicação", vec![inside.id]);
+        let indirect = jump_session("Relatórios", vec![outside.id]);
+        let folder = Folder {
+            id: Uuid::new_v4(),
+            name: "Infraestrutura".into(),
+            entries: vec![Entry::Session(jump.clone()), Entry::Session(inside)],
+        };
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![
+                    Entry::Folder(folder.clone()),
+                    Entry::Session(outside),
+                    Entry::Session(indirect),
+                ],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        let original = app.config.clone();
+        for (id, name) in [(jump.id, jump.name), (folder.id, folder.name.clone())] {
+            let error = app.submit_dialog(&Dialog::Delete { id, name }).unwrap_err();
+            assert!(
+                error.contains("Aplicação") && error.contains("Relatórios"),
+                "{error}"
+            );
+            assert_eq!(error.contains("Interno"), id == jump.id);
+            assert_eq!(app.config, original);
+        }
+        assert!(!app.config_path.as_ref().unwrap().exists());
+        app.config.entries.truncate(1);
+        app.submit_dialog(&Dialog::Delete {
+            id: folder.id,
+            name: folder.name,
+        })
+        .unwrap();
+        assert!(app.config.entries.is_empty());
+    }
 
     #[test]
     fn minimum_window_toolbar_leaves_one_row_for_the_menus() {
