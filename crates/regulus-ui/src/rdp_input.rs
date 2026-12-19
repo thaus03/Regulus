@@ -110,19 +110,10 @@ impl Keyboard {
         &mut self,
         cut: bool,
         modifiers: Modifiers,
-        right_alt: bool,
         operations: &mut Vec<Operation>,
     ) {
         let previous = (self.modifiers, self.right_alt);
-        self.modifiers(
-            Modifiers {
-                ctrl: true,
-                alt: modifiers.alt && !right_alt,
-                ..modifiers
-            },
-            right_alt,
-            operations,
-        );
+        self.modifiers(modifiers, false, operations);
         let key = Scancode::from_u16(if cut { 0x2d } else { 0x2e });
         operations.extend([Operation::KeyPressed(key), Operation::KeyReleased(key)]);
         self.modifiers(previous.0, previous.1, operations);
@@ -290,7 +281,7 @@ mod tests {
         for (cut, code) in [(false, 0x2e), (true, 0x2d)] {
             let mut keyboard = Keyboard::default();
             let mut ops = Vec::new();
-            keyboard.copy_or_cut(cut, Modifiers::CTRL | Modifiers::SHIFT, false, &mut ops);
+            keyboard.copy_or_cut(cut, Modifiers::CTRL | Modifiers::SHIFT, &mut ops);
             assert!(matches!(
                 ops.as_slice(),
                 [Operation::KeyPressed(ctrl), Operation::KeyPressed(shift), Operation::KeyPressed(key), Operation::KeyReleased(released), Operation::KeyReleased(ctrl_up), Operation::KeyReleased(shift_up)]

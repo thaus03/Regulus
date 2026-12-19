@@ -480,15 +480,9 @@ impl Tab {
             remove_toolbar_keys(&mut events);
         }
         let read_right_alt = self.keyboard.right_alt_down()
-            || events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::Key { pressed: true, .. }
-                        | egui::Event::Copy
-                        | egui::Event::Cut
-                        | egui::Event::Paste(_)
-                )
-            });
+            || events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
         let right_alt = read_right_alt
             && self
                 .client_keyboard
@@ -502,23 +496,36 @@ impl Tab {
                     if !operations.is_empty() {
                         self.send(Command::Input(std::mem::take(&mut operations)));
                     }
-                    let modifiers = clipboard_modifiers(egui::Key::V, following, modifiers);
+                    let modifiers = clipboard_modifiers(
+                        egui::Key::V,
+                        cfg!(windows).then_some(egui::Key::Insert),
+                        following,
+                        modifiers,
+                    );
                     self.send(Command::Paste(
                         text.clone(),
                         PasteModifiers {
                             shift: modifiers.shift,
-                            alt: modifiers.alt,
-                            right_alt,
+                            ..PasteModifiers::default()
                         },
                     ));
                 }
                 egui::Event::Copy | egui::Event::Cut => {
                     let cut = matches!(event, egui::Event::Cut);
                     let key = if cut { egui::Key::X } else { egui::Key::C };
+                    let alias = if cut {
+                        egui::Key::Delete
+                    } else {
+                        egui::Key::Insert
+                    };
                     self.keyboard.copy_or_cut(
                         cut,
-                        clipboard_modifiers(key, following, modifiers),
-                        right_alt,
+                        clipboard_modifiers(
+                            key,
+                            cfg!(windows).then_some(alias),
+                            following,
+                            modifiers,
+                        ),
                         &mut operations,
                     );
                 }
@@ -573,11 +580,12 @@ impl Tab {
 
 fn clipboard_modifiers(
     key: egui::Key,
+    alias: Option<egui::Key>,
     following: &[egui::Event],
     frame: egui::Modifiers,
 ) -> egui::Modifiers {
     // egui drops the modifier snapshot on clipboard events, but not on the key release.
-    following
+    let (letter, modifiers) = following
         .iter()
         .take_while(|event| {
             !matches!(
@@ -594,10 +602,17 @@ fn clipboard_modifiers(
                 pressed: false,
                 modifiers,
                 ..
-            } if *released == key => Some(*modifiers),
+            } if *released == key || Some(*released) == alias => {
+                Some((*released == key, *modifiers))
+            }
             _ => None,
         })
-        .unwrap_or(frame)
+        .unwrap_or((true, frame));
+    if letter && modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.mac_cmd {
+        egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+    } else {
+        egui::Modifiers::CTRL
+    }
 }
 
 fn activated_without_pointer(response: &egui::Response) -> bool {
@@ -647,10 +662,42 @@ mod tests {
             modifiers,
         };
         assert_eq!(
-            clipboard_modifiers(egui::Key::C, &[release], egui::Modifiers::NONE),
+            clipboard_modifiers(egui::Key::C, None, &[release], egui::Modifiers::NONE),
             modifiers
         );
-        assert_eq!(clipboard_modifiers(egui::Key::C, &[], modifiers), modifiers);
+        assert_eq!(
+            clipboard_modifiers(egui::Key::C, None, &[], modifiers),
+            modifiers
+        );
+    }
+
+    #[test]
+    fn windows_clipboard_aliases_use_plain_ctrl_shortcuts() {
+        use egui::{Key, Modifiers};
+
+        for (key, alias, modifiers) in [
+            (Key::V, Key::Insert, Modifiers::SHIFT),
+            (Key::X, Key::Delete, Modifiers::SHIFT),
+            (Key::C, Key::Insert, Modifiers::CTRL),
+        ] {
+            assert_eq!(
+                clipboard_modifiers(key, Some(alias), &[], modifiers),
+                Modifiers::CTRL
+            );
+            let held = Modifiers::CTRL | Modifiers::SHIFT;
+            let release = egui::Event::Key {
+                key: alias,
+                physical_key: Some(alias),
+                pressed: false,
+                repeat: false,
+                modifiers: held,
+            };
+            assert_eq!(
+                clipboard_modifiers(key, Some(alias), &[release], held),
+                Modifiers::CTRL
+            );
+            assert_eq!(clipboard_modifiers(key, Some(alias), &[], held), held);
+        }
     }
 
     #[test]
