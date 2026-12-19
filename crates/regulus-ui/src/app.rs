@@ -631,27 +631,66 @@ mod tests {
 
     #[test]
     fn app_shortcuts_leave_word_selection_to_the_focused_text_edit() {
-        let mut app = RegulusApp::default();
+        use eframe::App as _;
+
+        let mut app = RegulusApp {
+            search: "one two".into(),
+            ..Default::default()
+        };
         let ctx = egui::Context::default();
-        app.search = "one two".into();
+        let mut frame = eframe::Frame::_new_kittest();
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            app.show_sessions(ctx);
             ctx.memory_mut(|memory| memory.request_focus(search_id()));
-            assert!(app.shortcuts_blocked(ctx));
-            let mut events = vec![egui::Event::Key {
+            app.update(ctx, &mut frame);
+            let mut state = egui::TextEdit::load_state(ctx, search_id()).unwrap();
+            state
+                .cursor
+                .set_char_range(Some(egui::text::CCursorRange::one(
+                    egui::text::CCursor::new(0),
+                )));
+            egui::TextEdit::store_state(ctx, search_id(), state);
+        });
+        let modifiers = egui::Modifiers {
+            ctrl: true,
+            shift: true,
+            command: true,
+            ..Default::default()
+        };
+        let event = egui::Event::Key {
+            key: egui::Key::ArrowRight,
+            physical_key: Some(egui::Key::ArrowRight),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let input = egui::RawInput {
+            modifiers,
+            events: vec![event.clone()],
+            ..Default::default()
+        };
+        let _ = ctx.run(input.clone(), |ctx| {
+            assert!(ctx.memory(|memory| memory.has_focus(search_id())));
+            app.update(ctx, &mut frame);
+            let state = egui::TextEdit::load_state(ctx, search_id()).unwrap();
+            let selected = state.cursor.char_range().unwrap().as_sorted_char_range();
+            assert_eq!(&app.search[selected], "one");
+            assert!(ctx.input(|input| input.events.contains(&event)));
+        });
+        let mut input = input;
+        input.events.insert(
+            0,
+            egui::Event::Key {
                 key: egui::Key::ArrowRight,
                 physical_key: Some(egui::Key::ArrowRight),
-                pressed: true,
+                pressed: false,
                 repeat: false,
-                modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
-            }];
-            assert_eq!(take_shortcut(&mut events, app.shortcuts_blocked(ctx)), None);
-            assert_eq!(events.len(), 1);
+                modifiers,
+            },
+        );
+        let _ = ctx.run(input, |ctx| {
             ctx.memory_mut(|memory| memory.surrender_focus(search_id()));
-            assert_eq!(
-                take_shortcut(&mut events, app.shortcuts_blocked(ctx)),
-                Some(Shortcut::NextTab)
-            );
+            app.update(ctx, &mut frame);
+            assert!(!ctx.input(|input| input.events.contains(&event)));
         });
     }
 
