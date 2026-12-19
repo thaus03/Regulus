@@ -4,7 +4,7 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{RdpSettings, Session, SessionTarget, Uuid};
+use regulus_core::{Entry, RdpSettings, Session, SessionTarget, Uuid};
 use regulus_rdp::{
     Command, Connection, Event, MouseButton, MousePosition, Operation, RdpClient, Size, Trust,
     WheelRotations,
@@ -12,7 +12,7 @@ use regulus_rdp::{
 use regulus_vault::Vault;
 use zeroize::Zeroizing;
 
-use crate::rdp_input::Keyboard;
+use crate::{rdp_input::Keyboard, sessions};
 
 #[derive(Default)]
 pub struct RdpTabs {
@@ -131,7 +131,13 @@ impl RdpTabs {
         select.is_some()
     }
 
-    pub fn workspace(&mut self, ui: &mut egui::Ui, vault: Option<&Vault>, blocked: bool) -> bool {
+    pub fn workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        blocked: bool,
+    ) -> bool {
         let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.certificate.is_some());
         let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) else {
             return false;
@@ -139,7 +145,9 @@ impl RdpTabs {
         let Some(client) = self.client.as_ref() else {
             return false;
         };
-        ui.push_id(tab.id, |ui| tab.show(ui, client, vault, allow_input));
+        ui.push_id(tab.id, |ui| {
+            tab.show(ui, client, entries, vault, allow_input)
+        });
         true
     }
 
@@ -199,6 +207,18 @@ fn password(session: &Session, vault: Option<&Vault>) -> Result<Zeroizing<String
 }
 
 impl Tab {
+    fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
+        match sessions::locate(entries, self.session.id, None) {
+            Some((_, Entry::Session(session)))
+                if matches!(session.target, SessionTarget::Rdp(_)) =>
+            {
+                self.session = session.clone();
+                Ok(())
+            }
+            _ => Err("A sessão RDP não está mais disponível.".into()),
+        }
+    }
+
     fn start(&mut self, ctx: &egui::Context, client: &RdpClient, vault: Option<&Vault>) {
         self.connection = None;
         self.certificate = None;
@@ -310,6 +330,7 @@ impl Tab {
         &mut self,
         ui: &mut egui::Ui,
         client: &RdpClient,
+        entries: &[Entry],
         vault: Option<&Vault>,
         allow_input: bool,
     ) {
@@ -362,7 +383,10 @@ impl Tab {
             }
         }
         if restart || (self.reconnect && self.size == size && allow_input) {
-            if !self.reconnect || vault.is_some_and(Vault::is_unlocked) {
+            if let Err(error) = self.refresh_session(entries) {
+                self.reconnect = false;
+                self.status = error;
+            } else if !self.reconnect || vault.is_some_and(Vault::is_unlocked) {
                 self.size = size;
                 self.start(ui.ctx(), client, vault);
             } else {
@@ -478,5 +502,42 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
             .clamp(0.0, f32::from(size.width - 1)) as u16,
         y: (((pos.y - rect.top()) / rect.height()) * f32::from(size.height))
             .clamp(0.0, f32::from(size.height - 1)) as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn reconnect_refreshes_the_saved_session_and_rejects_deleted_sessions() {
+        let mut saved = Session {
+            id: Uuid::new_v4(),
+            name: "RDP".into(),
+            credential_id: Some(Uuid::new_v4()),
+            target: SessionTarget::Rdp(RdpSettings {
+                connection: ConnectionSettings {
+                    host: "old.example".into(),
+                    port: 3389,
+                    username: Some("old".into()),
+                },
+                domain: None,
+            }),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = RdpTabs::default();
+        tabs.open(&egui::Context::default(), saved.clone(), None, dir.path());
+        saved.credential_id = Some(Uuid::new_v4());
+        let SessionTarget::Rdp(settings) = &mut saved.target else {
+            unreachable!()
+        };
+        settings.connection.host = "new.example".into();
+        settings.connection.username = Some("new".into());
+        let tab = &mut tabs.tabs[0];
+        tab.refresh_session(&[Entry::Session(saved.clone())])
+            .unwrap();
+        assert_eq!(tab.session, saved);
+        assert!(tab.refresh_session(&[]).is_err());
     }
 }

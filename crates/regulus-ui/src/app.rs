@@ -402,6 +402,7 @@ impl RegulusApp {
         }
         if self.rdp.workspace(
             ui,
+            &self.config.entries,
             self.vault.as_ref(),
             self.dialog.is_some() || self.vault_dialog.is_some(),
         ) {
