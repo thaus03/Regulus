@@ -1,0 +1,968 @@
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+
+use eframe::egui;
+use regulus_core::{Entry, RdpSettings, Session, SessionTarget, Uuid};
+use regulus_rdp::{
+    Command, Connection, Event, MouseButton, MousePosition, Operation, PasteModifiers, RdpClient,
+    Size, Trust, WheelRotations,
+};
+use regulus_vault::Vault;
+use zeroize::Zeroizing;
+
+use crate::{rdp_input::Keyboard, rdp_layout::ClientKeyboard, sessions};
+
+#[derive(Default)]
+pub struct RdpTabs {
+    client: Option<RdpClient>,
+    tabs: Vec<Tab>,
+    active: Option<Uuid>,
+}
+
+struct Certificate {
+    endpoint: String,
+    fingerprint: String,
+    reply: tokio::sync::oneshot::Sender<Trust>,
+}
+
+struct Tab {
+    id: Uuid,
+    session: Session,
+    connection: Option<Connection>,
+    certificate: Option<Certificate>,
+    status: String,
+    connected: bool,
+    texture: Option<egui::TextureHandle>,
+    frame_size: Option<Size>,
+    size: Size,
+    requested: Size,
+    layout: Option<(Size, Instant)>,
+    reconnect: bool,
+    keyboard: Keyboard,
+    client_keyboard: Option<ClientKeyboard>,
+    #[cfg(target_os = "linux")]
+    use_ime: bool,
+    input_active: bool,
+    clipboard: Option<String>,
+    clipboard_owner: ClipboardOwner,
+}
+
+#[derive(Default)]
+enum ClipboardOwner {
+    #[default]
+    Local,
+    Remote(Option<String>),
+}
+
+impl ClipboardOwner {
+    fn remote_offer(
+        has_formats: bool,
+        snapshot: impl FnOnce() -> Result<Option<String>, arboard::Error>,
+    ) -> Self {
+        if has_formats {
+            snapshot().map_or(Self::Local, Self::Remote)
+        } else {
+            Self::Local
+        }
+    }
+
+    fn retains_remote(&mut self, current: Option<&str>) -> bool {
+        if matches!(self, Self::Remote(snapshot) if snapshot.as_deref() == current) {
+            return true;
+        }
+        *self = Self::Local;
+        false
+    }
+
+    fn mirror(&mut self, current: Option<&str>, remote: &str) -> bool {
+        if !self.retains_remote(current) {
+            return false;
+        }
+        *self = Self::Remote(normalize_clipboard_text(remote));
+        true
+    }
+
+    fn paste(&mut self, text: &str, modifiers: PasteModifiers) -> Command {
+        if self.retains_remote(Some(text)) {
+            Command::PasteRemote(modifiers)
+        } else {
+            Command::Paste(text.to_owned(), modifiers)
+        }
+    }
+}
+
+fn normalize_clipboard_text(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.replace("\r\n", "\n"))
+}
+
+fn local_clipboard_text() -> Result<Option<String>, arboard::Error> {
+    match arboard::Clipboard::new()?.get_text() {
+        Ok(text) => Ok(normalize_clipboard_text(&text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+impl RdpTabs {
+    pub fn open(
+        &mut self,
+        ctx: &egui::Context,
+        session: Session,
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) {
+        let size = Size::new(1024, 768);
+        let mut tab = Tab {
+            id: Uuid::new_v4(),
+            session,
+            connection: None,
+            certificate: None,
+            status: String::new(),
+            connected: false,
+            texture: None,
+            frame_size: None,
+            size,
+            requested: size,
+            layout: None,
+            reconnect: false,
+            keyboard: Keyboard::default(),
+            client_keyboard: None,
+            #[cfg(target_os = "linux")]
+            use_ime: false,
+            input_active: false,
+            clipboard: None,
+            clipboard_owner: ClipboardOwner::default(),
+        };
+        let client = self.client.get_or_insert_with(|| RdpClient::new(dir));
+        tab.start(ctx, client, vault);
+        self.active = Some(tab.id);
+        self.tabs.push(tab);
+    }
+
+    pub fn hide(&mut self) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) {
+            tab.release_input();
+        }
+        self.active = None;
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context) {
+        for tab in &mut self.tabs {
+            tab.poll(ctx);
+        }
+    }
+
+    pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
+        if self.tabs.is_empty() {
+            return false;
+        }
+        let mut close = None;
+        let mut select = None;
+        egui::ScrollArea::horizontal()
+            .id_salt("rdp-tabs")
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    for tab in &self.tabs {
+                        ui.push_id(tab.id, |ui| {
+                            if ui
+                                .selectable_label(
+                                    self.active == Some(tab.id),
+                                    format!("{} · RDP", tab.session.name),
+                                )
+                                .clicked()
+                            {
+                                select = Some(tab.id);
+                            }
+                            if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
+                                close = Some(tab.id);
+                            }
+                        });
+                    }
+                });
+            });
+        if let Some(id) = close {
+            self.tabs.retain(|tab| tab.id != id);
+            if self.active == Some(id) {
+                self.active = None;
+            }
+        }
+        if let Some(id) = select {
+            self.hide();
+            self.active = Some(id);
+        }
+        select.is_some()
+    }
+
+    pub fn workspace(
+        &mut self,
+        ui: &mut egui::Ui,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        blocked: bool,
+    ) -> bool {
+        let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.certificate.is_some());
+        let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) else {
+            return false;
+        };
+        let Some(client) = self.client.as_ref() else {
+            return false;
+        };
+        ui.push_id(tab.id, |ui| {
+            tab.show(ui, client, entries, vault, allow_input);
+            if allow_input {
+                tab.mirror_clipboard(ui.ctx());
+            }
+        });
+        true
+    }
+
+    pub fn prompt(&mut self, ctx: &egui::Context) -> bool {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.certificate.is_some()) else {
+            return false;
+        };
+        let cert = tab.certificate.as_ref().unwrap();
+        let choice = egui::Modal::new(egui::Id::new(("rdp-certificate", tab.id))).show(ctx, |ui| {
+            ui.heading("Certificado RDP desconhecido");
+            ui.label(&cert.endpoint);
+            ui.label("Compare o fingerprint SHA-256 com uma fonte confiável:");
+            ui.monospace(&cert.fingerprint);
+            ui.horizontal(|ui| {
+                if ui.button("Aceitar uma vez").clicked() {
+                    Some(Some(Trust::Once))
+                } else if ui.button("Aceitar sempre").clicked() {
+                    Some(Some(Trust::Always))
+                } else if ui.button("Cancelar").clicked() {
+                    Some(None)
+                } else {
+                    None
+                }
+            })
+            .inner
+        });
+        let dismissed = choice.should_close();
+        if let Some(decision) = choice.inner.or(dismissed.then_some(None))
+            && let Some(cert) = tab.certificate.take()
+            && let Some(trust) = decision
+        {
+            let _ = cert.reply.send(trust);
+        }
+        true
+    }
+}
+
+fn settings(session: &Session) -> &RdpSettings {
+    let SessionTarget::Rdp(settings) = &session.target else {
+        unreachable!("RDP tab")
+    };
+    settings
+}
+
+fn password(session: &Session, vault: Option<&Vault>) -> Result<Zeroizing<String>, String> {
+    let id = session
+        .credential_id
+        .ok_or("Salve uma senha no cofre para esta sessão RDP.")?;
+    let vault = vault
+        .filter(|vault| vault.is_unlocked())
+        .ok_or("Desbloqueie o cofre para usar a senha da sessão RDP.")?;
+    let password = vault
+        .get_password(id)
+        .map_err(|error| error.to_string())?
+        .ok_or("A senha da sessão RDP não foi encontrada no cofre.")?;
+    Ok(Zeroizing::new(password.to_owned()))
+}
+
+impl Tab {
+    fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
+        match sessions::locate(entries, self.session.id, None) {
+            Some((_, Entry::Session(session)))
+                if matches!(session.target, SessionTarget::Rdp(_)) =>
+            {
+                self.session = session.clone();
+                Ok(())
+            }
+            _ => Err("A sessão RDP não está mais disponível.".into()),
+        }
+    }
+
+    fn start(&mut self, ctx: &egui::Context, client: &RdpClient, vault: Option<&Vault>) {
+        self.connection = None;
+        self.certificate = None;
+        self.texture = None;
+        self.frame_size = None;
+        self.connected = false;
+        self.reconnect = false;
+        self.clipboard = None;
+        self.clipboard_owner = ClipboardOwner::Local;
+        self.keyboard.reset();
+        self.client_keyboard = Some(ClientKeyboard::detect());
+        self.input_active = false;
+        self.requested = self.size;
+        self.status = "Conectando…".into();
+        let ctx = ctx.clone();
+        match password(&self.session, vault).and_then(|password| {
+            client
+                .connect(
+                    settings(&self.session).clone(),
+                    password,
+                    self.size,
+                    self.client_keyboard.as_ref().unwrap().layout,
+                    move || ctx.request_repaint(),
+                )
+                .map_err(|_| "Não foi possível iniciar a sessão RDP.".into())
+        }) {
+            Ok(connection) => self.connection = Some(connection),
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        let Some(connection) = &mut self.connection else {
+            return;
+        };
+        let mut closed = false;
+        while let Ok(event) = connection.events.try_recv() {
+            match event {
+                Event::Certificate {
+                    endpoint,
+                    fingerprint,
+                    reply,
+                } => {
+                    self.certificate = Some(Certificate {
+                        endpoint,
+                        fingerprint,
+                        reply,
+                    });
+                    self.status = "Aguardando confirmação do certificado…".into();
+                }
+                Event::Connected => {
+                    self.connected = true;
+                    self.status = "Conectado".into();
+                }
+                Event::ResizeUnsupported => self.reconnect = true,
+                Event::ClipboardOffered { has_formats } => {
+                    self.clipboard = None;
+                    self.clipboard_owner =
+                        ClipboardOwner::remote_offer(has_formats, local_clipboard_text);
+                }
+                Event::Clipboard(text) => self.clipboard = Some(text),
+                Event::ClipboardUnavailable(reason) => self.status = reason.into(),
+                Event::Closed(status) => {
+                    self.status = status;
+                    closed = true;
+                }
+            }
+        }
+        if closed {
+            self.connection = None;
+            self.connected = false;
+            self.certificate = None;
+            self.reconnect = false;
+            self.texture = None;
+            self.frame_size = None;
+        } else if connection.frames.has_changed().unwrap_or(false)
+            && let Some(frame) = connection.frames.borrow_and_update().as_ref()
+        {
+            let image = egui::ColorImage::from_rgba_unmultiplied(
+                [usize::from(frame.width), usize::from(frame.height)],
+                &frame.rgba,
+            );
+            self.frame_size = Some(Size {
+                width: frame.width,
+                height: frame.height,
+            });
+            if let Some(texture) = &mut self.texture {
+                texture.set(image, egui::TextureOptions::LINEAR);
+            } else {
+                self.texture = Some(ctx.load_texture(
+                    format!("rdp-{}", self.id),
+                    image,
+                    egui::TextureOptions::LINEAR,
+                ));
+            }
+        }
+    }
+
+    fn send(&mut self, command: Command) {
+        if let Some(connection) = &self.connection
+            && !connection.send(command)
+        {
+            self.connection = None;
+            self.connected = false;
+            self.status = "A fila de entrada RDP foi interrompida. Reconecte a sessão.".into();
+        }
+    }
+
+    fn release_input(&mut self) {
+        if self.input_active {
+            self.send(Command::ReleaseInput);
+            self.keyboard.reset();
+            self.input_active = false;
+        }
+    }
+
+    fn mirror_clipboard(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.clipboard.take()
+            && let Ok(current) = local_clipboard_text()
+            && self.clipboard_owner.mirror(current.as_deref(), &text)
+        {
+            ctx.copy_text(text);
+        }
+    }
+
+    fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: &RdpClient,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        allow_input: bool,
+    ) {
+        let mut fallback = false;
+        let mut restart = false;
+        let mut share_clipboard = false;
+        let mut toolbar_key_activation = false;
+        #[cfg(target_os = "linux")]
+        let mut focus_canvas = false;
+        #[cfg(not(target_os = "linux"))]
+        let focus_canvas = false;
+        ui.horizontal(|ui| {
+            ui.label(&self.status);
+            restart = self.connection.is_none() && ui.button("Reconectar").clicked();
+            fallback = ui.button("Abrir no cliente do sistema").clicked();
+            if self.connected && allow_input {
+                let share = ui.button("Enviar área de transferência");
+                share_clipboard = share.clicked();
+                toolbar_key_activation = share_clipboard && activated_without_pointer(&share);
+                #[cfg(target_os = "linux")]
+                {
+                    let ime = ui.checkbox(&mut self.use_ime, "IME local");
+                    focus_canvas = ime.changed();
+                    toolbar_key_activation |= focus_canvas && activated_without_pointer(&ime);
+                }
+            }
+        });
+        if fallback && let Err(error) = regulus_rdp::launch_system_client(settings(&self.session)) {
+            self.status = error.to_string();
+        }
+        if share_clipboard {
+            match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
+                Ok(text) => {
+                    self.clipboard = None;
+                    self.clipboard_owner = ClipboardOwner::Local;
+                    self.send(Command::Clipboard(text));
+                }
+                Err(_) => {
+                    self.status = "Não foi possível ler texto da área de transferência.".into()
+                }
+            }
+        }
+        let space = ui.available_size();
+        if space.x < 1.0 || space.y < 1.0 {
+            self.release_input();
+            return;
+        }
+        let pixels = space * ui.ctx().pixels_per_point();
+        let size = Size::new(pixels.x.round() as u16, pixels.y.round() as u16);
+        if self.layout.is_none_or(|(previous, _)| previous != size) {
+            self.layout = Some((size, Instant::now()));
+        }
+        if let Some((size, since)) = self.layout {
+            let debounce = Duration::from_millis(300);
+            if since.elapsed() >= debounce {
+                self.size = size;
+                if self.connected && self.requested != size && !self.reconnect {
+                    self.send(Command::Resize(size));
+                    self.requested = size;
+                }
+            } else if self.connected && self.requested != size {
+                ui.ctx()
+                    .request_repaint_after(debounce.saturating_sub(since.elapsed()));
+            }
+        }
+        if restart || (self.reconnect && self.size == size && allow_input) {
+            if let Err(error) = self.refresh_session(entries) {
+                self.reconnect = false;
+                self.status = error;
+            } else if !self.reconnect || vault.is_some_and(Vault::is_unlocked) {
+                self.size = size;
+                self.start(ui.ctx(), client, vault);
+            } else {
+                self.status = "Desbloqueie o cofre para reconectar na nova resolução.".into();
+            }
+        }
+        let (Some(texture), Some(remote)) = (&self.texture, self.frame_size) else {
+            return;
+        };
+        let (canvas, response) = ui.allocate_exact_size(space, egui::Sense::click_and_drag());
+        let fit = (canvas.width() / f32::from(remote.width))
+            .min(canvas.height() / f32::from(remote.height));
+        let rect = egui::Rect::from_center_size(
+            canvas.center(),
+            egui::vec2(f32::from(remote.width), f32::from(remote.height)) * fit,
+        );
+        ui.painter().image(
+            texture.id(),
+            rect,
+            egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
+            egui::Color32::WHITE,
+        );
+        if allow_input && (response.is_pointer_button_down_on() || focus_canvas || share_clipboard)
+        {
+            response.request_focus();
+        }
+        let focused = allow_input
+            && self.connected
+            && response.has_focus()
+            && ui.input(|state| state.focused);
+        if !focused {
+            self.release_input();
+            return;
+        }
+        self.input_active = true;
+        if let Some(locks) = self
+            .client_keyboard
+            .as_ref()
+            .and_then(ClientKeyboard::locks)
+            && self.keyboard.changed_locks(locks)
+        {
+            self.send(Command::SynchronizeKeyboard(locks));
+        }
+        ui.memory_mut(|memory| {
+            memory.set_focus_lock_filter(
+                response.id,
+                egui::EventFilter {
+                    tab: true,
+                    horizontal_arrows: true,
+                    vertical_arrows: true,
+                    escape: true,
+                },
+            );
+        });
+        #[cfg(target_os = "linux")]
+        let use_ime = self.use_ime;
+        #[cfg(not(target_os = "linux"))]
+        let use_ime = true;
+        if use_ime {
+            ui.ctx().output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    rect,
+                    cursor_rect: rect,
+                });
+            });
+        }
+        let (mut events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        if toolbar_key_activation {
+            remove_toolbar_keys(&mut events);
+        }
+        let read_right_alt = self.keyboard.right_alt_down()
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                )
+            });
+        let right_alt = read_right_alt
+            && self
+                .client_keyboard
+                .as_ref()
+                .is_some_and(ClientKeyboard::right_alt);
+        let has_paste_event = events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Paste(_)));
+        let mut operations = Vec::new();
+        for (index, event) in events.iter().enumerate() {
+            let following = &events[index + 1..];
+            if !has_paste_event
+                && matches!(self.clipboard_owner, ClipboardOwner::Remote(_))
+                && let Some((physical, modifiers)) = empty_clipboard_paste(event)
+                && !self.keyboard.is_pressed(physical)
+                && matches!(local_clipboard_text(), Ok(None))
+                && self.clipboard_owner.retains_remote(None)
+            {
+                if !operations.is_empty() {
+                    self.send(Command::Input(std::mem::take(&mut operations)));
+                }
+                self.send(Command::PasteRemote(PasteModifiers {
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    right_alt: modifiers.alt && right_alt,
+                }));
+                continue;
+            }
+            match event {
+                egui::Event::Paste(text) => {
+                    if !operations.is_empty() {
+                        self.send(Command::Input(std::mem::take(&mut operations)));
+                    }
+                    let modifiers = clipboard_modifiers(
+                        egui::Key::V,
+                        cfg!(windows).then_some(egui::Key::Insert),
+                        following,
+                        modifiers,
+                    );
+                    let command = self.clipboard_owner.paste(
+                        text,
+                        PasteModifiers {
+                            shift: modifiers.shift,
+                            alt: modifiers.alt,
+                            right_alt: modifiers.alt && right_alt,
+                        },
+                    );
+                    self.send(command);
+                }
+                egui::Event::Copy | egui::Event::Cut => {
+                    let cut = matches!(event, egui::Event::Cut);
+                    let key = if cut { egui::Key::X } else { egui::Key::C };
+                    let alias = if cut {
+                        egui::Key::Delete
+                    } else {
+                        egui::Key::Insert
+                    };
+                    let modifiers = clipboard_modifiers(
+                        key,
+                        cfg!(windows).then_some(alias),
+                        following,
+                        modifiers,
+                    );
+                    self.keyboard
+                        .copy_or_cut(cut, modifiers, right_alt, &mut operations);
+                }
+                egui::Event::PointerMoved(pos) if rect.contains(*pos) || response.dragged() => {
+                    operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
+                }
+                egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers,
+                } if !pressed || rect.contains(*pos) => {
+                    let button = match button {
+                        egui::PointerButton::Primary => MouseButton::Left,
+                        egui::PointerButton::Secondary => MouseButton::Right,
+                        egui::PointerButton::Middle => MouseButton::Middle,
+                        egui::PointerButton::Extra1 => MouseButton::X1,
+                        egui::PointerButton::Extra2 => MouseButton::X2,
+                    };
+                    self.keyboard.pointer_button(
+                        pointer(rect, remote, *pos),
+                        button,
+                        *pressed,
+                        *modifiers,
+                        &mut operations,
+                    );
+                }
+                egui::Event::MouseWheel { unit, delta, .. } if response.hovered() => {
+                    let factor = match unit {
+                        egui::MouseWheelUnit::Point => 3.0,
+                        _ => 120.0,
+                    };
+                    for (is_vertical, delta) in [(true, delta.y), (false, -delta.x)] {
+                        let rotation_units = (delta * factor).round().clamp(-255.0, 255.0) as i16;
+                        if rotation_units != 0 {
+                            operations.push(Operation::WheelRotations(WheelRotations {
+                                is_vertical,
+                                rotation_units,
+                            }));
+                        }
+                    }
+                }
+                event => operations.extend(self.keyboard.key(event, following.first(), right_alt)),
+            }
+        }
+        operations.extend(self.keyboard.release_modifiers(modifiers, right_alt));
+        if !operations.is_empty() {
+            self.send(Command::Input(operations));
+        }
+    }
+}
+
+fn empty_clipboard_paste(event: &egui::Event) -> Option<(egui::Key, egui::Modifiers)> {
+    // egui emits only the release when a paste chord has no local text.
+    let egui::Event::Key {
+        key,
+        physical_key,
+        modifiers,
+        pressed: false,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let modifiers = match key {
+        egui::Key::V if modifiers.ctrl => *modifiers,
+        egui::Key::Insert if cfg!(windows) && modifiers.shift => egui::Modifiers::CTRL,
+        _ => return None,
+    };
+    Some((physical_key.unwrap_or(*key), modifiers))
+}
+
+fn clipboard_modifiers(
+    key: egui::Key,
+    alias: Option<egui::Key>,
+    following: &[egui::Event],
+    frame: egui::Modifiers,
+) -> egui::Modifiers {
+    // egui drops the modifier snapshot on clipboard events, but not on the key release.
+    let (letter, modifiers) = following
+        .iter()
+        .take_while(|event| {
+            !matches!(
+                event,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+            )
+        })
+        .find_map(|event| match event {
+            egui::Event::Key {
+                key: released,
+                pressed: false,
+                modifiers,
+                ..
+            } if *released == key || Some(*released) == alias => {
+                Some((*released == key, *modifiers))
+            }
+            _ => None,
+        })
+        .unwrap_or((true, frame));
+    if letter && modifiers.ctrl {
+        modifiers
+    } else {
+        egui::Modifiers::CTRL
+    }
+}
+
+fn activated_without_pointer(response: &egui::Response) -> bool {
+    response.has_focus() && !response.clicked_by(egui::PointerButton::Primary)
+}
+
+fn remove_toolbar_keys(events: &mut Vec<egui::Event>) {
+    let mut paired_space = false;
+    events.retain(|event| {
+        let drop_space = std::mem::take(&mut paired_space)
+            && matches!(event, egui::Event::Text(text) if text == " ");
+        if let egui::Event::Key {
+            key: key @ (egui::Key::Enter | egui::Key::Space),
+            pressed,
+            ..
+        } = event
+        {
+            paired_space = *key == egui::Key::Space && *pressed;
+            return false;
+        }
+        !drop_space
+    });
+}
+
+fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
+    MousePosition {
+        x: (((pos.x - rect.left()) / rect.width()) * f32::from(size.width))
+            .clamp(0.0, f32::from(size.width - 1)) as u16,
+        y: (((pos.y - rect.top()) / rect.height()) * f32::from(size.height))
+            .clamp(0.0, f32::from(size.height - 1)) as u16,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn empty_remote_format_list_leaves_paste_on_the_local_offer_path() {
+        let modifiers = PasteModifiers::default();
+        let mut owner =
+            ClipboardOwner::remote_offer(false, || panic!("no snapshot for an empty list"));
+        assert!(matches!(
+            owner.paste("local text", modifiers),
+            Command::Paste(text, sent) if text == "local text" && sent == modifiers
+        ));
+    }
+
+    #[test]
+    fn remote_text_and_images_own_paste_until_local_text_changes() {
+        let modifiers = PasteModifiers {
+            shift: true,
+            ..PasteModifiers::default()
+        };
+        let mut owner = ClipboardOwner::Remote(Some("previous local text".into()));
+        assert!(owner.mirror(Some("previous local text"), "remote\r\ntext"));
+        assert!(
+            matches!(owner.paste("remote\ntext", modifiers), Command::PasteRemote(sent) if sent == modifiers)
+        );
+
+        let mut owner = ClipboardOwner::Remote(Some("remote\ntext".into()));
+        assert!(
+            matches!(owner.paste("remote\ntext", modifiers), Command::PasteRemote(sent) if sent == modifiers)
+        );
+        assert!(
+            matches!(owner.paste("new local text", modifiers), Command::Paste(text, sent) if text == "new local text" && sent == modifiers)
+        );
+        assert!(matches!(
+            owner.paste("remote\ntext", modifiers),
+            Command::Paste(..)
+        ));
+
+        let mut owner = ClipboardOwner::Remote(None);
+        assert!(owner.retains_remote(None));
+        assert!(!owner.mirror(Some("local copy before mirror"), "remote text"));
+    }
+
+    #[test]
+    fn empty_local_clipboard_can_route_remote_paste_on_key_release() {
+        let chord = egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: Some(egui::Key::Period),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        };
+        assert_eq!(
+            empty_clipboard_paste(&chord),
+            Some((
+                egui::Key::Period,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+            ))
+        );
+    }
+
+    #[test]
+    fn clipboard_event_can_recover_shift_from_same_frame_key_release() {
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let release = egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::C),
+            pressed: false,
+            repeat: false,
+            modifiers,
+        };
+        assert_eq!(
+            clipboard_modifiers(egui::Key::C, None, &[release], egui::Modifiers::NONE),
+            modifiers
+        );
+        assert_eq!(
+            clipboard_modifiers(egui::Key::C, None, &[], modifiers),
+            modifiers
+        );
+    }
+
+    #[test]
+    fn letter_clipboard_chords_keep_alt_and_shift() {
+        use egui::{Key, Modifiers};
+
+        for (key, alias, held) in [
+            (Key::V, Key::Insert, Modifiers::CTRL | Modifiers::ALT),
+            (
+                Key::C,
+                Key::Insert,
+                Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
+            ),
+            (
+                Key::X,
+                Key::Delete,
+                Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
+            ),
+        ] {
+            let release = egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: held,
+            };
+            assert_eq!(clipboard_modifiers(key, Some(alias), &[], held), held);
+            assert_eq!(
+                clipboard_modifiers(key, Some(alias), &[release], Modifiers::NONE),
+                held
+            );
+        }
+    }
+
+    #[test]
+    fn windows_clipboard_aliases_use_plain_ctrl_shortcuts() {
+        use egui::{Key, Modifiers};
+
+        for (key, alias, modifiers) in [
+            (Key::V, Key::Insert, Modifiers::SHIFT),
+            (Key::X, Key::Delete, Modifiers::SHIFT),
+            (Key::C, Key::Insert, Modifiers::CTRL),
+        ] {
+            assert_eq!(
+                clipboard_modifiers(key, Some(alias), &[], modifiers),
+                Modifiers::CTRL
+            );
+            let held = Modifiers::CTRL | Modifiers::SHIFT;
+            let release = egui::Event::Key {
+                key: alias,
+                physical_key: Some(alias),
+                pressed: false,
+                repeat: false,
+                modifiers: held,
+            };
+            assert_eq!(
+                clipboard_modifiers(key, Some(alias), &[release], held),
+                Modifiers::CTRL
+            );
+            assert_eq!(clipboard_modifiers(key, Some(alias), &[], held), held);
+        }
+    }
+
+    #[test]
+    fn toolbar_activation_drops_enter_and_space_but_not_unpaired_input() {
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = egui::Event::Text(" ".into());
+        let mut events = vec![
+            key(egui::Key::Enter, true),
+            key(egui::Key::Space, true),
+            text.clone(),
+            key(egui::Key::Space, false),
+            key(egui::Key::A, true),
+            text.clone(),
+        ];
+        remove_toolbar_keys(&mut events);
+        assert_eq!(events, vec![key(egui::Key::A, true), text]);
+    }
+
+    #[test]
+    fn reconnect_refreshes_the_saved_session_and_rejects_deleted_sessions() {
+        let mut saved = Session {
+            id: Uuid::new_v4(),
+            name: "RDP".into(),
+            credential_id: Some(Uuid::new_v4()),
+            target: SessionTarget::Rdp(RdpSettings {
+                connection: ConnectionSettings {
+                    host: "old.example".into(),
+                    port: 3389,
+                    username: Some("old".into()),
+                },
+                domain: None,
+            }),
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = RdpTabs::default();
+        tabs.open(&egui::Context::default(), saved.clone(), None, dir.path());
+        saved.credential_id = Some(Uuid::new_v4());
+        let SessionTarget::Rdp(settings) = &mut saved.target else {
+            unreachable!()
+        };
+        settings.connection.host = "new.example".into();
+        settings.connection.username = Some("new".into());
+        let tab = &mut tabs.tabs[0];
+        tab.refresh_session(&[Entry::Session(saved.clone())])
+            .unwrap();
+        assert_eq!(tab.session, saved);
+        assert!(tab.refresh_session(&[]).is_err());
+    }
+}

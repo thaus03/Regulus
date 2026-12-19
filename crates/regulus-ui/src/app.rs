@@ -10,6 +10,7 @@ use regulus_vault::Vault;
 use crate::{
     editor::SessionEditor,
     instance::Activation,
+    rdp_tabs::RdpTabs,
     sessions::{self, TreeAction},
     ssh_tabs::SshTabs,
     vault_dialog::VaultDialog,
@@ -28,6 +29,7 @@ pub struct RegulusApp {
     search: String,
     activation: Option<Activation>,
     ssh: SshTabs,
+    rdp: RdpTabs,
 }
 
 enum Dialog {
@@ -341,11 +343,20 @@ impl RegulusApp {
 
     fn connect(&mut self, ctx: &egui::Context, id: Uuid) {
         if let Some((_, Entry::Session(session))) = sessions::locate(&self.config.entries, id, None)
-            && matches!(session.target, SessionTarget::Ssh(_))
             && let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
         {
-            self.ssh
-                .open(ctx, session.clone(), self.vault.as_ref(), dir);
+            match session.target {
+                SessionTarget::Ssh(_) => {
+                    self.rdp.hide();
+                    self.ssh
+                        .open(ctx, session.clone(), self.vault.as_ref(), dir);
+                }
+                SessionTarget::Rdp(_) => {
+                    self.ssh.hide();
+                    self.rdp
+                        .open(ctx, session.clone(), self.vault.as_ref(), dir);
+                }
+            }
         }
     }
 
@@ -379,10 +390,23 @@ impl RegulusApp {
                 });
             }
         });
-        self.ssh.tabs(ui);
+        if self.ssh.tabs(ui) {
+            self.rdp.hide();
+        }
+        if self.rdp.tabs(ui) {
+            self.ssh.hide();
+        }
         ui.separator();
         if let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
+        }
+        if self.rdp.workspace(
+            ui,
+            &self.config.entries,
+            self.vault.as_ref(),
+            self.dialog.is_some() || self.vault_dialog.is_some(),
+        ) {
+            return;
         }
         if self.ssh.workspace(
             ui,
@@ -400,13 +424,14 @@ impl RegulusApp {
             let connection = session.target.connection();
             ui.heading(&session.name);
             ui.label(format!("{}:{}", connection.host, connection.port));
-            if ui
-                .add_enabled(
-                    matches!(session.target, SessionTarget::Ssh(_)),
-                    egui::Button::new("Conectar"),
-                )
-                .clicked()
+            let connect = ui.button("Conectar").clicked();
+            if let SessionTarget::Rdp(settings) = &session.target
+                && ui.button("Abrir no cliente do sistema").clicked()
+                && let Err(error) = regulus_rdp::launch_system_client(settings)
             {
+                self.error = Some(error.to_string());
+            }
+            if connect {
                 self.connect(ui.ctx(), session.id);
             }
         } else {
@@ -421,6 +446,7 @@ impl eframe::App for RegulusApp {
             activation.update(ctx);
         }
         self.ssh.poll(ctx);
+        self.rdp.poll(ctx);
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 
@@ -433,7 +459,7 @@ impl eframe::App for RegulusApp {
         } else {
             self.show_dialog(ctx);
         }
-        if self.vault_dialog.is_none() && self.dialog.is_none() {
+        if self.vault_dialog.is_none() && self.dialog.is_none() && !self.rdp.prompt(ctx) {
             self.ssh.prompt(ctx);
         }
     }

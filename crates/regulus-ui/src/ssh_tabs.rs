@@ -273,8 +273,13 @@ impl SshTabs {
         }
     }
 
-    pub fn tabs(&mut self, ui: &mut egui::Ui) {
+    pub fn hide(&mut self) {
+        self.active = None;
+    }
+
+    pub fn tabs(&mut self, ui: &mut egui::Ui) -> bool {
         let mut close = None;
+        let mut selected = false;
         egui::ScrollArea::horizontal()
             .id_salt("ssh-tabs")
             .show(ui, |ui| {
@@ -284,6 +289,7 @@ impl SshTabs {
                         .clicked()
                     {
                         self.active = None;
+                        selected = true;
                     }
                     for tab in &self.tabs {
                         ui.push_id(tab.id, |ui| {
@@ -294,6 +300,7 @@ impl SshTabs {
                             {
                                 self.active = Some(tab.id);
                                 self.focus = true;
+                                selected = true;
                             }
                             if ui.small_button("×").on_hover_text("Fechar aba").clicked() {
                                 close = Some(tab.id);
@@ -315,6 +322,7 @@ impl SshTabs {
                 self.focus = true;
             }
         }
+        selected
     }
 
     pub fn workspace(
