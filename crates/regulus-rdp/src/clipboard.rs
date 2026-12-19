@@ -18,6 +18,7 @@ pub(crate) const ACK_TIMEOUT: &str = "O servidor RDP não confirmou a área de t
 #[derive(Default)]
 pub(crate) struct LocalClipboard {
     pub text: Option<String>,
+    remote_text: Option<String>,
     outstanding: usize,
     accepted: bool,
     pub pending_paste: Option<PendingPaste>,
@@ -30,6 +31,19 @@ pub(crate) struct PendingPaste {
 }
 
 impl LocalClipboard {
+    pub fn received(&mut self, text: &str) {
+        // egui normalizes CRLF before emitting a paste event.
+        self.remote_text = Some(text.replace("\r\n", "\n"));
+    }
+
+    pub fn can_paste_without_offer(&mut self, text: &str) -> bool {
+        if self.remote_text.as_deref() == Some(text) {
+            return true;
+        }
+        self.remote_text = None;
+        self.already_accepted(text)
+    }
+
     pub fn already_accepted(&self, text: &str) -> bool {
         self.accepted && self.text.as_deref() == Some(text)
     }
@@ -47,6 +61,7 @@ impl LocalClipboard {
     pub fn advertised(&mut self, text: Option<String>, paste: Option<PendingPaste>) {
         self.outstanding += 1;
         self.accepted = false;
+        self.remote_text = None;
         self.text = text;
         self.pending_paste = paste;
     }
@@ -87,6 +102,25 @@ mod tests {
         assert!(unavailable_reason(false, "local text").is_some());
         assert!(unavailable_reason(true, &"a".repeat((LIMIT - 32) / 2 + 1)).is_some());
         assert!(unavailable_reason(true, "local text").is_none());
+    }
+
+    #[test]
+    fn mirrored_remote_text_bypasses_advertisement_until_local_change() {
+        let mut local = LocalClipboard::default();
+        assert!(!local.can_paste_without_offer("remote\ntext"));
+
+        local.remote_offer();
+        local.received("remote\r\ntext");
+        assert!(local.can_paste_without_offer("remote\ntext"));
+        assert!(local.can_paste_without_offer("remote\ntext"));
+        assert!(!local.can_paste_without_offer("different local text"));
+        assert!(!local.can_paste_without_offer("remote\ntext"));
+
+        local.received("remote\r\ntext");
+        local.advertised(Some("remote\ntext".into()), None);
+        assert!(!local.can_paste_without_offer("remote\ntext"));
+        local.acknowledge(true);
+        assert!(local.can_paste_without_offer("remote\ntext"));
     }
 
     #[test]

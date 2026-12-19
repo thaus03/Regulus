@@ -479,7 +479,12 @@ async fn run(
                         })),
                         _ => unreachable!(),
                     };
-                    if clipboard.already_accepted(&text) {
+                    let skip_offer = if paste.is_some() {
+                        clipboard.can_paste_without_offer(&text)
+                    } else {
+                        clipboard.already_accepted(&text)
+                    };
+                    if skip_offer {
                         if let Some(paste) = paste {
                             paste_keys(&mut stage, &mut image, &mut input, paste.modifiers)?
                         } else {
@@ -798,6 +803,7 @@ async fn drain_clipboard(
                 channel.submit_file_contents(FileContentsResponse::new_error(stream_id))
             }
             ClipboardAction::Receive(text) => {
+                local.received(&text);
                 notify(events, wake, Event::Clipboard(text));
                 continue;
             }
