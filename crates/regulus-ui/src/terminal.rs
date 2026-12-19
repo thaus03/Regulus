@@ -42,6 +42,7 @@ impl EventListener for Listener {
 
 pub struct Terminal {
     pub size: Size,
+    pub has_focus: bool,
     term: Term<Listener>,
     parser: Processor,
     replies: mpsc::Receiver<Event>,
@@ -54,6 +55,7 @@ impl Default for Terminal {
         let (sender, replies) = mpsc::channel();
         Self {
             size,
+            has_focus: false,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
             parser: Processor::new(),
@@ -156,7 +158,8 @@ impl Terminal {
         }
 
         let mut output = Vec::new();
-        if response.has_focus() {
+        self.has_focus = response.has_focus();
+        if self.has_focus {
             if enabled {
                 ui.memory_mut(|memory| {
                     memory.set_focus_lock_filter(

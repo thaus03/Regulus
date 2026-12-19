@@ -22,6 +22,8 @@ cargo run --locked --bin regulus
 
 ## Sessões e credenciais
 
+No menu **Aparência**, escolha **Sistema**, **Claro** ou **Escuro**. A preferência é salva separadamente das sessões e do cofre. O menu **Atalhos** lista os comandos locais: **Ctrl+Shift+F** busca sessões, **Ctrl+Shift+N** cria uma sessão e **Ctrl+Shift+→** seleciona a próxima aba. Esses atalhos não interceptam a entrada de uma sessão remota em foco nem funcionam com um diálogo modal aberto.
+
 Use **Novo** no painel lateral ou o menu de contexto de uma pasta. Ao abrir o Regulus, crie ou desbloqueie o cofre com sua senha mestra. É possível adiar e editar sessões sem alterar credenciais. No editor, deixar a senha em branco mantém a credencial já salva.
 
 O Regulus abre apenas uma instância por diretório de configuração. Uma segunda abertura tenta trazer a janela existente para a frente. É possível abrir várias abas SSH para a mesma sessão.

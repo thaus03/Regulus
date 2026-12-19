@@ -148,6 +148,25 @@ impl RdpTabs {
         self.active = None;
     }
 
+    pub fn tab_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.tabs.iter().map(|tab| tab.id)
+    }
+
+    pub fn active(&self) -> Option<Uuid> {
+        self.active
+    }
+
+    pub fn select(&mut self, id: Uuid) {
+        self.hide();
+        self.active = Some(id);
+    }
+
+    pub fn blocks_shortcuts(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| tab.certificate.is_some() || tab.input_active)
+    }
+
     pub fn poll(&mut self, ctx: &egui::Context) {
         for tab in &mut self.tabs {
             tab.poll(ctx);
@@ -189,8 +208,7 @@ impl RdpTabs {
             }
         }
         if let Some(id) = select {
-            self.hide();
-            self.active = Some(id);
+            self.select(id);
         }
         select.is_some()
     }
