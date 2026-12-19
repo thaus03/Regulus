@@ -533,6 +533,9 @@ impl RegulusApp {
             || self.ssh.blocks_shortcuts()
             || self.rdp.blocks_shortcuts()
             || ctx.memory(|memory| memory.top_modal_layer().is_some())
+            || ctx
+                .memory(|memory| memory.focused())
+                .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
     }
 
     fn next_tab(&mut self) {
@@ -625,6 +628,32 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn app_shortcuts_leave_word_selection_to_the_focused_text_edit() {
+        let mut app = RegulusApp::default();
+        let ctx = egui::Context::default();
+        app.search = "one two".into();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            app.show_sessions(ctx);
+            ctx.memory_mut(|memory| memory.request_focus(search_id()));
+            assert!(app.shortcuts_blocked(ctx));
+            let mut events = vec![egui::Event::Key {
+                key: egui::Key::ArrowRight,
+                physical_key: Some(egui::Key::ArrowRight),
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+            }];
+            assert_eq!(take_shortcut(&mut events, app.shortcuts_blocked(ctx)), None);
+            assert_eq!(events.len(), 1);
+            ctx.memory_mut(|memory| memory.surrender_focus(search_id()));
+            assert_eq!(
+                take_shortcut(&mut events, app.shortcuts_blocked(ctx)),
+                Some(Shortcut::NextTab)
+            );
+        });
+    }
 
     #[test]
     fn app_shortcuts_preserve_blocked_input_and_match_exactly() {
