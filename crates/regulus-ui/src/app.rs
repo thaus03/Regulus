@@ -122,6 +122,8 @@ impl RegulusApp {
         }
         app.theme_path = Some(theme_path);
         ctx.set_theme(app.theme);
+        #[cfg(target_os = "linux")]
+        crate::preferences::detect_system_theme(ctx.clone());
         app.vault = Some(Vault::new(dir.join("vault.bin")));
         app.vault_dialog = Some(VaultDialog::default());
         match Activation::watch(dir, ctx.clone()) {
