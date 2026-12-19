@@ -23,12 +23,14 @@ A confiança do servidor e as credenciais são compartilhadas; abas distintas
 mantêm filas e diretórios independentes. Fechar a aba ou perder o SSH
 interrompe as transferências e não retoma a fila em uma nova conexão.
 
-## Transferências exclusivamente por SFTP
+## SFTP por padrão; SCP opcional
 
-Por decisão de produto, o Regulus removeu o SCP legado e usa somente SFTP
-sobre SSH para operações de arquivos. O SCP legado depende da execução de um
-comando pelo shell remoto; o SFTP usa um subsistema SSH, sem executar comandos
-de shell para transferir arquivos. Servidores sem SFTP continuam acessíveis
-pelo terminal SSH, mas não pelo painel de transferências.
+Por decisão de produto, a compilação padrão inclui apenas SFTP para operações
+de arquivos. O SCP legado depende da execução de um comando pelo shell remoto;
+o SFTP usa um subsistema SSH, sem executar comandos de shell para transferir
+arquivos. Para compatibilidade, `cargo build --features scp` inclui o modo SCP
+explícito para transferir arquivos individuais. Não há fallback automático.
+Como o SCP legado não oferece criação exclusiva nem publicação atômica,
+um envio pode sobrescrever o destino ou deixar um arquivo parcial.
 
 Este adendo substitui a [ADR 004](004-sftp-scp.md).

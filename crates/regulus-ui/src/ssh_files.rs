@@ -1,7 +1,9 @@
 use std::{path::PathBuf, time::Duration};
 
 use eframe::egui;
-use regulus_ssh::files::{Client, Command, Directory, Error, Request, Response, remote_child};
+use regulus_ssh::files::{
+    Client, Command, Directory, Error, Protocol, Request, Response, remote_child,
+};
 use tokio::sync::oneshot::error::TryRecvError;
 
 const QUEUE_LIMIT: usize = 64;
@@ -47,11 +49,27 @@ enum TransferState {
 }
 
 enum Dialog {
-    Upload { local: String, remote: String },
-    Download { remote: String, local: String },
+    Upload {
+        local: String,
+        remote: String,
+        #[cfg(feature = "scp")]
+        protocol: Protocol,
+    },
+    Download {
+        remote: String,
+        local: String,
+        #[cfg(feature = "scp")]
+        protocol: Protocol,
+    },
     Folder(String),
-    Rename { path: String, name: String },
-    Delete { path: String, directory: bool },
+    Rename {
+        path: String,
+        name: String,
+    },
+    Delete {
+        path: String,
+        directory: bool,
+    },
 }
 
 impl FilePanel {
@@ -238,7 +256,11 @@ impl FilePanel {
         for (local, remote) in std::mem::take(&mut self.dropped) {
             self.queue(
                 format!("↑ {remote}"),
-                Command::Upload { local, remote },
+                Command::Upload {
+                    protocol: Protocol::Sftp,
+                    local,
+                    remote,
+                },
                 true,
             );
         }
@@ -303,12 +325,16 @@ impl FilePanel {
                 self.dialog = Some(Dialog::Upload {
                     local: String::new(),
                     remote: remote.clone(),
+                    #[cfg(feature = "scp")]
+                    protocol: Protocol::Sftp,
                 });
             }
             if ui.button("Baixar…").clicked() {
                 self.dialog = Some(Dialog::Download {
                     remote,
                     local: String::new(),
+                    #[cfg(feature = "scp")]
+                    protocol: Protocol::Sftp,
                 });
             }
         });
@@ -340,6 +366,8 @@ impl FilePanel {
                                         self.dialog = Some(Dialog::Download {
                                             remote: path.clone(),
                                             local: String::new(),
+                                            #[cfg(feature = "scp")]
+                                            protocol: Protocol::Sftp,
                                         });
                                         ui.close();
                                     }
@@ -385,6 +413,11 @@ impl FilePanel {
                         });
                     }
                 } else {
+                    #[cfg(feature = "scp")]
+                    ui.weak(
+                        "Sem listagem SFTP. SCP está disponível nos diálogos de transferência.",
+                    );
+                    #[cfg(not(feature = "scp"))]
                     ui.weak("Sem listagem SFTP.");
                 }
             });
@@ -468,23 +501,48 @@ impl FilePanel {
         let modal = egui::Modal::new(id.with("dialog")).show(ui.ctx(), |ui| {
             ui.set_width(380.0);
             let (command, label) = match &mut dialog {
-                Dialog::Upload { local, remote } => {
+                Dialog::Upload {
+                    local,
+                    remote,
+                    #[cfg(feature = "scp")]
+                    protocol,
+                } => {
                     ui.heading("Enviar arquivo");
                     path_field(ui, "Arquivo local", local);
                     path_field(ui, "Destino remoto (inclua o nome do arquivo)", remote);
+                    #[cfg(feature = "scp")]
+                    {
+                        protocol_choice(ui, protocol);
+                        if *protocol == Protocol::Scp {
+                            ui.label("SCP pode sobrescrever arquivos remotos e deixar arquivos parciais se interrompido.");
+                        }
+                    }
+                    #[cfg(not(feature = "scp"))]
+                    let protocol = &Protocol::Sftp;
                     let command =
                         (!local.is_empty() && remote_name(remote)).then(|| Command::Upload {
+                            protocol: *protocol,
                             local: PathBuf::from(&*local),
                             remote: remote.clone(),
                         });
                     (command, "Adicionar à fila")
                 }
-                Dialog::Download { remote, local } => {
+                Dialog::Download {
+                    remote,
+                    local,
+                    #[cfg(feature = "scp")]
+                    protocol,
+                } => {
                     ui.heading("Baixar arquivo");
                     path_field(ui, "Arquivo remoto", remote);
                     path_field(ui, "Destino local (inclua o nome do arquivo)", local);
+                    #[cfg(feature = "scp")]
+                    protocol_choice(ui, protocol);
+                    #[cfg(not(feature = "scp"))]
+                    let protocol = &Protocol::Sftp;
                     let command =
                         (!local.is_empty() && remote_name(remote)).then(|| Command::Download {
+                            protocol: *protocol,
                             remote: remote.clone(),
                             local: PathBuf::from(&*local),
                         });
@@ -541,8 +599,11 @@ impl FilePanel {
         let (cancel, command) = modal.inner;
         if let Some(command) = command {
             match &command {
-                Command::Upload { remote, .. } => {
-                    self.queue(format!("↑ {remote}"), command, true);
+                Command::Upload {
+                    protocol, remote, ..
+                } => {
+                    let refresh = *protocol == Protocol::Sftp;
+                    self.queue(format!("↑ {remote}"), command, refresh);
                 }
                 Command::Download { remote, .. } => {
                     self.queue(format!("↓ {remote}"), command, false)
@@ -560,6 +621,14 @@ fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     let label = ui.label(label);
     ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
         .labelled_by(label.id);
+}
+
+#[cfg(feature = "scp")]
+fn protocol_choice(ui: &mut egui::Ui, protocol: &mut Protocol) {
+    ui.horizontal_wrapped(|ui| {
+        ui.radio_value(protocol, Protocol::Sftp, "SFTP");
+        ui.radio_value(protocol, Protocol::Scp, "SCP (compatibilidade)");
+    });
 }
 
 fn remote_name(path: &str) -> bool {
@@ -588,7 +657,7 @@ mod tests {
         panel.confirm_dropped();
         assert!(matches!(
             &panel.queue[0].state,
-            TransferState::Queued(Command::Upload { remote, .. })
+            TransferState::Queued(Command::Upload { remote, protocol: Protocol::Sftp, .. })
                 if remote == "/first/file.txt"
         ));
         assert!(panel.dropped.is_empty());

@@ -1,3 +1,6 @@
+#[cfg(feature = "scp")]
+mod scp;
+
 use std::{
     io,
     path::{Path, PathBuf},
@@ -39,8 +42,18 @@ pub enum Error {
     Ssh(#[from] russh::Error),
     #[error("Falha no SFTP: {0}")]
     Sftp(#[from] russh_sftp::client::error::Error),
+    #[cfg(feature = "scp")]
+    #[error("Resposta SCP inválida ou transferência recusada.")]
+    Scp,
     #[error("{0} O arquivo remoto incompleto pode precisar de remoção manual: {1}")]
     PartialUpload(Box<Error>, String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Protocol {
+    Sftp,
+    #[cfg(feature = "scp")]
+    Scp,
 }
 
 pub struct Entry {
@@ -57,10 +70,24 @@ pub struct Directory {
 pub enum Command {
     List(String),
     MakeDir(String),
-    Rename { from: String, to: String },
-    Remove { path: String, directory: bool },
-    Upload { local: PathBuf, remote: String },
-    Download { remote: String, local: PathBuf },
+    Rename {
+        from: String,
+        to: String,
+    },
+    Remove {
+        path: String,
+        directory: bool,
+    },
+    Upload {
+        protocol: Protocol,
+        local: PathBuf,
+        remote: String,
+    },
+    Download {
+        protocol: Protocol,
+        remote: String,
+        local: PathBuf,
+    },
 }
 
 pub enum Response {
@@ -167,10 +194,23 @@ fn reset_stale_session(session: &mut Option<SftpSession>, result: &Result<Respon
     }
 }
 
-async fn open_channel(ssh: &client::Handle<Handler>) -> Result<Channel<client::Msg>> {
+enum ChannelRequest {
+    Sftp,
+    #[cfg(feature = "scp")]
+    Exec(String),
+}
+
+async fn open_channel(
+    ssh: &client::Handle<Handler>,
+    request: ChannelRequest,
+) -> Result<Channel<client::Msg>> {
     let mut channel = tokio::time::timeout(TIMEOUT, ssh.channel_open_session()).await??;
     let result = tokio::time::timeout(TIMEOUT, async {
-        channel.request_subsystem(true, "sftp").await?;
+        match request {
+            ChannelRequest::Sftp => channel.request_subsystem(true, "sftp").await?,
+            #[cfg(feature = "scp")]
+            ChannelRequest::Exec(command) => channel.exec(true, command).await?,
+        }
         while let Some(message) = channel.wait().await {
             match message {
                 ChannelMsg::Success => return Ok(()),
@@ -195,8 +235,39 @@ async fn execute(
     progress: &watch::Sender<Progress>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<Response> {
+    #[cfg(feature = "scp")]
+    let command = match command {
+        Command::Upload {
+            protocol: Protocol::Scp,
+            local,
+            remote,
+        } => {
+            tokio::select! {
+                biased;
+                _ = cancel => return Err(Error::Cancelled),
+                result = scp::upload(ssh, &local, &remote, progress) => result?,
+            }
+            return Ok(Response::Done);
+        }
+        Command::Download {
+            protocol: Protocol::Scp,
+            remote,
+            local,
+        } => {
+            tokio::select! {
+                biased;
+                _ = cancel => return Err(Error::Cancelled),
+                result = scp::download(ssh, &remote, &local, progress) => result?,
+            }
+            return Ok(Response::Done);
+        }
+        command => command,
+    };
+
     if sftp.is_none() {
-        *sftp = Some(SftpSession::new(open_channel(ssh).await?.into_stream()).await?);
+        *sftp = Some(
+            SftpSession::new(open_channel(ssh, ChannelRequest::Sftp).await?.into_stream()).await?,
+        );
     }
     let sftp = sftp.as_ref().unwrap();
     match command {
@@ -232,10 +303,10 @@ async fn execute(
             path,
             directory: false,
         } => sftp.remove_file(path).await?,
-        Command::Upload { local, remote } => {
+        Command::Upload { local, remote, .. } => {
             upload(sftp, &local, &remote, progress, cancel).await?;
         }
-        Command::Download { remote, local } => {
+        Command::Download { remote, local, .. } => {
             tokio::select! {
                 biased;
                 _ = cancel => return Err(Error::Cancelled),

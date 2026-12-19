@@ -48,7 +48,9 @@ O Regulus lê `~/.ssh/known_hosts` sem alterá-lo. Para um host novo, compare o 
 
 O painel **Arquivos** da aba SSH usa a mesma conexão autenticada do terminal. Dê duplo clique em uma pasta para navegar ou digite um caminho remoto e pressione Enter. Use o menu de cada item para renomear, baixar ou apagar (com confirmação); somente pastas vazias podem ser apagadas.
 
-Arraste arquivos do gerenciador de arquivos com o painel aberto e confirme o destino no painel, ou use **Enviar…** e **Baixar…** para indicar os caminhos. A fila mostra progresso e permite cancelar cada transferência. As transferências são exclusivamente por SFTP sobre SSH e só enviam ou baixam arquivos individuais, sem sobrescrever o destino. Servidores sem o subsistema SFTP não oferecem transferências pelo Regulus.
+Arraste arquivos do gerenciador de arquivos com o painel aberto e confirme o destino no painel, ou use **Enviar…** e **Baixar…** para indicar os caminhos. A fila mostra progresso e permite cancelar cada transferência. Por padrão, o Regulus usa apenas SFTP sobre SSH para transferir arquivos individuais, sem sobrescrever o destino.
+
+O SCP legado não é compilado por padrão porque depende da execução de comandos no shell remoto. Para compatibilidade com um servidor sem SFTP, compile com `cargo build --features scp` e selecione **SCP (compatibilidade)** no diálogo de transferência. Não há fallback automático. Um envio por SCP pode sobrescrever o destino ou deixar um arquivo parcial se for interrompido.
 
 ### Teste local com OpenSSH (Linux)
 
@@ -59,6 +61,8 @@ cargo test --locked -p regulus-ssh --test openssh -- --ignored
 ```
 
 O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta do loopback. Cobre shell e PTY, verificação de host, navegação, operações de arquivos e transferências por SFTP na mesma conexão. Não usa o serviço SSH do sistema nem altera as chaves do usuário.
+
+Acrescente `--features scp` antes de `-- --ignored` para cobrir também o SCP.
 
 ## Roadmap
 
