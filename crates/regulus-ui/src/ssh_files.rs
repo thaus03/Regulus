@@ -112,6 +112,7 @@ impl FilePanel {
 
     pub fn has_dialog(&self) -> bool {
         self.dialog.is_some()
+            || !self.dropped.is_empty()
             || self
                 .queue
                 .iter()
@@ -294,7 +295,7 @@ impl FilePanel {
         }
         let Some(client) = client else { return };
         let width = (ui.available_width() * 0.46).min(464.0);
-        if enabled && !self.has_dialog() && self.dropped.is_empty() {
+        if enabled && !self.has_dialog() {
             let dropped = ui.input(|input| {
                 input
                     .raw
@@ -330,7 +331,11 @@ impl FilePanel {
                 })
             });
         if enabled {
-            self.show_dialog(ui, id, client);
+            if self.dropped.is_empty() {
+                self.show_dialog(ui, id, client);
+            } else {
+                self.show_dropped(ui.ctx(), id);
+            }
         }
     }
 
@@ -429,24 +434,6 @@ impl FilePanel {
                 }
             });
         });
-        if let Some((_, remote)) = self.dropped.first() {
-            let directory = remote
-                .rsplit_once('/')
-                .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
-            ui.label(format!(
-                "Enviar {} arquivo(s) para {directory}?",
-                self.dropped.len()
-            ));
-            ui.horizontal_wrapped(|ui| {
-                if ui.button("Confirmar envio").clicked() {
-                    self.confirm_dropped();
-                    ui.ctx().request_repaint();
-                }
-                if ui.button("Descartar").clicked() {
-                    self.dropped.clear();
-                }
-            });
-        }
         let available = self.pending.is_none()
             && !self
                 .queue
@@ -713,6 +700,33 @@ impl FilePanel {
                     }
                 }
             });
+        }
+    }
+
+    fn show_dropped(&mut self, ctx: &egui::Context, id: egui::Id) {
+        let (_, remote) = &self.dropped[0];
+        let directory = remote
+            .rsplit_once('/')
+            .map_or("/", |(dir, _)| if dir.is_empty() { "/" } else { dir });
+        let modal = egui::Modal::new(id.with("dropped")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(404.0) - 24.0);
+            ui.heading("Enviar arquivos?");
+            ui.label(format!("{} arquivo(s)", self.dropped.len()));
+            ui.add(egui::Label::new(directory).truncate())
+                .on_hover_text(directory);
+            ui.horizontal_wrapped(|ui| {
+                (
+                    ui.button("Descartar").clicked(),
+                    ui.add(design::primary(ui, "Confirmar envio")).clicked(),
+                )
+            })
+            .inner
+        });
+        if modal.inner.1 {
+            self.confirm_dropped();
+            ctx.request_repaint();
+        } else if modal.inner.0 || modal.should_close() {
+            self.dropped.clear();
         }
     }
 
@@ -1106,8 +1120,7 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn last_transfer_can_be_cancelled_in_small_windows() {
+    fn test_connection() -> (regulus_ssh::SshClient, regulus_ssh::Connection) {
         use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
         use regulus_ssh::{KnownHosts, Size, SshClient};
 
@@ -1131,6 +1144,12 @@ mod tests {
             Size::default(),
             || {},
         );
+        (client, connection)
+    }
+
+    #[test]
+    fn last_transfer_can_be_cancelled_in_small_windows() {
+        let (_client, connection) = test_connection();
         for (width, height) in [
             (480.0, 320.0),
             (480.0, 440.0),
@@ -1221,6 +1240,100 @@ mod tests {
                 "last transfer was not reachable at {width}×{height}"
             );
         }
+    }
+
+    #[test]
+    fn dropping_files_while_scrolled_allows_confirmation_without_scrolling_back() {
+        let (_client, connection) = test_connection();
+        let mut panel = FilePanel {
+            directory: Some(Directory {
+                path: "/remote".into(),
+                entries: (0..50)
+                    .map(|index| regulus_ssh::files::Entry {
+                        name: format!("remote-{index}.txt"),
+                        kind: 0o100644_u32.into(),
+                        size: Some(50),
+                        modified: None,
+                    })
+                    .collect(),
+            }),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let mut frame = |events, dropped_files| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    dropped_files,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel.show(ui, Some(&connection.files), true, true);
+                    });
+                },
+            )
+        };
+        let _ = frame(
+            vec![egui::Event::PointerMoved(egui::pos2(420.0, 215.0))],
+            vec![],
+        );
+        let _ = frame(vec![], vec![]);
+        let wheel = egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: egui::vec2(0.0, -1500.0),
+            modifiers: egui::Modifiers::NONE,
+        };
+        for _ in 0..4 {
+            let _ = frame(vec![wheel.clone()], vec![]);
+        }
+        let _ = frame(
+            vec![],
+            vec![egui::DroppedFile {
+                path: Some("local/file.txt".into()),
+                ..Default::default()
+            }],
+        );
+        let output = frame(vec![], vec![]);
+        let confirm = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text)
+                    if text.galley.text() == "Confirmar envio"
+                        && shape
+                            .clip_rect
+                            .contains_rect(text.galley.rect.translate(text.pos.to_vec2())) =>
+                {
+                    Some(text.galley.rect.center() + text.pos.to_vec2())
+                }
+                _ => None,
+            })
+            .expect("upload confirmation should be visible while scrolled down");
+        assert!(screen.contains(confirm));
+        let event = |pressed| egui::Event::PointerButton {
+            pos: confirm,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let _ = frame(
+            vec![
+                egui::Event::PointerMoved(confirm),
+                event(true),
+                event(false),
+            ],
+            vec![],
+        );
+        assert!(matches!(
+            &panel.queue[0].state,
+            TransferState::Queued(Command::Upload { remote, overwrite: false, .. })
+                if remote == "/remote/file.txt"
+        ));
+        assert!(!panel.has_dialog());
     }
 
     #[test]
