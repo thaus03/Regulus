@@ -39,6 +39,7 @@ struct Tab {
     status: Status,
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
+    reconnect_error: Option<String>,
 }
 
 enum Status {
@@ -179,6 +180,7 @@ impl Tab {
             );
         self.status = Status::Connecting;
         self.input_busy = None;
+        self.reconnect_error = None;
         Ok(())
     }
 
@@ -191,6 +193,9 @@ impl Tab {
     ) {
         let online = matches!(self.status, Status::Connected);
         ui.horizontal_wrapped(|ui| {
+            if let Some(error) = &self.reconnect_error {
+                ui.colored_label(ui.visuals().error_fg_color, error);
+            }
             if online && ui.toggle_value(&mut self.files.open, "Arquivos").changed() {
                 ui.ctx().request_repaint();
             }
@@ -230,9 +235,15 @@ impl Tab {
 }
 
 impl SshTabs {
-    fn start_tab(&mut self, ctx: &egui::Context, id: Uuid, vault: Option<&Vault>, dir: &Path) {
+    fn start_tab(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) -> bool {
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
-            return;
+            return false;
         };
         let result = (|| {
             if self.client.is_none() {
@@ -240,10 +251,18 @@ impl SshTabs {
             }
             tab.start(ctx, self.client.as_ref().unwrap(), vault, dir)
         })();
-        if let Err(error) = result {
-            tab.status = Status::Closed(error);
-        }
         self.focus = true;
+        match result {
+            Ok(()) => true,
+            Err(error) => {
+                if tab.connection.is_some() {
+                    tab.reconnect_error = Some(error);
+                } else {
+                    tab.status = Status::Closed(error);
+                }
+                false
+            }
+        }
     }
 
     pub fn open(
@@ -264,6 +283,7 @@ impl SshTabs {
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
+            reconnect_error: None,
         });
         self.active = Some(id);
         self.start_tab(ctx, id, vault, dir);
@@ -384,10 +404,23 @@ impl SshTabs {
                 }
                 TabAction::Reconnect => {
                     if let Some(dir) = dir {
+                        let previous = tab.session.clone();
                         match tab.refresh_session(entries) {
-                            Ok(()) => self.start_tab(ui.ctx(), id, vault, dir),
+                            Ok(()) => {
+                                if !self.start_tab(ui.ctx(), id, vault, dir)
+                                    && let Some(tab) = self
+                                        .tabs
+                                        .iter_mut()
+                                        .find(|tab| tab.id == id && tab.connection.is_some())
+                                {
+                                    tab.session = previous;
+                                }
+                            }
                             Err(error) => {
                                 tab.connection = None;
+                                tab.files.disconnected();
+                                tab.prompt = None;
+                                tab.reconnect_error = None;
                                 tab.status = Status::Closed(error);
                             }
                         }
@@ -490,6 +523,46 @@ mod tests {
     use regulus_core::{ConnectionSettings, SshSettings};
 
     #[test]
+    fn reconnect_with_a_locked_vault_keeps_the_current_ssh_session_connected() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = SshTabs::default();
+        let mut session = Session {
+            id: Uuid::new_v4(),
+            name: "SSH".into(),
+            credential_id: Some(Uuid::new_v4()),
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+            }),
+        };
+        tabs.open(&ctx, session.clone(), None, dir.path());
+        tabs.tabs[0].status = Status::Connected;
+        let SessionTarget::Ssh(settings) = &mut session.target else {
+            unreachable!()
+        };
+        settings.auth = SshAuth::Password;
+        tabs.tabs[0].session = session;
+        let vault = Vault::new(dir.path().join("vault.bin"));
+        assert!(!vault.is_unlocked());
+        tabs.start_tab(&ctx, tabs.active().unwrap(), Some(&vault), dir.path());
+        assert!(tabs.tabs[0].connection.is_some());
+        assert!(matches!(tabs.tabs[0].status, Status::Connected));
+        assert!(
+            tabs.tabs[0]
+                .reconnect_error
+                .as_deref()
+                .unwrap()
+                .contains("Desbloqueie o cofre")
+        );
+    }
+
+    #[test]
     fn reconnect_discards_the_old_servers_pending_sftp_confirmation() {
         let ui = egui::Context::default();
         let dir = tempfile::tempdir().unwrap();
@@ -518,6 +591,7 @@ mod tests {
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
+            reconnect_error: None,
         };
         tab.start(&ui, &client, None, dir.path()).unwrap();
         tab.status = Status::Connected;
@@ -558,6 +632,7 @@ mod tests {
             status: Status::Closed("Offline".into()),
             prompt: None,
             input_busy: None,
+            reconnect_error: None,
         };
         saved.credential_id = Some(Uuid::new_v4());
         tab.refresh_session(&[Entry::Session(saved.clone())])
