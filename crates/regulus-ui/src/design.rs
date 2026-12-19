@@ -254,6 +254,78 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
         .frame(egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::same(16)))
 }
 
+pub fn modal_popup<R>(
+    parent: egui::LayerId,
+    content: impl FnOnce(&mut egui::Ui) -> R,
+) -> impl FnOnce(&mut egui::Ui) -> R {
+    move |ui| {
+        ui.ctx().set_sublayer(parent, ui.layer_id());
+        content(ui)
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn modal_popups_remain_interactive_when_the_dialog_is_raised() {
+    for combo in [true, false] {
+        let ctx = egui::Context::default();
+        let mut selected = false;
+        let mut frame = |events| {
+            let mut popup = None;
+            let mut trigger = egui::Rect::NOTHING;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    let dialog = modal(ctx, egui::Id::new("dialog")).show(ctx, |ui| {
+                        ui.set_min_size(egui::vec2(300.0, 240.0));
+                        let content = modal_popup(ui.layer_id(), |ui| {
+                            let option = ui.button("Select option");
+                            popup = Some((option.rect.center(), ui.layer_id()));
+                            selected |= option.clicked();
+                        });
+                        trigger = if combo {
+                            egui::ComboBox::from_id_salt("combo")
+                                .selected_text("Open combo")
+                                .show_ui(ui, content)
+                                .response
+                                .rect
+                        } else {
+                            let button = ui.button("Open menu");
+                            egui::Popup::menu(&button).show(content);
+                            button.rect
+                        };
+                    });
+                    ctx.move_to_top(dialog.response.layer_id);
+                },
+            );
+            (trigger.center(), popup)
+        };
+        let _ = frame(vec![]);
+        let (trigger, _) = frame(vec![]);
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        let _ = frame(click(trigger));
+        let (pos, layer) = frame(vec![]).1.expect("popup is open");
+        assert_eq!(ctx.layer_id_at(pos), Some(layer));
+        let _ = frame(click(pos));
+        assert!(selected);
+    }
+}
+
 #[derive(Clone, Copy)]
 pub enum ConnectionStatus {
     Connected,
