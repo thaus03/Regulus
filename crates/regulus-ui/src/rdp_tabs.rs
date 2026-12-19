@@ -346,6 +346,7 @@ impl Tab {
         let mut fallback = false;
         let mut restart = false;
         let mut share_clipboard = false;
+        let mut toolbar_key_activation = false;
         #[cfg(target_os = "linux")]
         let mut focus_canvas = false;
         #[cfg(not(target_os = "linux"))]
@@ -354,12 +355,16 @@ impl Tab {
             ui.label(&self.status);
             restart = self.connection.is_none() && ui.button("Reconectar").clicked();
             fallback = ui.button("Abrir no cliente do sistema").clicked();
-            share_clipboard = self.connected
-                && allow_input
-                && ui.button("Enviar área de transferência").clicked();
-            #[cfg(target_os = "linux")]
             if self.connected && allow_input {
-                focus_canvas = ui.checkbox(&mut self.use_ime, "IME local").changed();
+                let share = ui.button("Enviar área de transferência");
+                share_clipboard = share.clicked();
+                toolbar_key_activation = share_clipboard && activated_without_pointer(&share);
+                #[cfg(target_os = "linux")]
+                {
+                    let ime = ui.checkbox(&mut self.use_ime, "IME local");
+                    focus_canvas = ime.changed();
+                    toolbar_key_activation |= focus_canvas && activated_without_pointer(&ime);
+                }
             }
         });
         if fallback && let Err(error) = regulus_rdp::launch_system_client(settings(&self.session)) {
@@ -470,7 +475,10 @@ impl Tab {
                 });
             });
         }
-        let (events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        let (mut events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        if toolbar_key_activation {
+            remove_toolbar_keys(&mut events);
+        }
         let read_right_alt = self.keyboard.right_alt_down()
             || events
                 .iter()
@@ -540,6 +548,28 @@ impl Tab {
     }
 }
 
+fn activated_without_pointer(response: &egui::Response) -> bool {
+    response.has_focus() && !response.clicked_by(egui::PointerButton::Primary)
+}
+
+fn remove_toolbar_keys(events: &mut Vec<egui::Event>) {
+    let mut paired_space = false;
+    events.retain(|event| {
+        let drop_space = std::mem::take(&mut paired_space)
+            && matches!(event, egui::Event::Text(text) if text == " ");
+        if let egui::Event::Key {
+            key: key @ (egui::Key::Enter | egui::Key::Space),
+            pressed,
+            ..
+        } = event
+        {
+            paired_space = *key == egui::Key::Space && *pressed;
+            return false;
+        }
+        !drop_space
+    });
+}
+
 fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
     MousePosition {
         x: (((pos.x - rect.left()) / rect.width()) * f32::from(size.width))
@@ -553,6 +583,28 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn toolbar_activation_drops_enter_and_space_but_not_unpaired_input() {
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let text = egui::Event::Text(" ".into());
+        let mut events = vec![
+            key(egui::Key::Enter, true),
+            key(egui::Key::Space, true),
+            text.clone(),
+            key(egui::Key::Space, false),
+            key(egui::Key::A, true),
+            text.clone(),
+        ];
+        remove_toolbar_keys(&mut events);
+        assert_eq!(events, vec![key(egui::Key::A, true), text]);
+    }
 
     #[test]
     fn reconnect_refreshes_the_saved_session_and_rejects_deleted_sessions() {
