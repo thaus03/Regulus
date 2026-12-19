@@ -548,79 +548,68 @@ impl FilePanel {
         let reserve = transfer_space(ui.available_height(), self.queue.is_empty());
         let columns = FileColumns::new(ui.available_width() - 10.0);
         columns.header(ui);
-        let height = (ui.available_height() - reserve).max(if short { 96.0 } else { 0.0 });
-        egui::ScrollArea::vertical()
-            .id_salt("directory")
-            .max_height(height)
-            .min_scrolled_height(0.0)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                ui.spacing_mut().item_spacing.y = 0.0;
-                if let Some(directory) = &self.directory {
-                    for entry in &directory.entries {
-                        let Some(path) = remote_child(&directory.path, &entry.name) else {
-                            continue;
-                        };
-                        let is_dir = entry.kind.is_dir();
-                        ui.push_id(&entry.name, |ui| {
-                            let (row, more) =
-                                columns.row(ui, entry, self.selected_file.as_ref() == Some(&path));
-                            if row.clicked() || row.secondary_clicked() || more.clicked() {
-                                self.selected_file = Some(path.clone());
-                            }
-                            let mut menu = |ui: &mut egui::Ui| {
-                                ui.set_width(164.0);
-                                if (entry.kind.is_file() || entry.kind.is_symlink())
-                                    && design::menu_item(ui, icons::DOWNLOAD_SIMPLE, "Baixar…")
-                                        .clicked()
-                                {
-                                    self.dialog = Some(Dialog::Download {
-                                        remote: path.clone(),
-                                        local: String::new(),
-                                        #[cfg(feature = "scp")]
-                                        protocol: Protocol::Sftp,
-                                    });
-                                    ui.close();
-                                }
-                                if available
-                                    && design::menu_item(ui, icons::PENCIL_SIMPLE, "Renomear…")
-                                        .clicked()
-                                {
-                                    self.dialog = Some(Dialog::Rename {
-                                        path: path.clone(),
-                                        name: entry.name.clone(),
-                                    });
-                                    ui.close();
-                                }
-                                if available
-                                    && design::menu_item(ui, icons::TRASH, "Apagar…").clicked()
-                                {
-                                    self.dialog = Some(Dialog::Delete {
-                                        path: path.clone(),
-                                        directory: is_dir,
-                                    });
-                                    ui.close();
-                                }
-                            };
-                            egui::Popup::menu(&more).width(164.0).show(&mut menu);
-                            egui::Popup::context_menu(&row).width(164.0).show(menu);
-                            if available
-                                && (is_dir || entry.kind.is_symlink())
-                                && row.double_clicked()
+        directory_scroll(ui.available_height() - reserve, short).show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.0;
+            if let Some(directory) = &self.directory {
+                for entry in &directory.entries {
+                    let Some(path) = remote_child(&directory.path, &entry.name) else {
+                        continue;
+                    };
+                    let is_dir = entry.kind.is_dir();
+                    ui.push_id(&entry.name, |ui| {
+                        let (row, more) =
+                            columns.row(ui, entry, self.selected_file.as_ref() == Some(&path));
+                        if row.clicked() || row.secondary_clicked() || more.clicked() {
+                            self.selected_file = Some(path.clone());
+                        }
+                        let mut menu = |ui: &mut egui::Ui| {
+                            ui.set_width(164.0);
+                            if (entry.kind.is_file() || entry.kind.is_symlink())
+                                && design::menu_item(ui, icons::DOWNLOAD_SIMPLE, "Baixar…")
+                                    .clicked()
                             {
-                                action = Some(Command::List(path));
+                                self.dialog = Some(Dialog::Download {
+                                    remote: path.clone(),
+                                    local: String::new(),
+                                    #[cfg(feature = "scp")]
+                                    protocol: Protocol::Sftp,
+                                });
+                                ui.close();
                             }
-                        });
-                    }
-                } else {
-                    #[cfg(feature = "scp")]
-                    ui.weak(
-                        "Sem listagem SFTP. SCP está disponível nos diálogos de transferência.",
-                    );
-                    #[cfg(not(feature = "scp"))]
-                    ui.weak("Sem listagem SFTP.");
+                            if available
+                                && design::menu_item(ui, icons::PENCIL_SIMPLE, "Renomear…")
+                                    .clicked()
+                            {
+                                self.dialog = Some(Dialog::Rename {
+                                    path: path.clone(),
+                                    name: entry.name.clone(),
+                                });
+                                ui.close();
+                            }
+                            if available && design::menu_item(ui, icons::TRASH, "Apagar…").clicked()
+                            {
+                                self.dialog = Some(Dialog::Delete {
+                                    path: path.clone(),
+                                    directory: is_dir,
+                                });
+                                ui.close();
+                            }
+                        };
+                        egui::Popup::menu(&more).width(164.0).show(&mut menu);
+                        egui::Popup::context_menu(&row).width(164.0).show(menu);
+                        if available && (is_dir || entry.kind.is_symlink()) && row.double_clicked()
+                        {
+                            action = Some(Command::List(path));
+                        }
+                    });
                 }
-            });
+            } else {
+                #[cfg(feature = "scp")]
+                ui.weak("Sem listagem SFTP. SCP está disponível nos diálogos de transferência.");
+                #[cfg(not(feature = "scp"))]
+                ui.weak("Sem listagem SFTP.");
+            }
+        });
         if let Some(action) = action {
             self.request(client, action);
         }
@@ -629,15 +618,23 @@ impl FilePanel {
     }
 
     fn show_queue(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            ui.strong("Transferências");
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.link("Limpar encerradas").clicked() {
-                    self.queue
-                        .retain(|t| !matches!(t.state, TransferState::Finished(_)));
-                }
+        let mut clear = |ui: &mut egui::Ui| {
+            if ui.link("Limpar encerradas").clicked() {
+                self.queue
+                    .retain(|t| !matches!(t.state, TransferState::Finished(_)));
+            }
+        };
+        if ui.available_width() < 244.0 {
+            ui.vertical(|ui| {
+                ui.strong("Transferências");
+                clear(ui);
             });
-        });
+        } else {
+            ui.horizontal(|ui| {
+                ui.strong("Transferências");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), clear);
+            });
+        }
         egui::ScrollArea::vertical()
             .id_salt("queue")
             .show(ui, |ui| {
@@ -888,6 +885,15 @@ fn transfer_space(available: f32, empty: bool) -> f32 {
     }
 }
 
+fn directory_scroll(available: f32, short: bool) -> egui::ScrollArea {
+    let minimum = if short { 96.0 } else { 0.0 };
+    egui::ScrollArea::vertical()
+        .id_salt("directory")
+        .max_height(available.max(minimum))
+        .min_scrolled_height(minimum)
+        .auto_shrink([false, false])
+}
+
 fn path_tail(ui: &egui::Ui, path: &str, width: f32) -> String {
     let font = egui::TextStyle::Button.resolve(ui.style());
     let fits = |text: &str| {
@@ -1118,6 +1124,21 @@ mod tests {
         let after_toolbar = 100.0;
         let header = 32.0;
         assert!(after_toolbar - header - transfer_space(after_toolbar, true) >= 32.0);
+    }
+
+    #[test]
+    fn short_panel_directory_keeps_rows_inside_the_outer_scroll_area() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let mut area = ui.new_child(egui::UiBuilder::new().max_rect(
+                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(140.0, 20.0)),
+                ));
+                let output = directory_scroll(area.available_height(), true)
+                    .show(&mut area, |ui| ui.label("remote.txt"));
+                assert!(output.inner_rect.height() >= 32.0);
+            });
+        });
     }
 
     use super::*;
