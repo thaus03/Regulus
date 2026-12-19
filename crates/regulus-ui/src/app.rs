@@ -1363,11 +1363,7 @@ fn show_import_report(ui: &mut egui::Ui, report: &mobaxterm::Import, folder: Opt
         } else {
             count_label(report.sessions, "sessão encontrada", "sessões encontradas")
         },
-        count_label(
-            report.ignored.len(),
-            "entrada ignorada",
-            "entradas ignoradas"
-        ),
+        count_label(report.ignored.len(), "item ignorado", "itens ignorados"),
     ));
     egui::ScrollArea::vertical()
         .id_salt("mobaxterm-preview")
@@ -1455,7 +1451,7 @@ mod tests {
         let Dialog::Import(ImportStep::Preview(report)) = &dialog else {
             panic!("expected preview")
         };
-        assert_eq!((report.sessions, report.ignored.len()), (3, 4));
+        assert_eq!((report.sessions, report.ignored.len()), (3, 5));
         assert!(!config_path.exists());
         assert_eq!(app.config.entries, std::slice::from_ref(&existing));
 
@@ -1464,7 +1460,7 @@ mod tests {
             panic!("expected receipt")
         };
         assert_eq!(name, "Importado do MobaXterm (2)");
-        assert_eq!(report.ignored.len(), 4);
+        assert_eq!(report.ignored.len(), 5);
         assert_eq!(Config::load(&config_path).unwrap(), app.config);
         let [original, Entry::Folder(folder)] = app.config.entries.as_slice() else {
             panic!("expected new folder")

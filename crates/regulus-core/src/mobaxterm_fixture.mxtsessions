@@ -1,7 +1,7 @@
 [Bookmarks]
 SubRep=
 ImgNum=42
-Servidor de produção=#109#0%ssh.example.test%22%operador%%0%-1#MobaFont%10%0#0#IGNORAR_CREDENCIAL_FICTICIA#-1
+Servidor de produção=#109#0%ssh.example.test%22%operador%0%0%0%0%gateway.example.test%22%operador#MobaFont%10%0#0#IGNORAR_CREDENCIAL_FICTICIA#-1
 Conexão serial=#131#8%COM1%9600%#MobaFont%10%0#0##-1
 
 [Bookmarks_1]

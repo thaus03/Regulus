@@ -47,6 +47,8 @@ pub enum IgnoreReason {
     InvalidDestination,
     #[error("caminho de pasta inválido ou muito profundo")]
     InvalidFolder,
+    #[error("gateway SSH não importado; configure o salto manualmente antes de conectar")]
+    SshGateway,
 }
 
 impl Import {
@@ -124,7 +126,15 @@ impl Import {
                 Err(IgnoreReason::InvalidFolder)
             };
             match result {
-                Ok(session) => sessions.push(Entry::Session(session)),
+                Ok((session, has_gateway)) => {
+                    sessions.push(Entry::Session(session));
+                    if has_gateway {
+                        self.ignored.push(IgnoredEntry {
+                            line,
+                            reason: IgnoreReason::SshGateway,
+                        });
+                    }
+                }
                 Err(reason) => self.ignored.push(IgnoredEntry { line, reason }),
             }
         }
@@ -195,7 +205,7 @@ fn unescape(value: &str) -> String {
     })
 }
 
-fn parse_session(record: &str) -> Result<Session, IgnoreReason> {
+fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
     let (name, record) = record.split_once('=').ok_or(IgnoreReason::InvalidEntry)?;
     let name = unescape(name.trim());
     if !safe_field(&name) {
@@ -235,6 +245,13 @@ fn parse_session(record: &str) -> Result<Session, IgnoreReason> {
             .ok_or(IgnoreReason::InvalidDestination)?,
     };
     let username = unescape(fields.next().unwrap_or_default().trim());
+    let has_gateway = protocol == 0
+        && fields.nth(4).is_some_and(|gateways| {
+            gateways
+                .replace("__PIPE__", "|")
+                .split('|')
+                .any(|host| !host.trim().is_empty())
+        });
     let (domain, username) = if protocol == 4 {
         username.split_once('\\').unwrap_or(("", &username))
     } else {
@@ -259,12 +276,15 @@ fn parse_session(record: &str) -> Result<Session, IgnoreReason> {
             domain: (!domain.is_empty()).then(|| domain.to_owned()),
         }),
     };
-    Ok(Session {
-        id: Uuid::new_v4(),
-        name,
-        credential_id: None,
-        target,
-    })
+    Ok((
+        Session {
+            id: Uuid::new_v4(),
+            name,
+            credential_id: None,
+            target,
+        },
+        has_gateway,
+    ))
 }
 
 fn folder_entries<'a>(entries: &'a mut Vec<Entry>, path: &[String]) -> &'a mut Vec<Entry> {
@@ -322,6 +342,7 @@ mod tests {
                 .map(|entry| (entry.line, entry.reason))
                 .collect::<Vec<_>>(),
             [
+                (4, IgnoreReason::SshGateway),
                 (5, IgnoreReason::Unsupported(8)),
                 (11, IgnoreReason::Unsupported(99)),
                 (17, IgnoreReason::InvalidDestination),
