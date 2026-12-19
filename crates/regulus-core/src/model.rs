@@ -74,10 +74,21 @@ pub struct SshSettings {
 pub enum JumpError {
     #[error("O salto {0} não referencia um host SSH salvo.")]
     Invalid(Uuid),
-    #[error("Há um ciclo de saltos SSH em «{0}».")]
-    Cycle(String),
-    #[error("O salto SSH «{0}» aparece mais de uma vez na rota.")]
-    Repeated(String),
+    #[error("Há um ciclo de saltos SSH em «{name}».")]
+    Cycle { id: Uuid, name: String },
+    #[error("O salto SSH «{name}» aparece mais de uma vez na rota.")]
+    Repeated { id: Uuid, name: String },
+}
+
+impl JumpError {
+    pub fn same_issue(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Invalid(a), Self::Invalid(b))
+            | (Self::Cycle { id: a, .. }, Self::Cycle { id: b, .. })
+            | (Self::Repeated { id: a, .. }, Self::Repeated { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
 }
 
 pub fn resolve_jump_hosts<'a>(
@@ -122,17 +133,26 @@ pub fn resolve_jump_hosts<'a>(
         match visit {
             Visit::Enter(id) => {
                 if id == destination.id {
-                    return Err(JumpError::Cycle(destination.name.clone()));
+                    return Err(JumpError::Cycle {
+                        id,
+                        name: destination.name.clone(),
+                    });
                 }
                 let session = saved.get(&id).copied().ok_or(JumpError::Invalid(id))?;
                 let SessionTarget::Ssh(settings) = &session.target else {
                     return Err(JumpError::Invalid(id));
                 };
                 if !visiting.insert(id) {
-                    return Err(JumpError::Cycle(session.name.clone()));
+                    return Err(JumpError::Cycle {
+                        id,
+                        name: session.name.clone(),
+                    });
                 }
                 if !seen.insert(id) {
-                    return Err(JumpError::Repeated(session.name.clone()));
+                    return Err(JumpError::Repeated {
+                        id,
+                        name: session.name.clone(),
+                    });
                 }
                 pending.push(Visit::Leave(session));
                 pending.extend(settings.jump_hosts.iter().rev().copied().map(Visit::Enter));

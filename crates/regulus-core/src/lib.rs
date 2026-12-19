@@ -126,7 +126,10 @@ mod tests {
         settings.jump_hosts = vec![cycle.id];
         assert_eq!(
             resolve_jump_hosts(&[Entry::Session(cycle)], &destination),
-            Err(JumpError::Cycle(target.name.clone()))
+            Err(JumpError::Cycle {
+                id: target.id,
+                name: target.name.clone()
+            })
         );
         let missing = Uuid::new_v4();
         assert_eq!(
@@ -144,7 +147,10 @@ mod tests {
         );
         assert_eq!(
             resolve_jump_hosts(&config.entries, &ssh("repeat", vec![first.id, first.id])),
-            Err(JumpError::Repeated(first.name))
+            Err(JumpError::Repeated {
+                id: first.id,
+                name: first.name
+            })
         );
     }
 }

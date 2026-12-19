@@ -645,9 +645,19 @@ impl RegulusApp {
                 let siblings = session_children(&mut config, editor.parent)?;
                 update_entry(siblings, editor.existing, Entry::Session(session));
                 for session in saved_sessions(&config.entries) {
-                    resolve_jump_hosts(&config.entries, session).map_err(|error| {
-                        format!("Rota SSH de «{}» inválida: {error}", session.name)
-                    })?;
+                    let Err(error) = resolve_jump_hosts(&config.entries, session) else {
+                        continue;
+                    };
+                    let previous = sessions::locate(&self.config.entries, session.id, None)
+                        .and_then(|(_, entry)| match entry {
+                            Entry::Session(previous) => {
+                                resolve_jump_hosts(&self.config.entries, previous).err()
+                            }
+                            Entry::Folder(_) => None,
+                        });
+                    if !previous.is_some_and(|previous| error.same_issue(&previous)) {
+                        return Err(format!("Rota SSH de «{}» inválida: {error}", session.name));
+                    }
                 }
                 if let Some((id, password)) = credential {
                     self.unlocked_vault()?
@@ -1375,6 +1385,76 @@ mod tests {
         );
         assert_eq!(app.config, original);
         assert!(!app.config_path.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn existing_jump_errors_do_not_block_unrelated_edits_or_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Uuid::new_v4();
+        let mut first = jump_session("Primeiro", vec![missing]);
+        let second = jump_session("Segundo", vec![Uuid::new_v4()]);
+        let mut unrelated = jump_session("Outro", vec![]);
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![
+                    Entry::Session(first.clone()),
+                    Entry::Session(second.clone()),
+                    Entry::Session(unrelated.clone()),
+                ],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        unrelated.name = "Outro renomeado".into();
+        app.submit_dialog(&Dialog::Session(Box::new(SessionEditor::new(
+            None,
+            Some(&unrelated),
+        ))))
+        .unwrap();
+        let SessionTarget::Ssh(settings) = &mut first.target else {
+            unreachable!()
+        };
+        settings.jump_hosts.clear();
+        app.submit_dialog(&Dialog::Session(Box::new(SessionEditor::new(
+            None,
+            Some(&first),
+        ))))
+        .unwrap();
+        assert_eq!(
+            Config::load(app.config_path.as_ref().unwrap())
+                .unwrap()
+                .entries,
+            [
+                Entry::Session(first),
+                Entry::Session(second),
+                Entry::Session(unrelated),
+            ]
+        );
+    }
+
+    #[test]
+    fn renaming_a_jump_does_not_change_the_identity_of_an_existing_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = jump_session("Primeiro", vec![]);
+        let second = jump_session("Segundo", vec![first.id]);
+        let SessionTarget::Ssh(settings) = &mut first.target else {
+            unreachable!()
+        };
+        settings.jump_hosts.push(second.id);
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![Entry::Session(first.clone()), Entry::Session(second)],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        first.name = "Primeiro renomeado".into();
+        app.submit_dialog(&Dialog::Session(Box::new(SessionEditor::new(
+            None,
+            Some(&first),
+        ))))
+        .unwrap();
+        assert_eq!(app.config.entries[0], Entry::Session(first));
     }
 
     #[test]
