@@ -102,6 +102,7 @@ impl Terminal {
         focus: bool,
         online: bool,
         allow_input: bool,
+        sftp_path_focused: bool,
         preferences: Preferences,
     ) -> Vec<Vec<u8>> {
         let enabled = online && allow_input;
@@ -115,7 +116,8 @@ impl Terminal {
             let editing_text = ui
                 .memory(|memory| memory.focused())
                 .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-            if !editing_text {
+            let keyboard_zoom = sftp_path_focused || !editing_text;
+            if keyboard_zoom {
                 ui.ctx()
                     .options_mut(|options| options.zoom_with_keyboard = false);
             }
@@ -127,7 +129,7 @@ impl Terminal {
                             pressed: true,
                             modifiers,
                             ..
-                        } if !editing_text && zoom_modifier(*modifiers) => match key {
+                        } if keyboard_zoom && zoom_modifier(*modifiers) => match key {
                             Key::Equals | Key::Plus => 1.0,
                             Key::Minus => -1.0,
                             Key::Num0 => {
@@ -690,6 +692,7 @@ mod tests {
                         true,
                         true,
                         true,
+                        false,
                         Preferences {
                             terminal_custom_font: false,
                             ..Preferences::default()
@@ -722,6 +725,7 @@ mod tests {
                                     allow_input,
                                     true,
                                     allow_input,
+                                    false,
                                     Preferences {
                                         terminal_size: default_size,
                                         terminal_custom_font: false,
@@ -810,6 +814,7 @@ mod tests {
                         false,
                         true,
                         true,
+                        false,
                         Preferences {
                             terminal_custom_font: false,
                             ..Preferences::default()
@@ -853,6 +858,7 @@ mod tests {
                     true,
                     true,
                     true,
+                    false,
                     Preferences {
                         terminal_custom_font: false,
                         ..Preferences::default()

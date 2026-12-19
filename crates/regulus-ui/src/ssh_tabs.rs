@@ -222,9 +222,14 @@ impl Tab {
         self.files
             .show(ui, client, allow_input, preferences.confirm_overwrite);
         let keyboard = allow_input && !self.files.has_dialog();
-        let output = self
-            .terminal
-            .show(ui, focus && keyboard, online, keyboard, preferences);
+        let output = self.terminal.show(
+            ui,
+            focus && keyboard,
+            online,
+            keyboard,
+            self.files.path_has_focus(ui.ctx()),
+            preferences,
+        );
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
             for data in output {
