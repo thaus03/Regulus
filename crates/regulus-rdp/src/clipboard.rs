@@ -18,7 +18,6 @@ pub(crate) const ACK_TIMEOUT: &str = "O servidor RDP não confirmou a área de t
 #[derive(Default)]
 pub(crate) struct LocalClipboard {
     pub text: Option<String>,
-    remote_text: Option<String>,
     remote_request: RemoteTextRequest,
     outstanding: usize,
     accepted: bool,
@@ -44,11 +43,7 @@ pub(crate) struct PendingPaste {
 impl LocalClipboard {
     pub fn remote_response(&mut self, text: Option<String>) -> (Option<String>, bool) {
         match std::mem::take(&mut self.remote_request) {
-            RemoteTextRequest::Current => {
-                // egui normalizes CRLF before emitting a paste event.
-                self.remote_text = text.as_ref().map(|text| text.replace("\r\n", "\n"));
-                (text, false)
-            }
+            RemoteTextRequest::Current => (text, false),
             RemoteTextRequest::Superseded {
                 request_latest: true,
             } => {
@@ -57,14 +52,6 @@ impl LocalClipboard {
             }
             _ => (None, false),
         }
-    }
-
-    pub fn can_paste_without_offer(&mut self, text: &str) -> bool {
-        if self.remote_text.as_deref() == Some(text) {
-            return true;
-        }
-        self.remote_text = None;
-        self.already_accepted(text)
     }
 
     pub fn already_accepted(&self, text: &str) -> bool {
@@ -84,7 +71,6 @@ impl LocalClipboard {
     pub fn advertised(&mut self, text: Option<String>, paste: Option<PendingPaste>) {
         self.outstanding += 1;
         self.accepted = false;
-        self.remote_text = None;
         if !matches!(self.remote_request, RemoteTextRequest::Idle) {
             self.remote_request = RemoteTextRequest::Superseded {
                 request_latest: false,
@@ -107,7 +93,7 @@ impl LocalClipboard {
 
     pub fn remote_offer(&mut self, request_text: bool) -> bool {
         self.accepted = false;
-        self.remote_text = None;
+        self.text = None;
         self.pending_paste = None;
         match self.remote_request {
             RemoteTextRequest::Idle if request_text => {
@@ -147,43 +133,18 @@ mod tests {
     }
 
     #[test]
-    fn mirrored_remote_text_bypasses_advertisement_until_local_change() {
-        let mut local = LocalClipboard::default();
-        assert!(!local.can_paste_without_offer("remote\ntext"));
-
-        assert!(local.remote_offer(true));
-        local.remote_response(Some("remote\r\ntext".into()));
-        assert!(local.can_paste_without_offer("remote\ntext"));
-        assert!(local.can_paste_without_offer("remote\ntext"));
-        assert!(!local.can_paste_without_offer("different local text"));
-        assert!(!local.can_paste_without_offer("remote\ntext"));
-
-        assert!(local.remote_offer(true));
-        local.remote_response(Some("remote\r\ntext".into()));
-        local.advertised(Some("remote\ntext".into()), None);
-        assert!(!local.can_paste_without_offer("remote\ntext"));
-        local.acknowledge(true);
-        assert!(local.can_paste_without_offer("remote\ntext"));
-    }
-
-    #[test]
-    fn new_remote_offer_invalidates_mirrored_text_and_discards_stale_responses() {
+    fn new_remote_offer_discards_stale_responses() {
         let mut local = LocalClipboard::default();
         assert!(local.remote_offer(true));
         assert_eq!(
             local.remote_response(Some("old".into())),
             (Some("old".into()), false)
         );
-        assert!(local.can_paste_without_offer("old"));
-
-        // An image-only offer replaces the remote text but cannot replace the local mirror.
         assert!(!local.remote_offer(false));
-        assert!(!local.can_paste_without_offer("old"));
 
         assert!(local.remote_offer(true));
         assert!(!local.remote_offer(false));
         assert_eq!(local.remote_response(Some("stale".into())), (None, false));
-        assert!(!local.can_paste_without_offer("stale"));
 
         assert!(local.remote_offer(true));
         assert!(!local.remote_offer(true));
@@ -192,12 +153,10 @@ mod tests {
             local.remote_response(Some("latest".into())),
             (Some("latest".into()), false)
         );
-        assert!(local.can_paste_without_offer("latest"));
 
         assert!(local.remote_offer(true));
         local.advertised(Some("local".into()), None);
         assert_eq!(local.remote_response(Some("stale".into())), (None, false));
-        assert!(!local.can_paste_without_offer("stale"));
     }
 
     #[test]

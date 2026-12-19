@@ -46,6 +46,52 @@ struct Tab {
     use_ime: bool,
     input_active: bool,
     clipboard: Option<String>,
+    clipboard_owner: ClipboardOwner,
+}
+
+#[derive(Default)]
+enum ClipboardOwner {
+    #[default]
+    Local,
+    Remote(Option<String>),
+}
+
+impl ClipboardOwner {
+    fn retains_remote(&mut self, current: Option<&str>) -> bool {
+        if matches!(self, Self::Remote(snapshot) if snapshot.as_deref() == current) {
+            return true;
+        }
+        *self = Self::Local;
+        false
+    }
+
+    fn mirror(&mut self, current: Option<&str>, remote: &str) -> bool {
+        if !self.retains_remote(current) {
+            return false;
+        }
+        *self = Self::Remote(normalize_clipboard_text(remote));
+        true
+    }
+
+    fn paste(&mut self, text: &str, modifiers: PasteModifiers) -> Command {
+        if self.retains_remote(Some(text)) {
+            Command::PasteRemote(modifiers)
+        } else {
+            Command::Paste(text.to_owned(), modifiers)
+        }
+    }
+}
+
+fn normalize_clipboard_text(text: &str) -> Option<String> {
+    (!text.is_empty()).then(|| text.replace("\r\n", "\n"))
+}
+
+fn local_clipboard_text() -> Result<Option<String>, arboard::Error> {
+    match arboard::Clipboard::new()?.get_text() {
+        Ok(text) => Ok(normalize_clipboard_text(&text)),
+        Err(arboard::Error::ContentNotAvailable) => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 impl RdpTabs {
@@ -76,6 +122,7 @@ impl RdpTabs {
             use_ime: false,
             input_active: false,
             clipboard: None,
+            clipboard_owner: ClipboardOwner::default(),
         };
         let client = self.client.get_or_insert_with(|| RdpClient::new(dir));
         tab.start(ctx, client, vault);
@@ -152,7 +199,10 @@ impl RdpTabs {
             return false;
         };
         ui.push_id(tab.id, |ui| {
-            tab.show(ui, client, entries, vault, allow_input)
+            tab.show(ui, client, entries, vault, allow_input);
+            if allow_input {
+                tab.mirror_clipboard(ui.ctx());
+            }
         });
         true
     }
@@ -233,6 +283,7 @@ impl Tab {
         self.connected = false;
         self.reconnect = false;
         self.clipboard = None;
+        self.clipboard_owner = ClipboardOwner::Local;
         self.keyboard.reset();
         self.client_keyboard = Some(ClientKeyboard::detect());
         self.input_active = false;
@@ -279,6 +330,11 @@ impl Tab {
                     self.status = "Conectado".into();
                 }
                 Event::ResizeUnsupported => self.reconnect = true,
+                Event::ClipboardOffered => {
+                    self.clipboard = None;
+                    self.clipboard_owner = local_clipboard_text()
+                        .map_or(ClipboardOwner::Local, ClipboardOwner::Remote);
+                }
                 Event::Clipboard(text) => self.clipboard = Some(text),
                 Event::ClipboardUnavailable(reason) => self.status = reason.into(),
                 Event::Closed(status) => {
@@ -335,6 +391,15 @@ impl Tab {
         }
     }
 
+    fn mirror_clipboard(&mut self, ctx: &egui::Context) {
+        if let Some(text) = self.clipboard.take()
+            && let Ok(current) = local_clipboard_text()
+            && self.clipboard_owner.mirror(current.as_deref(), &text)
+        {
+            ctx.copy_text(text);
+        }
+    }
+
     fn show(
         &mut self,
         ui: &mut egui::Ui,
@@ -372,14 +437,15 @@ impl Tab {
         }
         if share_clipboard {
             match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
-                Ok(text) => self.send(Command::Clipboard(text)),
+                Ok(text) => {
+                    self.clipboard = None;
+                    self.clipboard_owner = ClipboardOwner::Local;
+                    self.send(Command::Clipboard(text));
+                }
                 Err(_) => {
                     self.status = "Não foi possível ler texto da área de transferência.".into()
                 }
             }
-        }
-        if allow_input && let Some(text) = self.clipboard.take() {
-            ui.ctx().copy_text(text);
         }
         let space = ui.available_size();
         if space.x < 1.0 || space.y < 1.0 {
@@ -494,9 +560,29 @@ impl Tab {
                 .client_keyboard
                 .as_ref()
                 .is_some_and(ClientKeyboard::right_alt);
+        let has_paste_event = events
+            .iter()
+            .any(|event| matches!(event, egui::Event::Paste(_)));
         let mut operations = Vec::new();
         for (index, event) in events.iter().enumerate() {
             let following = &events[index + 1..];
+            if !has_paste_event
+                && matches!(self.clipboard_owner, ClipboardOwner::Remote(_))
+                && let Some((physical, modifiers)) = empty_clipboard_paste(event)
+                && !self.keyboard.is_pressed(physical)
+                && matches!(local_clipboard_text(), Ok(None))
+                && self.clipboard_owner.retains_remote(None)
+            {
+                if !operations.is_empty() {
+                    self.send(Command::Input(std::mem::take(&mut operations)));
+                }
+                self.send(Command::PasteRemote(PasteModifiers {
+                    shift: modifiers.shift,
+                    alt: modifiers.alt,
+                    right_alt: modifiers.alt && right_alt,
+                }));
+                continue;
+            }
             match event {
                 egui::Event::Paste(text) => {
                     if !operations.is_empty() {
@@ -508,14 +594,15 @@ impl Tab {
                         following,
                         modifiers,
                     );
-                    self.send(Command::Paste(
-                        text.clone(),
+                    let command = self.clipboard_owner.paste(
+                        text,
                         PasteModifiers {
                             shift: modifiers.shift,
                             alt: modifiers.alt,
                             right_alt: modifiers.alt && right_alt,
                         },
-                    ));
+                    );
+                    self.send(command);
                 }
                 egui::Event::Copy | egui::Event::Cut => {
                     let cut = matches!(event, egui::Event::Cut);
@@ -581,6 +668,26 @@ impl Tab {
             self.send(Command::Input(operations));
         }
     }
+}
+
+fn empty_clipboard_paste(event: &egui::Event) -> Option<(egui::Key, egui::Modifiers)> {
+    // egui emits only the release when a paste chord has no local text.
+    let egui::Event::Key {
+        key,
+        physical_key,
+        modifiers,
+        pressed: false,
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let modifiers = match key {
+        egui::Key::V if modifiers.ctrl => *modifiers,
+        egui::Key::Insert if cfg!(windows) && modifiers.shift => egui::Modifiers::CTRL,
+        _ => return None,
+    };
+    Some((physical_key.unwrap_or(*key), modifiers))
 }
 
 fn clipboard_modifiers(
@@ -655,6 +762,53 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn remote_text_and_images_own_paste_until_local_text_changes() {
+        let modifiers = PasteModifiers {
+            shift: true,
+            ..PasteModifiers::default()
+        };
+        let mut owner = ClipboardOwner::Remote(Some("previous local text".into()));
+        assert!(owner.mirror(Some("previous local text"), "remote\r\ntext"));
+        assert!(
+            matches!(owner.paste("remote\ntext", modifiers), Command::PasteRemote(sent) if sent == modifiers)
+        );
+
+        let mut owner = ClipboardOwner::Remote(Some("remote\ntext".into()));
+        assert!(
+            matches!(owner.paste("remote\ntext", modifiers), Command::PasteRemote(sent) if sent == modifiers)
+        );
+        assert!(
+            matches!(owner.paste("new local text", modifiers), Command::Paste(text, sent) if text == "new local text" && sent == modifiers)
+        );
+        assert!(matches!(
+            owner.paste("remote\ntext", modifiers),
+            Command::Paste(..)
+        ));
+
+        let mut owner = ClipboardOwner::Remote(None);
+        assert!(owner.retains_remote(None));
+        assert!(!owner.mirror(Some("local copy before mirror"), "remote text"));
+    }
+
+    #[test]
+    fn empty_local_clipboard_can_route_remote_paste_on_key_release() {
+        let chord = egui::Event::Key {
+            key: egui::Key::V,
+            physical_key: Some(egui::Key::Period),
+            pressed: false,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+        };
+        assert_eq!(
+            empty_clipboard_paste(&chord),
+            Some((
+                egui::Key::Period,
+                egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+            ))
+        );
+    }
 
     #[test]
     fn clipboard_event_can_recover_shift_from_same_frame_key_release() {

@@ -85,6 +85,7 @@ pub enum Event {
     },
     Connected,
     ResizeUnsupported,
+    ClipboardOffered,
     Clipboard(String),
     ClipboardUnavailable(&'static str),
     Closed(String),
@@ -97,6 +98,7 @@ pub enum Command {
     Resize(Size),
     Clipboard(String),
     Paste(String, PasteModifiers),
+    PasteRemote(PasteModifiers),
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -479,12 +481,7 @@ async fn run(
                         })),
                         _ => unreachable!(),
                     };
-                    let skip_offer = if paste.is_some() {
-                        clipboard.can_paste_without_offer(&text)
-                    } else {
-                        clipboard.already_accepted(&text)
-                    };
-                    if skip_offer {
+                    if clipboard.already_accepted(&text) {
                         if let Some(paste) = paste {
                             paste_keys(&mut stage, &mut image, &mut input, paste.modifiers)?
                         } else {
@@ -499,6 +496,7 @@ async fn run(
                         Vec::new()
                     }
                 }
+                Some(Command::PasteRemote(modifiers)) => paste_keys(&mut stage, &mut image, &mut input, modifiers)?,
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
                 Some(Command::SynchronizeKeyboard(locks)) => {
                     let keys = lock_sync.events(&input, locks);
@@ -783,6 +781,7 @@ async fn drain_clipboard(
             }
             ClipboardAction::RemoteOffer(has_text) => {
                 paste = None;
+                notify(events, wake, Event::ClipboardOffered);
                 if !local.remote_offer(has_text && channel.is_ready()) {
                     continue;
                 }

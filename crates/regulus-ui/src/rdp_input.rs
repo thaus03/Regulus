@@ -126,6 +126,10 @@ impl Keyboard {
         self.right_alt
     }
 
+    pub fn is_pressed(&self, physical: Key) -> bool {
+        self.pressed.contains_key(&physical)
+    }
+
     pub fn release_modifiers(&mut self, current: Modifiers, right_alt: bool) -> Vec<Operation> {
         let mut ops = Vec::new();
         self.modifiers(
