@@ -12,10 +12,7 @@ use alacritty_terminal::{
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Vec2};
 use regulus_ssh::Size;
 
-use crate::{
-    design,
-    preferences::{Preferences, RightClick, TerminalColors},
-};
+use crate::preferences::{Preferences, RightClick, TerminalColors};
 
 struct GridSize(Size);
 
