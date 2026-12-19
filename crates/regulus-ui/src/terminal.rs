@@ -515,6 +515,32 @@ mod tests {
     }
 
     #[test]
+    fn same_frame_primary_click_focuses_ssh_terminal() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let mut draw = |input| {
+            let _ = ctx.run(input, |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    terminal.show(ui, false, true);
+                });
+            });
+            terminal.has_focus
+        };
+        assert!(!draw(egui::RawInput::default()));
+        assert!(draw(egui::RawInput {
+            events: [true, false]
+                .map(|pressed| egui::Event::PointerButton {
+                    pos: egui::pos2(100.0, 100.0),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                })
+                .into(),
+            ..Default::default()
+        }));
+    }
+
+    #[test]
     fn focused_terminal_enables_ime_and_sends_only_committed_utf8() {
         let mut terminal = Terminal::default();
         let ctx = egui::Context::default();
