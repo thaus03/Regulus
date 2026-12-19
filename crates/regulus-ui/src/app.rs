@@ -1077,7 +1077,7 @@ impl eframe::App for RegulusApp {
         if let Some(activation) = &mut self.activation {
             activation.update(ctx);
         }
-        self.ssh.poll(ctx);
+        self.ssh.poll(ctx, self.preferences);
         self.rdp.poll(ctx);
         self.auto_lock_vault(ctx);
         let blocked = self.shortcuts_blocked(ctx);

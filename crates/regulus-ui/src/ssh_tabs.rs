@@ -73,7 +73,7 @@ impl Tab {
         }
     }
 
-    fn ready(&mut self, ctx: &egui::Context) {
+    fn ready(&mut self, ctx: &egui::Context, preferences: Preferences) {
         if matches!(self.status, Status::Connected) {
             self.files.poll(
                 ctx,
@@ -90,7 +90,7 @@ impl Tab {
                     ctx.request_repaint();
                 }
                 Ok(Event::Output(data)) => {
-                    for reply in self.terminal.advance(&data) {
+                    for reply in self.terminal.advance(&data, preferences.terminal_colors) {
                         if !connection.input(reply) {
                             self.input_busy = Some(Instant::now());
                         }
@@ -289,9 +289,9 @@ impl SshTabs {
         self.start_tab(ctx, id, vault, dir);
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context) {
+    pub fn poll(&mut self, ctx: &egui::Context, preferences: Preferences) {
         for tab in &mut self.tabs {
-            tab.ready(ctx);
+            tab.ready(ctx, preferences);
         }
     }
 

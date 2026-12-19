@@ -75,7 +75,7 @@ impl Default for Terminal {
 }
 
 impl Terminal {
-    pub fn advance(&mut self, bytes: &[u8]) -> Vec<Vec<u8>> {
+    pub fn advance(&mut self, bytes: &[u8], scheme: TerminalColors) -> Vec<Vec<u8>> {
         self.parser.advance(&mut self.term, bytes);
         self.replies
             .try_iter()
@@ -83,8 +83,7 @@ impl Terminal {
                 Event::PtyWrite(text) => text.into_bytes(),
                 Event::TextAreaSizeRequest(format) => format(self.window_size).into_bytes(),
                 Event::ColorRequest(idx, format) => {
-                    let color = self.term.colors()[idx].unwrap_or_else(|| fallback_color(idx));
-                    format(color).into_bytes()
+                    format(palette_color(idx, self.term.colors(), scheme)).into_bytes()
                 }
                 _ => unreachable!(),
             })
@@ -401,26 +400,44 @@ impl Terminal {
 }
 
 fn terminal_color(value: Color, colors: &Colors, scheme: TerminalColors) -> Color32 {
-    if scheme == TerminalColors::Light
-        && let Color::Named(name) = value
-        && colors[name].is_none()
-    {
-        match name {
-            NamedColor::Background => return design::hex(0xf4f7fd),
-            NamedColor::Foreground | NamedColor::BrightForeground | NamedColor::Cursor => {
-                return design::hex(0x17233b);
-            }
-            _ => {}
-        }
-    }
     let rgb = match value {
         Color::Spec(rgb) => rgb,
-        Color::Named(name) => colors[name].unwrap_or_else(|| fallback_color(name as usize)),
-        Color::Indexed(index) => {
-            colors[index as usize].unwrap_or_else(|| fallback_color(index as usize))
-        }
+        Color::Named(name) => palette_color(name as usize, colors, scheme),
+        Color::Indexed(index) => palette_color(index as usize, colors, scheme),
     };
     Color32::from_rgb(rgb.r, rgb.g, rgb.b)
+}
+
+fn palette_color(index: usize, colors: &Colors, scheme: TerminalColors) -> Rgb {
+    colors[index].unwrap_or_else(|| {
+        if scheme == TerminalColors::Light {
+            match index {
+                i if i == NamedColor::Background as usize => {
+                    return Rgb {
+                        r: 0xf4,
+                        g: 0xf7,
+                        b: 0xfd,
+                    };
+                }
+                i if [
+                    NamedColor::Foreground,
+                    NamedColor::BrightForeground,
+                    NamedColor::Cursor,
+                ]
+                .iter()
+                .any(|name| *name as usize == i) =>
+                {
+                    return Rgb {
+                        r: 0x17,
+                        g: 0x23,
+                        b: 0x3b,
+                    };
+                }
+                _ => {}
+            }
+        }
+        fallback_color(index)
+    })
 }
 
 fn fallback_color(index: usize) -> Rgb {
@@ -574,6 +591,29 @@ mod tests {
         assert_eq!(
             terminal_color(bg, &colors, TerminalColors::Light),
             Color32::from_rgb(1, 2, 3)
+        );
+    }
+
+    #[test]
+    fn default_color_queries_report_the_light_terminal_palette() {
+        let mut term = Terminal::default();
+        let queries = b"\x1b]10;?\x07\x1b]11;?\x07\x1b]12;?\x07";
+        assert_eq!(
+            term.advance(queries, TerminalColors::Dark)[1],
+            b"\x1b]11;rgb:1414/1515/1a1a\x07"
+        );
+        let replies = term.advance(queries, TerminalColors::Light);
+        assert_eq!(
+            replies,
+            [
+                b"\x1b]10;rgb:1717/2323/3b3b\x07".to_vec(),
+                b"\x1b]11;rgb:f4f4/f7f7/fdfd\x07".to_vec(),
+                b"\x1b]12;rgb:1717/2323/3b3b\x07".to_vec(),
+            ],
+        );
+        assert_eq!(
+            term.advance(b"\x1b]11;#010203\x07\x1b]11;?\x07", TerminalColors::Light),
+            [b"\x1b]11;rgb:0101/0202/0303\x07"]
         );
     }
 
@@ -741,7 +781,10 @@ mod tests {
     #[test]
     fn parses_remote_output_and_replies_to_cursor_query_without_local_pty() {
         let mut term = Terminal::default();
-        assert_eq!(term.advance(b"hello\x1b[6n"), [b"\x1b[1;6R"]);
+        assert_eq!(
+            term.advance(b"hello\x1b[6n", TerminalColors::Dark),
+            [b"\x1b[1;6R"]
+        );
         assert_eq!(
             term.term.grid()[Point::new(
                 alacritty_terminal::index::Line(0),
