@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod design;
 mod editor;
 mod instance;
 mod preferences;
@@ -58,6 +59,7 @@ fn main() -> eframe::Result {
     };
 
     run_native("Regulus", options, |ctx| {
+        design::install(&ctx.egui_ctx);
         Box::new(RegulusApp::load(&config_dir, &ctx.egui_ctx))
     })
 }

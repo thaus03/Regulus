@@ -106,3 +106,8 @@ Clique na área remota para enviar teclado e mouse. O tamanho da aba determina a
 - Assistente de IA integrado ao terminal, a avaliar após a estabilização do aplicativo.
 
 As decisões de arquitetura estão em [`docs/adr/`](docs/adr/). Licença [MIT](LICENSE).
+
+A interface utiliza [Inter](crates/regulus-ui/assets/fonts/Inter-OFL.txt),
+[JetBrains Mono](crates/regulus-ui/assets/fonts/JetBrainsMono-OFL.txt) e
+ícones [Phosphor](crates/regulus-ui/assets/fonts/Phosphor-MIT.txt) via
+[`egui-phosphor`](crates/regulus-ui/assets/fonts/egui-phosphor-MIT.txt).

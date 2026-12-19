@@ -8,11 +8,12 @@ use regulus_core::{Config, Entry, Folder, SessionTarget, Uuid};
 use regulus_vault::Vault;
 
 use crate::{
+    design::{self, icons},
     editor::SessionEditor,
     instance::Activation,
     preferences::{THEMES, load_theme, save_theme},
     rdp_tabs::RdpTabs,
-    sessions::{self, TreeAction},
+    sessions::{self, ProtocolFilter, TreeAction},
     ssh_tabs::SshTabs,
     vault_dialog::VaultDialog,
 };
@@ -28,11 +29,22 @@ pub struct RegulusApp {
     error: Option<String>,
     selected: Option<Uuid>,
     search: String,
+    folder: Option<Uuid>,
+    protocol_filter: ProtocolFilter,
+    help: Option<Help>,
     theme: egui::ThemePreference,
     theme_path: Option<PathBuf>,
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
+}
+
+#[derive(Clone, Copy)]
+enum Help {
+    About,
+    Shortcuts,
+    KnownHosts,
+    Logs,
 }
 
 enum Dialog {
@@ -134,48 +146,219 @@ impl RegulusApp {
     }
 
     pub(crate) fn show_sessions(&mut self, ctx: &egui::Context) {
-        let mut action = None;
-        egui::SidePanel::left("sessions")
-            .default_width(220.0)
-            .max_width(ctx.available_rect().width() * 0.4)
+        egui::SidePanel::left("navigation")
+            .exact_width((ctx.available_rect().width() * 0.30).min(190.0))
+            .frame(
+                egui::Frame::side_top_panel(&ctx.style())
+                    .fill(ctx.style().visuals.extreme_bg_color),
+            )
             .show(ctx, |ui| {
-                ui.heading("Sessões");
-                ui.add_enabled_ui(self.config_path.is_some(), |ui| {
-                    ui.menu_button("Novo", |ui| sessions::new_menu(ui, None, &mut action));
+                ui.add_space(14.0);
+                ui.weak("NAVEGAÇÃO");
+                if design::menu_item(ui, icons::CIRCLES_FOUR, "Hosts").clicked() {
+                    self.ssh.hide();
+                    self.rdp.hide();
+                }
+                ui.menu_button(format!("{}   Cofre", icons::VAULT), |ui| {
+                    self.vault_menu(ui)
                 });
+                if design::menu_item(ui, icons::SHIELD_CHECK, "Known hosts").clicked() {
+                    self.help = Some(Help::KnownHosts);
+                }
+                if design::menu_item(ui, icons::LIST_BULLETS, "Logs").clicked() {
+                    self.help = Some(Help::Logs);
+                }
+                if design::menu_item(ui, icons::QUESTION, "Ajuda").clicked() {
+                    self.help = Some(Help::Shortcuts);
+                }
+            });
+    }
+
+    fn hosts(&mut self, ui: &mut egui::Ui) {
+        let mut action = None;
+        if self.folder.is_some_and(|id| {
+            !matches!(
+                sessions::locate(&self.config.entries, id, None),
+                Some((_, Entry::Folder(_)))
+            )
+        }) {
+            self.folder = None;
+        }
+        let current_folder = self
+            .folder
+            .and_then(|id| sessions::locate(&self.config.entries, id, None));
+        let entries = match current_folder {
+            Some((_, Entry::Folder(folder))) => folder.entries.as_slice(),
+            _ => &self.config.entries,
+        };
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.add_space(14.0);
+            ui.horizontal(|ui| {
+                ui.vertical(|ui| {
+                    ui.weak("ÁREA DE TRABALHO");
+                    ui.label(design::title("Hosts", 36.0));
+                    ui.weak("Organize e acesse suas conexões SSH e RDP.");
+                });
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            self.config_path.is_some(),
+                            egui::Button::new(format!("{}  Novo host", icons::PLUS))
+                                .fill(ui.visuals().selection.bg_fill),
+                        )
+                        .clicked()
+                    {
+                        action = Some(TreeAction::AddSession(self.folder));
+                    }
+                });
+            });
+            ui.add_space(8.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.label(icons::MAGNIFYING_GLASS);
                 ui.add(
                     egui::TextEdit::singleline(&mut self.search)
                         .id(search_id())
-                        .desired_width(ui.available_width())
-                        .hint_text("Buscar nome ou host"),
+                        .desired_width(ui.available_width().clamp(112.0, 270.0))
+                        .hint_text("Buscar por nome ou endereço"),
                 );
-                ui.separator();
-
-                let query = self.search.trim().to_lowercase();
-                if self.config.entries.is_empty() {
-                    ui.label("Nenhuma sessão salva.");
-                } else if !self
-                    .config
-                    .entries
-                    .iter()
-                    .any(|entry| sessions::matches_tree(entry, &query))
-                {
-                    ui.label("Nenhum resultado.");
-                } else {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        sessions::show_tree(
-                            ui,
-                            &self.config.entries,
-                            &query,
-                            self.selected,
-                            &mut action,
-                        );
+                egui::ComboBox::from_id_salt("filter-host-protocol")
+                    .selected_text(
+                        ProtocolFilter::CHOICES
+                            .iter()
+                            .find(|(filter, _)| *filter == self.protocol_filter)
+                            .unwrap()
+                            .1,
+                    )
+                    .show_ui(ui, |ui| {
+                        for (filter, label) in ProtocolFilter::CHOICES {
+                            ui.selectable_value(&mut self.protocol_filter, filter, label);
+                        }
+                    });
+                ui.add_enabled_ui(self.config_path.is_some(), |ui| {
+                    if ui
+                        .button(format!("{}  Nova pasta", icons::FOLDER_SIMPLE_PLUS))
+                        .clicked()
+                    {
+                        action = Some(TreeAction::AddFolder(self.folder));
+                    }
+                });
+            });
+            if let Some((parent, Entry::Folder(folder))) = current_folder {
+                ui.horizontal(|ui| {
+                    if ui
+                        .button(format!("{}  Voltar", icons::CARET_LEFT))
+                        .clicked()
+                    {
+                        self.folder = parent;
+                    }
+                    ui.weak(&folder.name);
+                });
+            }
+            let query = self.search.trim().to_lowercase();
+            let columns = ((ui.available_width() / 240.0).floor() as usize).clamp(1, 3);
+            let width = (ui.available_width() - ui.spacing().item_spacing.x * (columns - 1) as f32)
+                / columns as f32;
+            let groups: Vec<_> = entries
+                .iter()
+                .filter_map(|entry| match entry {
+                    Entry::Folder(folder) if sessions::matches_tree(entry, &query) => Some(folder),
+                    _ => None,
+                })
+                .collect();
+            if !groups.is_empty() {
+                ui.add_space(8.0);
+                ui.label(design::title("Grupos", 17.0));
+                for group in groups.chunks(columns) {
+                    ui.horizontal(|ui| {
+                        for folder in group {
+                            let mut hosts = Vec::new();
+                            sessions::collect(&folder.entries, "", ProtocolFilter::All, &mut hosts);
+                            let card = sessions::card(
+                                ui,
+                                egui::vec2(width, 62.0),
+                                icons::FOLDER_SIMPLE,
+                                &folder.name,
+                                &format!("{} hosts", hosts.len()),
+                                None,
+                                false,
+                            );
+                            if card.clicked() {
+                                self.folder = Some(folder.id);
+                            }
+                            card.context_menu(|ui| {
+                                sessions::entry_menu(ui, folder.id, true, &mut action)
+                            });
+                        }
                     });
                 }
-            });
-
+            }
+            ui.add_space(8.0);
+            ui.label(design::title(
+                if self.folder.is_none() {
+                    "Todos os hosts"
+                } else {
+                    "Hosts na pasta"
+                },
+                17.0,
+            ));
+            let mut hosts = Vec::new();
+            sessions::collect(entries, &query, self.protocol_filter, &mut hosts);
+            if hosts.is_empty() {
+                ui.weak(if self.config.entries.is_empty() {
+                    "Nenhuma sessão salva."
+                } else {
+                    "Nenhum resultado."
+                });
+            }
+            for row in hosts.chunks(columns) {
+                ui.horizontal(|ui| {
+                    for session in row {
+                        let (pill, icon) = sessions::protocol(session);
+                        let connection = session.target.connection();
+                        let mut address = connection.host.clone();
+                        if let Some(username) = &connection.username {
+                            address = format!("{username}@{address}");
+                        }
+                        let card = sessions::card(
+                            ui,
+                            egui::vec2(width, 72.0),
+                            icon,
+                            &session.name,
+                            &address,
+                            Some(pill),
+                            self.selected == Some(session.id),
+                        );
+                        if card.double_clicked() {
+                            action = Some(TreeAction::Connect(session.id));
+                        } else if card.clicked() {
+                            action = Some(TreeAction::Select(session.id));
+                        }
+                        card.context_menu(|ui| {
+                            sessions::entry_menu(ui, session.id, false, &mut action)
+                        });
+                    }
+                });
+            }
+            if let Some((_, Entry::Session(session))) = self
+                .selected
+                .and_then(|id| sessions::locate(&self.config.entries, id, None))
+            {
+                ui.horizontal(|ui| {
+                    ui.label(&session.name);
+                    if ui.button("Conectar").clicked() {
+                        action = Some(TreeAction::Connect(session.id));
+                    }
+                    if let SessionTarget::Rdp(settings) = &session.target
+                        && ui.button("Abrir no cliente do sistema").clicked()
+                        && let Err(error) = regulus_rdp::launch_system_client(settings)
+                    {
+                        self.error = Some(error.to_string());
+                    }
+                });
+            }
+        });
         if let Some(action) = action {
-            self.tree_action(ctx, action);
+            self.tree_action(ui.ctx(), action);
         }
     }
 
@@ -429,55 +612,136 @@ impl RegulusApp {
         }
     }
 
-    fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
-            if let Some(vault) = &mut self.vault {
-                ui.menu_button("Cofre", |ui| {
-                    if vault.is_unlocked() {
-                        if ui.button("Bloquear").clicked() {
-                            vault.lock();
+    fn vault_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_min_width(242.0);
+        if let Some(vault) = &mut self.vault {
+            if vault.is_unlocked() {
+                if design::menu_item(ui, icons::LOCK_KEY, "Bloquear cofre").clicked() {
+                    vault.lock();
+                    ui.close();
+                }
+                if design::menu_item(ui, icons::KEY, "Trocar senha mestra…").clicked() {
+                    self.vault_dialog = Some(VaultDialog::change_password());
+                    ui.close();
+                }
+            } else if design::menu_item(ui, icons::LOCK_KEY_OPEN, "Abrir cofre…").clicked() {
+                self.vault_dialog = Some(VaultDialog::default());
+                ui.close();
+            }
+            #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
+            if ui.button("Esquecer senha lembrada").clicked() {
+                if let Err(error) = vault.forget_master_password() {
+                    self.error = Some(error.to_string());
+                }
+                ui.close();
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("toolbar").show(ctx, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(design::title(format!("{}  Regulus", icons::ASTERISK), 16.0));
+                ui.separator();
+                if self.vault.is_some() {
+                    ui.menu_button(format!("{}  Cofre", icons::VAULT), |ui| self.vault_menu(ui));
+                }
+                ui.menu_button(format!("{}  Configurações", icons::GEAR), |ui| {
+                    ui.set_min_width(235.0);
+                    for (theme, label) in THEMES {
+                        if ui.selectable_label(self.theme == theme, label).clicked() {
+                            if let Some(path) = &self.theme_path
+                                && let Err(error) = save_theme(path, theme)
+                            {
+                                self.error =
+                                    Some(format!("Não foi possível salvar o tema: {error}"));
+                            }
+                            self.theme = theme;
+                            ui.ctx().set_theme(theme);
                             ui.close();
                         }
-                        if ui.button("Trocar senha mestra…").clicked() {
-                            self.vault_dialog = Some(VaultDialog::change_password());
-                            ui.close();
-                        }
-                    } else if ui.button("Abrir…").clicked() {
-                        self.vault_dialog = Some(VaultDialog::default());
-                        ui.close();
-                    }
-                    #[cfg(all(
-                        feature = "keyring",
-                        any(target_os = "linux", target_os = "windows")
-                    ))]
-                    if ui.button("Esquecer senha lembrada").clicked() {
-                        if let Err(error) = vault.forget_master_password() {
-                            self.error = Some(error.to_string());
-                        }
-                        ui.close();
                     }
                 });
-            }
-            ui.menu_button("Aparência", |ui| {
-                for (theme, label) in THEMES {
-                    if ui.selectable_label(self.theme == theme, label).clicked() {
-                        if let Some(path) = &self.theme_path
-                            && let Err(error) = save_theme(path, theme)
-                        {
-                            self.error = Some(format!("Não foi possível salvar o tema: {error}"));
+                ui.menu_button(format!("{}  Ajuda", icons::QUESTION), |ui| {
+                    ui.set_min_width(178.0);
+                    for (item, icon, label) in [
+                        (Help::About, icons::INFO, "Sobre"),
+                        (Help::Shortcuts, icons::KEYBOARD, "Atalhos"),
+                    ] {
+                        if design::menu_item(ui, icon, label).clicked() {
+                            self.help = Some(item);
+                            ui.close();
                         }
-                        self.theme = theme;
-                        ui.ctx().set_theme(theme);
-                        ui.close();
                     }
-                }
-            });
-            ui.menu_button("Atalhos", |ui| {
-                for (_, _, binding, label) in SHORTCUTS {
-                    ui.label(format!("{binding} — {label}"));
-                }
+                });
             });
         });
+    }
+
+    fn show_help(&mut self, ctx: &egui::Context) {
+        let Some(help) = self.help else { return };
+        let modal = egui::Modal::new(egui::Id::new("workspace-info")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(480.0) - 32.0);
+            let title = match help {
+                Help::About => "Sobre o Regulus",
+                Help::Shortcuts => "Atalhos de teclado",
+                Help::KnownHosts => "Known hosts",
+                Help::Logs => "Logs",
+            };
+            ui.label(design::title(title, 22.0));
+            ui.separator();
+            match help {
+                Help::About => {
+                    ui.label(format!("Regulus {} · Windows e Linux", env!("CARGO_PKG_VERSION")));
+                    ui.label("Conexões SSH e RDP e transferências de arquivos por SFTP.");
+                    ui.label("Inter e JetBrains Mono: SIL OFL 1.1. Ícones Phosphor: MIT.");
+                    ui.hyperlink_to("Código e licenças no GitHub", "https://github.com/thaus03/Regulus");
+                }
+                Help::Shortcuts => {
+                    egui::Grid::new("shortcut-rows").striped(true).show(ui, |ui| {
+                        for (_, _, binding, label) in SHORTCUTS {
+                            ui.label(label);
+                            ui.monospace(binding);
+                            ui.end_row();
+                        }
+                    });
+                    ui.weak("Atalhos locais não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
+                }
+                Help::KnownHosts => {
+                    ui.weak("Chaves SSH salvas pelo Regulus neste dispositivo.");
+                    let result = self.config_path.as_deref().and_then(Path::parent).map(|dir| std::fs::read_to_string(dir.join("known_hosts")));
+                    match result {
+                        Some(Ok(entries)) => {
+                            egui::ScrollArea::vertical().max_height(220.0).show(ui, |ui| {
+                                for host in entries.lines().filter_map(|line| {
+                                    let mut fields = line.split_whitespace();
+                                    let first = fields.next()?;
+                                    if first.starts_with('#') { None }
+                                    else if first.starts_with('@') { fields.next() }
+                                    else { Some(first) }
+                                }) {
+                                    ui.monospace(host);
+                                }
+                            });
+                        }
+                        Some(Err(error)) if error.kind() != std::io::ErrorKind::NotFound => { ui.label(error.to_string()); }
+                        _ => { ui.weak("Nenhuma chave salva."); }
+                    }
+                }
+                Help::Logs => {
+                    ui.weak("Diagnóstico local desta execução.");
+                    ui.label(self.error.as_deref().unwrap_or("Nenhum erro do aplicativo registrado."));
+                }
+            }
+            ui.separator();
+            ui.button("Fechar").clicked()
+        });
+        if modal.inner || modal.should_close() {
+            self.help = None;
+        }
+    }
+
+    fn show_workspace(&mut self, ui: &mut egui::Ui) {
         if self.ssh.tabs(ui) {
             self.rdp.hide();
         }
@@ -505,30 +769,12 @@ impl RegulusApp {
         ) {
             return;
         }
-        if let Some((_, Entry::Session(session))) = self
-            .selected
-            .and_then(|id| sessions::locate(&self.config.entries, id, None))
-        {
-            let connection = session.target.connection();
-            ui.heading(&session.name);
-            ui.label(format!("{}:{}", connection.host, connection.port));
-            let connect = ui.button("Conectar").clicked();
-            if let SessionTarget::Rdp(settings) = &session.target
-                && ui.button("Abrir no cliente do sistema").clicked()
-                && let Err(error) = regulus_rdp::launch_system_client(settings)
-            {
-                self.error = Some(error.to_string());
-            }
-            if connect {
-                self.connect(ui.ctx(), session.id);
-            }
-        } else {
-            ui.centered_and_justified(|ui| ui.label("Nenhuma sessão aberta."));
-        }
+        self.hosts(ui);
     }
 
     fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
         self.dialog.is_some()
+            || self.help.is_some()
             || self.vault_dialog.is_some()
             || self.ssh.blocks_shortcuts()
             || self.rdp.blocks_shortcuts()
@@ -577,6 +823,7 @@ impl eframe::App for RegulusApp {
         self.ssh.poll(ctx);
         self.rdp.poll(ctx);
         let blocked = self.shortcuts_blocked(ctx);
+        self.top_bar(ctx);
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 
@@ -589,12 +836,17 @@ impl eframe::App for RegulusApp {
         } else {
             self.show_dialog(ctx);
         }
+        if self.dialog.is_none() && self.vault_dialog.is_none() {
+            self.show_help(ctx);
+        }
         if self.vault_dialog.is_none() && self.dialog.is_none() && !self.rdp.prompt(ctx) {
             self.ssh.prompt(ctx);
         }
         let blocked = blocked || self.shortcuts_blocked(ctx);
         match ctx.input_mut(|input| take_shortcut(&mut input.events, blocked)) {
             Some(Shortcut::FindSession) => {
+                self.ssh.hide();
+                self.rdp.hide();
                 ctx.memory_mut(|memory| memory.request_focus(search_id()))
             }
             Some(Shortcut::NewSession) if self.config_path.is_some() => {
@@ -654,6 +906,7 @@ mod tests {
         };
         let ctx = egui::Context::default();
         let mut frame = eframe::Frame::_new_kittest();
+        design::install(&ctx);
         let _ = ctx.run(egui::RawInput::default(), |ctx| {
             ctx.memory_mut(|memory| memory.request_focus(search_id()));
             app.update(ctx, &mut frame);
