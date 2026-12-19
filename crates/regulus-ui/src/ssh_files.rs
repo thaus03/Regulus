@@ -85,6 +85,25 @@ enum Dialog {
 }
 
 impl FilePanel {
+    #[cfg(test)]
+    pub fn with_pending_overwrite() -> Self {
+        let mut panel = Self::default();
+        panel.queue.push(Transfer {
+            label: "old upload".into(),
+            state: TransferState::ConfirmOverwrite {
+                command: Command::Upload {
+                    protocol: Protocol::Sftp,
+                    local: "sample".into(),
+                    remote: "/old-server/sample".into(),
+                    overwrite: false,
+                },
+                destination: "/old-server/sample".into(),
+            },
+            refresh: true,
+        });
+        panel
+    }
+
     pub fn has_dialog(&self) -> bool {
         self.dialog.is_some()
             || self

@@ -169,6 +169,8 @@ impl Tab {
         let ctx = ctx.clone();
         let size = self.terminal.size;
         self.terminal = Terminal::default();
+        self.files.disconnected();
+        self.prompt = None;
         self.connection =
             Some(
                 client.connect(settings.clone(), password, known_hosts, size, move || {
@@ -486,6 +488,49 @@ impl SshTabs {
 mod tests {
     use super::*;
     use regulus_core::{ConnectionSettings, SshSettings};
+
+    #[test]
+    fn reconnect_discards_the_old_servers_pending_sftp_confirmation() {
+        let ui = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let client = SshClient::new().unwrap();
+        let mut saved = Session {
+            id: Uuid::new_v4(),
+            name: "SSH".into(),
+            credential_id: None,
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+            }),
+        };
+        let mut tab = Tab {
+            alias: None,
+            id: Uuid::new_v4(),
+            session: saved.clone(),
+            connection: None,
+            terminal: Terminal::default(),
+            files: FilePanel::default(),
+            status: Status::Connecting,
+            prompt: None,
+            input_busy: None,
+        };
+        tab.start(&ui, &client, None, dir.path()).unwrap();
+        tab.status = Status::Connected;
+        tab.files = FilePanel::with_pending_overwrite();
+        assert!(tab.files.has_dialog());
+        if let SessionTarget::Ssh(settings) = &mut saved.target {
+            settings.connection.host = "127.0.0.2".into();
+        }
+        tab.refresh_session(&[Entry::Session(saved)]).unwrap();
+        tab.start(&ui, &client, None, dir.path()).unwrap();
+        assert!(!tab.files.has_dialog());
+        assert!(tab.files.open);
+    }
 
     #[test]
     fn reconnect_refreshes_credential_and_does_not_use_a_deleted_session() {
