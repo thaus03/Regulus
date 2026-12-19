@@ -322,15 +322,11 @@ impl FilePanel {
             )
             .show_inside(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
-                    let compact = ui.available_height() < 260.0;
-                    if compact {
-                        egui::ScrollArea::vertical()
-                            .id_salt("compact-panel")
-                            .min_scrolled_height(0.0)
-                            .show(ui, |ui| self.content(ui, client, true));
-                    } else {
-                        self.content(ui, client, false);
-                    }
+                    egui::ScrollArea::vertical()
+                        .id_salt("panel-content")
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| self.content(ui, client));
                 })
             });
         if enabled {
@@ -409,7 +405,7 @@ impl FilePanel {
         }
     }
 
-    fn content(&mut self, ui: &mut egui::Ui, client: &Client, short: bool) {
+    fn content(&mut self, ui: &mut egui::Ui, client: &Client) {
         let compact = ui.available_width() < PATH_MIN_WIDTH + TOOLBAR_ACTIONS_WIDTH;
         ui.horizontal(|ui| {
             if compact {
@@ -545,10 +541,9 @@ impl FilePanel {
         if let Some(message) = &self.message {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
-        let reserve = transfer_space(ui.available_height(), self.queue.is_empty());
-        let columns = FileColumns::new(ui.available_width() - 10.0);
+        let columns = FileColumns::new(ui.available_width());
         columns.header(ui);
-        directory_scroll(ui.available_height() - reserve, short).show(ui, |ui| {
+        ui.scope(|ui| {
             ui.spacing_mut().item_spacing.y = 0.0;
             if let Some(directory) = &self.directory {
                 for entry in &directory.entries {
@@ -613,8 +608,19 @@ impl FilePanel {
         if let Some(action) = action {
             self.request(client, action);
         }
+        let queue_height_id = ui.id().with("queue-height");
+        let previous_height = ui.data(|data| data.get_temp::<f32>(queue_height_id));
+        if let Some(height) = previous_height {
+            ui.add_space((ui.available_height() - height).max(0.0));
+        }
+        let start = ui.cursor().top();
         ui.separator();
         self.show_queue(ui);
+        let height = ui.cursor().top() - start;
+        if previous_height != Some(height) {
+            ui.data_mut(|data| data.insert_temp(queue_height_id, height));
+            ui.ctx().request_repaint();
+        }
     }
 
     fn show_queue(&mut self, ui: &mut egui::Ui) {
@@ -635,83 +641,79 @@ impl FilePanel {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), clear);
             });
         }
-        egui::ScrollArea::vertical()
-            .id_salt("queue")
-            .show(ui, |ui| {
-                for transfer in &mut self.queue {
-                    ui.horizontal(|ui| {
-                        let name_width = (ui.available_width() * 0.46).max(24.0);
-                        ui.add_sized(
-                            [name_width, 26.0],
-                            egui::Label::new(format!(
-                                "{}  {}",
-                                if transfer.refresh {
-                                    icons::UPLOAD_SIMPLE
-                                } else {
-                                    icons::DOWNLOAD_SIMPLE
-                                },
-                                transfer.label
-                            ))
-                            .truncate(),
-                        )
-                        .on_hover_text(&transfer.label);
-                        match &mut transfer.state {
-                            TransferState::Queued(_) => {
-                                ui.label("Na fila");
-                                if ui.small_button("Cancelar").clicked() {
-                                    transfer.state =
-                                        TransferState::Finished("Transferência cancelada.".into());
-                                }
-                            }
-                            TransferState::Running {
-                                request,
-                                cancelling,
-                                ..
-                            } => {
-                                let progress = *request.progress.borrow();
-                                if let Some(total) = progress.total {
-                                    let fraction = if total == 0 {
-                                        1.0
-                                    } else {
-                                        (progress.bytes as f64 / total as f64) as f32
-                                    };
-                                    ui.add(
-                                        egui::ProgressBar::new(fraction)
-                                            .show_percentage()
-                                            .desired_width((ui.available_width() - 76.0).max(28.0)),
-                                    )
-                                    .on_hover_text(format!("{} / {total} B", progress.bytes));
-                                } else if progress.bytes != 0 {
-                                    ui.label(format!("{} B", progress.bytes));
-                                } else {
-                                    ui.label("Preparando…");
-                                }
-                                if ui
-                                    .add_enabled(
-                                        !*cancelling,
-                                        egui::Button::new(if *cancelling {
-                                            "Cancelando…"
-                                        } else {
-                                            "Cancelar"
-                                        }),
-                                    )
-                                    .clicked()
-                                {
-                                    request.cancel();
-                                    *cancelling = true;
-                                }
-                            }
-                            TransferState::Finished(text) => {
-                                ui.add(egui::Label::new(text.as_str()).truncate())
-                                    .on_hover_text(text.as_str());
-                            }
-                            TransferState::ConfirmOverwrite { .. } => {
-                                ui.weak("Aguardando confirmação");
-                            }
+        for transfer in &mut self.queue {
+            ui.horizontal_wrapped(|ui| {
+                let name_width = (ui.available_width() * 0.46).max(24.0);
+                ui.add_sized(
+                    [name_width, 26.0],
+                    egui::Label::new(format!(
+                        "{}  {}",
+                        if transfer.refresh {
+                            icons::UPLOAD_SIMPLE
+                        } else {
+                            icons::DOWNLOAD_SIMPLE
+                        },
+                        transfer.label
+                    ))
+                    .truncate(),
+                )
+                .on_hover_text(&transfer.label);
+                match &mut transfer.state {
+                    TransferState::Queued(_) => {
+                        ui.label("Na fila");
+                        if ui.small_button("Cancelar").clicked() {
+                            transfer.state =
+                                TransferState::Finished("Transferência cancelada.".into());
                         }
-                    });
+                    }
+                    TransferState::Running {
+                        request,
+                        cancelling,
+                        ..
+                    } => {
+                        let progress = *request.progress.borrow();
+                        if let Some(total) = progress.total {
+                            let fraction = if total == 0 {
+                                1.0
+                            } else {
+                                (progress.bytes as f64 / total as f64) as f32
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(fraction)
+                                    .show_percentage()
+                                    .desired_width((ui.available_width() - 76.0).max(28.0)),
+                            )
+                            .on_hover_text(format!("{} / {total} B", progress.bytes));
+                        } else if progress.bytes != 0 {
+                            ui.label(format!("{} B", progress.bytes));
+                        } else {
+                            ui.label("Preparando…");
+                        }
+                        if ui
+                            .add_enabled(
+                                !*cancelling,
+                                egui::Button::new(if *cancelling {
+                                    "Cancelando…"
+                                } else {
+                                    "Cancelar"
+                                }),
+                            )
+                            .clicked()
+                        {
+                            request.cancel();
+                            *cancelling = true;
+                        }
+                    }
+                    TransferState::Finished(text) => {
+                        ui.add(egui::Label::new(text.as_str()).truncate())
+                            .on_hover_text(text.as_str());
+                    }
+                    TransferState::ConfirmOverwrite { .. } => {
+                        ui.weak("Aguardando confirmação");
+                    }
                 }
             });
+        }
     }
 
     fn show_dialog(&mut self, ui: &egui::Ui, id: egui::Id, client: &Client) {
@@ -875,23 +877,6 @@ fn path_width(available: f32) -> f32 {
     } else {
         available
     }
-}
-
-fn transfer_space(available: f32, empty: bool) -> f32 {
-    if empty {
-        36.0
-    } else {
-        (available * 0.4).max(50.0)
-    }
-}
-
-fn directory_scroll(available: f32, short: bool) -> egui::ScrollArea {
-    let minimum = if short { 96.0 } else { 0.0 };
-    egui::ScrollArea::vertical()
-        .id_salt("directory")
-        .max_height(available.max(minimum))
-        .min_scrolled_height(minimum)
-        .auto_shrink([false, false])
 }
 
 fn path_tail(ui: &egui::Ui, path: &str, width: f32) -> String {
@@ -1119,29 +1104,124 @@ mod tests {
         assert_eq!(path_width(440.0), 300.0);
     }
 
-    #[test]
-    fn empty_queue_leaves_room_for_file_rows_after_a_wrapped_toolbar() {
-        let after_toolbar = 100.0;
-        let header = 32.0;
-        assert!(after_toolbar - header - transfer_space(after_toolbar, true) >= 32.0);
-    }
-
-    #[test]
-    fn short_panel_directory_keeps_rows_inside_the_outer_scroll_area() {
-        let ctx = egui::Context::default();
-        let _ = ctx.run(Default::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                let mut area = ui.new_child(egui::UiBuilder::new().max_rect(
-                    egui::Rect::from_min_size(ui.cursor().min, egui::vec2(140.0, 20.0)),
-                ));
-                let output = directory_scroll(area.available_height(), true)
-                    .show(&mut area, |ui| ui.label("remote.txt"));
-                assert!(output.inner_rect.height() >= 32.0);
-            });
-        });
-    }
-
     use super::*;
+
+    #[test]
+    fn last_transfer_can_be_cancelled_in_small_windows() {
+        use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
+        use regulus_ssh::{KnownHosts, Size, SshClient};
+
+        let client = SshClient::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let connection = client.connect(
+            SshSettings {
+                connection: ConnectionSettings {
+                    host: "127.0.0.1".into(),
+                    port: 0,
+                    username: Some("tester".into()),
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+            },
+            None,
+            KnownHosts {
+                openssh: None,
+                regulus: dir.path().join("known_hosts"),
+            },
+            Size::default(),
+            || {},
+        );
+        for (width, height) in [
+            (480.0, 320.0),
+            (480.0, 440.0),
+            (600.0, 480.0),
+            (760.0, 530.0),
+        ] {
+            let mut panel = FilePanel::default();
+            for index in 0..12 {
+                panel.queue(
+                    format!("Arquivo {index}"),
+                    Command::Download {
+                        protocol: Protocol::Sftp,
+                        remote: format!("/file-{index}"),
+                        local: format!("file-{index}").into(),
+                        overwrite: false,
+                    },
+                    false,
+                );
+            }
+            let ctx = egui::Context::default();
+            design::install(&ctx);
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
+            let mut frame = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::TopBottomPanel::top("test-toolbar")
+                            .exact_height(106.0)
+                            .show(ctx, |_| {});
+                        egui::TopBottomPanel::bottom("test-status")
+                            .exact_height(22.0)
+                            .show(ctx, |_| {});
+                        egui::SidePanel::left("test-navigation")
+                            .exact_width(140.0)
+                            .show(ctx, |_| {});
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            panel.show(ui, Some(&connection.files), true, true);
+                        });
+                    },
+                )
+            };
+            let pointer = egui::pos2(width - 52.0, height - 55.0);
+            let _ = frame(vec![egui::Event::PointerMoved(pointer)]);
+            let mut output = frame(vec![]);
+            for _ in 0..5 {
+                output = frame(vec![egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -750.0),
+                    modifiers: egui::Modifiers::NONE,
+                }]);
+            }
+            let cancel = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text)
+                        if text.galley.text() == "Cancelar"
+                            && shape
+                                .clip_rect
+                                .contains_rect(text.galley.rect.translate(text.pos.to_vec2())) =>
+                    {
+                        Some(text.galley.rect.center() + text.pos.to_vec2())
+                    }
+                    _ => None,
+                })
+                .max_by(|a, b| a.y.total_cmp(&b.y))
+                .unwrap_or_else(|| panic!("no visible Cancelar at {width}×{height}"));
+            let event = |pressed| egui::Event::PointerButton {
+                pos: cancel,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            let _ = frame(vec![
+                egui::Event::PointerMoved(cancel),
+                event(true),
+                event(false),
+            ]);
+            assert!(
+                matches!(
+                    panel.queue.last().unwrap().state,
+                    TransferState::Finished(_)
+                ),
+                "last transfer was not reachable at {width}×{height}"
+            );
+        }
+    }
 
     #[test]
     fn only_an_explicit_overwrite_confirmation_requeues_with_permission() {
