@@ -91,10 +91,12 @@ impl LocalClipboard {
             .map(|paste| self.accepted.then_some(paste.modifiers).ok_or(()))
     }
 
-    pub fn remote_offer(&mut self, request_text: bool) -> bool {
+    pub fn remote_offer(&mut self, has_formats: bool, request_text: bool) -> bool {
         self.accepted = false;
-        self.text = None;
-        self.pending_paste = None;
+        if has_formats {
+            self.text = None;
+            self.pending_paste = None;
+        }
         match self.remote_request {
             RemoteTextRequest::Idle if request_text => {
                 self.remote_request = RemoteTextRequest::Current;
@@ -135,26 +137,26 @@ mod tests {
     #[test]
     fn new_remote_offer_discards_stale_responses() {
         let mut local = LocalClipboard::default();
-        assert!(local.remote_offer(true));
+        assert!(local.remote_offer(true, true));
         assert_eq!(
             local.remote_response(Some("old".into())),
             (Some("old".into()), false)
         );
-        assert!(!local.remote_offer(false));
+        assert!(!local.remote_offer(true, false));
 
-        assert!(local.remote_offer(true));
-        assert!(!local.remote_offer(false));
+        assert!(local.remote_offer(true, true));
+        assert!(!local.remote_offer(true, false));
         assert_eq!(local.remote_response(Some("stale".into())), (None, false));
 
-        assert!(local.remote_offer(true));
-        assert!(!local.remote_offer(true));
+        assert!(local.remote_offer(true, true));
+        assert!(!local.remote_offer(true, true));
         assert_eq!(local.remote_response(None), (None, true));
         assert_eq!(
             local.remote_response(Some("latest".into())),
             (Some("latest".into()), false)
         );
 
-        assert!(local.remote_offer(true));
+        assert!(local.remote_offer(true, true));
         local.advertised(Some("local".into()), None);
         assert_eq!(local.remote_response(Some("stale".into())), (None, false));
     }
@@ -182,15 +184,39 @@ mod tests {
         assert_eq!(local.acknowledge(true), Some(Ok(modifiers)));
         assert!(local.already_accepted("new"));
         assert_eq!(local.acknowledge(true), None);
-        assert!(!local.remote_offer(false));
+        assert!(!local.remote_offer(true, false));
         assert!(!local.already_accepted("new"));
+    }
+
+    #[test]
+    fn empty_format_list_does_not_cancel_a_pending_local_paste() {
+        let mut backend = Clipboard::default();
+        backend.on_remote_copy(&[]);
+        assert!(matches!(
+            backend.actions.as_slice(),
+            [ClipboardAction::RemoteOffer {
+                has_formats: false,
+                has_text: false
+            }]
+        ));
+        let mut local = LocalClipboard::default();
+        let modifiers = PasteModifiers::default();
+        local.advertised(
+            Some("local".into()),
+            Some(PendingPaste {
+                deadline: Instant::now(),
+                modifiers,
+            }),
+        );
+        assert!(!local.remote_offer(false, false));
+        assert_eq!(local.acknowledge(true), Some(Ok(modifiers)));
     }
 }
 
 pub(crate) enum ClipboardAction {
     Advertise,
     Acknowledged(bool),
-    RemoteOffer(bool),
+    RemoteOffer { has_formats: bool, has_text: bool },
     Provide(ClipboardFormatId),
     Receive(Option<String>),
     DenyFile(u32),
@@ -235,9 +261,10 @@ impl CliprdrBackend for Clipboard {
     }
     fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
     fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
-        self.actions.push(ClipboardAction::RemoteOffer(
-            formats.iter().any(|format| format.id() == TEXT),
-        ));
+        self.actions.push(ClipboardAction::RemoteOffer {
+            has_formats: !formats.is_empty(),
+            has_text: formats.iter().any(|format| format.id() == TEXT),
+        });
     }
     fn on_format_data_request(&mut self, request: FormatDataRequest) {
         self.actions.push(ClipboardAction::Provide(request.format));

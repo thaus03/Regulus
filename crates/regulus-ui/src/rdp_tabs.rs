@@ -57,6 +57,17 @@ enum ClipboardOwner {
 }
 
 impl ClipboardOwner {
+    fn remote_offer(
+        has_formats: bool,
+        snapshot: impl FnOnce() -> Result<Option<String>, arboard::Error>,
+    ) -> Self {
+        if has_formats {
+            snapshot().map_or(Self::Local, Self::Remote)
+        } else {
+            Self::Local
+        }
+    }
+
     fn retains_remote(&mut self, current: Option<&str>) -> bool {
         if matches!(self, Self::Remote(snapshot) if snapshot.as_deref() == current) {
             return true;
@@ -330,10 +341,10 @@ impl Tab {
                     self.status = "Conectado".into();
                 }
                 Event::ResizeUnsupported => self.reconnect = true,
-                Event::ClipboardOffered => {
+                Event::ClipboardOffered { has_formats } => {
                     self.clipboard = None;
-                    self.clipboard_owner = local_clipboard_text()
-                        .map_or(ClipboardOwner::Local, ClipboardOwner::Remote);
+                    self.clipboard_owner =
+                        ClipboardOwner::remote_offer(has_formats, local_clipboard_text);
                 }
                 Event::Clipboard(text) => self.clipboard = Some(text),
                 Event::ClipboardUnavailable(reason) => self.status = reason.into(),
@@ -762,6 +773,17 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn empty_remote_format_list_leaves_paste_on_the_local_offer_path() {
+        let modifiers = PasteModifiers::default();
+        let mut owner =
+            ClipboardOwner::remote_offer(false, || panic!("no snapshot for an empty list"));
+        assert!(matches!(
+            owner.paste("local text", modifiers),
+            Command::Paste(text, sent) if text == "local text" && sent == modifiers
+        ));
+    }
 
     #[test]
     fn remote_text_and_images_own_paste_until_local_text_changes() {

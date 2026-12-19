@@ -85,7 +85,9 @@ pub enum Event {
     },
     Connected,
     ResizeUnsupported,
-    ClipboardOffered,
+    ClipboardOffered {
+        has_formats: bool,
+    },
     Clipboard(String),
     ClipboardUnavailable(&'static str),
     Closed(String),
@@ -779,10 +781,15 @@ async fn drain_clipboard(
                 }
                 continue;
             }
-            ClipboardAction::RemoteOffer(has_text) => {
-                paste = None;
-                notify(events, wake, Event::ClipboardOffered);
-                if !local.remote_offer(has_text && channel.is_ready()) {
+            ClipboardAction::RemoteOffer {
+                has_formats,
+                has_text,
+            } => {
+                if has_formats {
+                    paste = None;
+                }
+                notify(events, wake, Event::ClipboardOffered { has_formats });
+                if !local.remote_offer(has_formats, has_text && channel.is_ready()) {
                     continue;
                 }
                 channel.initiate_paste(clipboard::TEXT)
