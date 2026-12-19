@@ -1,6 +1,137 @@
 use std::{fs, io, path::Path};
 
 use eframe::egui::ThemePreference;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RightClick {
+    #[default]
+    Paste,
+    Menu,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalColors {
+    #[default]
+    Dark,
+    Light,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct Preferences {
+    pub terminal_size: u8,
+    pub terminal_colors: TerminalColors,
+    pub terminal_custom_font: bool,
+    pub right_click: RightClick,
+    pub copy_selection: bool,
+    pub confirm_overwrite: bool,
+    pub vault_timeout_minutes: u8,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            terminal_size: 14,
+            terminal_colors: TerminalColors::Dark,
+            terminal_custom_font: true,
+            right_click: RightClick::Paste,
+            copy_selection: true,
+            confirm_overwrite: true,
+            vault_timeout_minutes: 0,
+        }
+    }
+}
+
+impl Preferences {
+    pub fn show(&mut self, ui: &mut eframe::egui::Ui, theme: &mut ThemePreference) {
+        use eframe::egui::{ComboBox, DragValue};
+        ui.separator();
+        ui.strong("Aparência");
+        ui.horizontal(|ui| {
+            ui.label("Tema");
+            ComboBox::from_id_salt("pref-theme")
+                .selected_text(THEMES.iter().find(|entry| entry.0 == *theme).unwrap().1)
+                .show_ui(ui, |ui| {
+                    for (value, label) in THEMES {
+                        ui.selectable_value(theme, value, label);
+                    }
+                });
+        });
+        ui.separator();
+        ui.strong("Terminal");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Fonte");
+            ui.selectable_value(&mut self.terminal_custom_font, true, "JetBrains Mono");
+            ui.selectable_value(&mut self.terminal_custom_font, false, "Padrão do egui");
+        });
+        ui.horizontal(|ui| {
+            ui.label("Tamanho da fonte");
+            ui.add(DragValue::new(&mut self.terminal_size).range(8..=32));
+        });
+        ui.horizontal(|ui| {
+            ui.label("Esquema de cores");
+            ui.selectable_value(&mut self.terminal_colors, TerminalColors::Dark, "Escuro");
+            ui.selectable_value(&mut self.terminal_colors, TerminalColors::Light, "Claro");
+        });
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Botão direito");
+            ui.selectable_value(&mut self.right_click, RightClick::Paste, "Colar");
+            ui.selectable_value(&mut self.right_click, RightClick::Menu, "Menu de contexto");
+        });
+        ui.checkbox(&mut self.copy_selection, "Copiar texto ao selecionar");
+        ui.separator();
+        ui.strong("SFTP");
+        ui.checkbox(
+            &mut self.confirm_overwrite,
+            "Permitir sobrescrita somente após confirmação",
+        );
+        ui.weak("Desmarque para recusar sobrescritas.");
+        ui.separator();
+        ui.strong("Segurança");
+        ui.horizontal_wrapped(|ui| {
+            ui.label("Bloqueio automático do cofre");
+            ComboBox::from_id_salt("pref-vault-timeout")
+                .selected_text(timeout_label(self.vault_timeout_minutes))
+                .show_ui(ui, |ui| {
+                    for mins in [0, 5, 15, 30] {
+                        ui.selectable_value(
+                            &mut self.vault_timeout_minutes,
+                            mins,
+                            timeout_label(mins),
+                        );
+                    }
+                });
+        });
+    }
+
+    pub fn load(path: &Path) -> io::Result<Self> {
+        match fs::read_to_string(path) {
+            Ok(value) => {
+                let mut prefs: Self = toml::from_str(&value).map_err(io::Error::other)?;
+                prefs.terminal_size = prefs.terminal_size.clamp(8, 32);
+                Ok(prefs)
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> io::Result<()> {
+        let value = toml::to_string(self).map_err(io::Error::other)?;
+        regulus_core::write_atomic(path, value.as_bytes(), true)
+    }
+}
+
+fn timeout_label(mins: u8) -> String {
+    if mins == 0 {
+        "Desativado".into()
+    } else {
+        format!("Após {mins} min de inatividade")
+    }
+}
 
 pub const THEMES: [(ThemePreference, &str); 3] = [
     (ThemePreference::System, "Sistema"),
@@ -110,6 +241,26 @@ fn linux_theme(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editor_preferences_defaults_and_round_trip() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let baseline = Preferences::load(&path).unwrap();
+        assert!(baseline.copy_selection);
+        assert_eq!(baseline.right_click, RightClick::Paste);
+        let customized = Preferences {
+            terminal_size: 19,
+            terminal_colors: TerminalColors::Light,
+            terminal_custom_font: false,
+            right_click: RightClick::Menu,
+            copy_selection: false,
+            confirm_overwrite: false,
+            vault_timeout_minutes: 15,
+        };
+        customized.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap(), customized);
+    }
 
     #[cfg(target_os = "linux")]
     #[test]

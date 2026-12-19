@@ -4,7 +4,10 @@ use regulus_core::{
 };
 use zeroize::Zeroizing;
 
-use crate::secret_input::password_field;
+use crate::{
+    design::{self, icons},
+    secret_input::password_field,
+};
 
 #[derive(Clone, Copy, PartialEq)]
 enum Protocol {
@@ -86,17 +89,22 @@ impl SessionEditor {
         editor
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui) {
-        ui.heading(if self.existing.is_some() {
-            "Editar sessão"
-        } else {
-            "Nova sessão"
-        });
+    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str) {
+        ui.weak("CADASTRO DE SERVIDOR");
+        ui.label(design::title(
+            if self.existing.is_some() {
+                "Editar host"
+            } else {
+                "Novo host"
+            },
+            23.0,
+        ));
 
         let mut protocol = self.protocol;
         ui.horizontal(|ui| {
             ui.selectable_value(&mut protocol, Protocol::Ssh, "SSH");
             ui.selectable_value(&mut protocol, Protocol::Rdp, "RDP");
+            ui.weak(format!("{}  Pasta: {folder}", icons::FOLDER_SIMPLE));
         });
         if protocol != self.protocol {
             if (protocol == Protocol::Ssh && self.port == "3389")
@@ -112,36 +120,50 @@ impl SessionEditor {
             self.protocol = protocol;
         }
 
-        egui::Grid::new("session_fields").show(ui, |ui| {
-            text_row(ui, "Nome", &mut self.name);
-            text_row(ui, "Host", &mut self.host);
-            text_row(ui, "Porta", &mut self.port);
-            text_row(ui, "Usuário", &mut self.username);
-
-            if self.protocol == Protocol::Rdp {
-                text_row(ui, "Domínio", &mut self.domain);
+        ui.separator();
+        ui.strong("Conexão");
+        let width = ui.available_width();
+        text_field(ui, "Nome", &mut self.name, width);
+        let wide = (width - ui.spacing().item_spacing.x) * 0.67;
+        let narrow = width - wide - ui.spacing().item_spacing.x;
+        ui.horizontal(|ui| {
+            text_field(ui, "Host", &mut self.host, wide);
+            text_field(ui, "Porta", &mut self.port, narrow);
+        });
+        ui.horizontal(|ui| {
+            text_field(ui, "Usuário (opcional)", &mut self.username, wide);
+            if protocol == Protocol::Rdp {
+                text_field(ui, "Domínio (opcional)", &mut self.domain, narrow);
             } else {
-                text_row(ui, "Keepalive (s, 0 desativa)", &mut self.keepalive);
-                ui.label("Autenticação");
-                self.show_auth(ui);
-                ui.end_row();
-                if self.auth == Auth::Key {
-                    text_row(ui, "Caminho da chave", &mut self.key_path);
-                }
-            }
-            if self.accepts_password() {
-                ui.label("Senha");
-                ui.add_enabled_ui(!self.forget_password, |ui| {
-                    let hint = if self.original_credential.is_some() {
-                        "Em branco para manter"
-                    } else {
-                        "Opcional"
-                    };
-                    password_field(ui, &mut self.password, hint);
-                });
-                ui.end_row();
+                text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
             }
         });
+        if protocol == Protocol::Ssh {
+            ui.weak("Use 0 para desativar o keepalive.");
+        }
+        ui.separator();
+        ui.strong("Autenticação");
+        if protocol == Protocol::Ssh {
+            self.show_auth(ui);
+            if self.auth == Auth::Key {
+                text_field(ui, "Caminho da chave", &mut self.key_path, width);
+            }
+        }
+        if self.accepts_password() {
+            ui.weak("Senha (opcional)");
+            ui.add_enabled_ui(!self.forget_password, |ui| {
+                let hint = if self.original_credential.is_some() {
+                    "Em branco para manter"
+                } else {
+                    "Informe uma senha"
+                };
+                password_field(ui, &mut self.password, hint);
+            });
+            ui.weak(format!(
+                "{}  Se informada, a senha será salva no cofre desbloqueado.",
+                icons::VAULT
+            ));
+        }
 
         if self.original_credential.is_some() && self.accepts_password() {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
@@ -239,10 +261,12 @@ impl SessionEditor {
     }
 }
 
-fn text_row(ui: &mut egui::Ui, label: &str, value: &mut String) {
-    ui.label(label);
-    ui.text_edit_singleline(value);
-    ui.end_row();
+fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
+    ui.vertical(|ui| {
+        ui.set_width(width);
+        ui.weak(label);
+        ui.add(egui::TextEdit::singleline(value).desired_width(width));
+    });
 }
 
 fn optional_field(value: &str) -> Option<String> {

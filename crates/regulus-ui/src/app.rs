@@ -1,6 +1,7 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
 
 use eframe::egui;
@@ -11,7 +12,7 @@ use crate::{
     design::{self, icons},
     editor::SessionEditor,
     instance::Activation,
-    preferences::{THEMES, load_theme, save_theme},
+    preferences::{Preferences, load_theme, save_theme},
     rdp_tabs::RdpTabs,
     sessions::{self, ProtocolFilter, TreeAction},
     ssh_tabs::SshTabs,
@@ -34,6 +35,9 @@ pub struct RegulusApp {
     help: Option<Help>,
     theme: egui::ThemePreference,
     theme_path: Option<PathBuf>,
+    preferences: Preferences,
+    settings: Option<(egui::ThemePreference, Preferences)>,
+    vault_activity: Option<Instant>,
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
@@ -133,6 +137,12 @@ impl RegulusApp {
             Err(error) => eprintln!("Não foi possível ler o tema: {error}"),
         }
         app.theme_path = Some(theme_path);
+        match Preferences::load(&dir.join("preferences.toml")) {
+            Ok(preferences) => app.preferences = preferences,
+            Err(error) => {
+                app.error = Some(format!("Não foi possível ler as preferências: {error}"))
+            }
+        }
         ctx.set_theme(app.theme);
         #[cfg(target_os = "linux")]
         crate::preferences::detect_system_theme(ctx.clone());
@@ -437,11 +447,21 @@ impl RegulusApp {
             .is_some_and(|vault| !vault.is_unlocked())
             && !matches!(dialog, Dialog::Folder { .. });
         let modal = egui::Modal::new(egui::Id::new("session_action")).show(ctx, |ui| {
-            ui.set_max_width(420.0);
+            ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
             let button = match &mut dialog {
                 Dialog::Session(editor) => {
-                    editor.show(ui);
-                    "Salvar"
+                    let folder = editor
+                        .parent
+                        .and_then(|id| sessions::locate(&self.config.entries, id, None))
+                        .and_then(|(_, entry)| match entry {
+                            Entry::Folder(folder) => Some(folder.name.as_str()),
+                            _ => None,
+                        })
+                        .unwrap_or("Raiz");
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 130.0).max(100.0))
+                        .show(ui, |ui| editor.show(ui, folder));
+                    "Salvar host"
                 }
                 Dialog::Folder { name, existing, .. } => {
                     ui.heading(if existing.is_some() {
@@ -648,16 +668,14 @@ impl RegulusApp {
                 }
                 ui.menu_button(format!("{}  Configurações", icons::GEAR), |ui| {
                     ui.set_min_width(235.0);
-                    for (theme, label) in THEMES {
-                        if ui.selectable_label(self.theme == theme, label).clicked() {
-                            if let Some(path) = &self.theme_path
-                                && let Err(error) = save_theme(path, theme)
-                            {
-                                self.error =
-                                    Some(format!("Não foi possível salvar o tema: {error}"));
-                            }
-                            self.theme = theme;
-                            ui.ctx().set_theme(theme);
+                    for (icon, label) in [
+                        (icons::PALETTE, "Aparência"),
+                        (icons::TERMINAL_WINDOW, "Terminal"),
+                        (icons::FOLDER_SIMPLE, "SFTP"),
+                        (icons::SHIELD_CHECK, "Segurança"),
+                    ] {
+                        if design::menu_item(ui, icon, label).clicked() {
+                            self.settings = Some((self.theme, self.preferences));
                             ui.close();
                         }
                     }
@@ -741,6 +759,88 @@ impl RegulusApp {
         }
     }
 
+    fn show_settings(&mut self, ctx: &egui::Context) {
+        let Some((theme, prefs)) = &mut self.settings else {
+            return;
+        };
+        let modal = egui::Modal::new(egui::Id::new("local-preferences")).show(ctx, |ui| {
+            ui.set_width(ctx.content_rect().width().min(620.0) - 32.0);
+            ui.label(design::title("Configurações", 22.0));
+            ui.weak("Preferências locais");
+            egui::ScrollArea::vertical()
+                .max_height((ctx.content_rect().height() - 130.0).max(100.0))
+                .show(ui, |ui| prefs.show(ui, theme));
+            ui.separator();
+            ui.horizontal(|ui| {
+                (
+                    ui.button("Cancelar").clicked(),
+                    ui.button("Salvar").clicked(),
+                )
+            })
+            .inner
+        });
+        if modal.inner.0 || modal.should_close() {
+            self.settings = None;
+        } else if modal.inner.1 {
+            if let Some(path) = &self.theme_path {
+                let saved = prefs
+                    .save(&path.with_file_name("preferences.toml"))
+                    .and_then(|()| save_theme(path, *theme));
+                if let Err(error) = saved {
+                    self.error = Some(format!("Não foi possível salvar as preferências: {error}"));
+                    self.settings = None;
+                    return;
+                }
+            }
+            self.preferences = *prefs;
+            self.theme = *theme;
+            ctx.set_theme(*theme);
+            self.vault_activity = None;
+            self.settings = None;
+        }
+    }
+
+    fn auto_lock_vault(&mut self, ctx: &egui::Context) {
+        let Some(vault) = self.vault.as_mut().filter(|vault| vault.is_unlocked()) else {
+            self.vault_activity = None;
+            return;
+        };
+        if self.preferences.vault_timeout_minutes == 0 {
+            self.vault_activity = None;
+            return;
+        }
+        let timeout = Duration::from_secs(u64::from(self.preferences.vault_timeout_minutes) * 60);
+        let elapsed = self
+            .vault_activity
+            .get_or_insert_with(Instant::now)
+            .elapsed();
+        if elapsed >= timeout {
+            vault.lock();
+            self.vault_dialog = None;
+            self.vault_activity = None;
+            return;
+        }
+        if ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::PointerMoved(_)
+                        | egui::Event::PointerButton { .. }
+                        | egui::Event::MouseWheel { .. }
+                        | egui::Event::Key { .. }
+                        | egui::Event::Text(_)
+                        | egui::Event::Touch { .. }
+                        | egui::Event::Ime(_)
+                )
+            })
+        }) {
+            self.vault_activity = Some(Instant::now());
+            ctx.request_repaint_after(timeout);
+        } else {
+            ctx.request_repaint_after(timeout - elapsed);
+        }
+    }
+
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
         if self.ssh.tabs(ui) {
             self.rdp.hide();
@@ -756,7 +856,10 @@ impl RegulusApp {
             ui,
             &self.config.entries,
             self.vault.as_ref(),
-            self.dialog.is_some() || self.vault_dialog.is_some(),
+            self.dialog.is_some()
+                || self.vault_dialog.is_some()
+                || self.help.is_some()
+                || self.settings.is_some(),
         ) {
             return;
         }
@@ -765,7 +868,10 @@ impl RegulusApp {
             &self.config.entries,
             self.vault.as_ref(),
             self.config_path.as_deref().and_then(Path::parent),
-            self.dialog.is_some() || self.vault_dialog.is_some(),
+            self.dialog.is_some()
+                || self.vault_dialog.is_some()
+                || self.help.is_some()
+                || self.settings.is_some(),
         ) {
             return;
         }
@@ -775,6 +881,7 @@ impl RegulusApp {
     fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
         self.dialog.is_some()
             || self.help.is_some()
+            || self.settings.is_some()
             || self.vault_dialog.is_some()
             || self.ssh.blocks_shortcuts()
             || self.rdp.blocks_shortcuts()
@@ -822,6 +929,7 @@ impl eframe::App for RegulusApp {
         }
         self.ssh.poll(ctx);
         self.rdp.poll(ctx);
+        self.auto_lock_vault(ctx);
         let blocked = self.shortcuts_blocked(ctx);
         self.top_bar(ctx);
         self.show_sessions(ctx);
@@ -838,8 +946,14 @@ impl eframe::App for RegulusApp {
         }
         if self.dialog.is_none() && self.vault_dialog.is_none() {
             self.show_help(ctx);
+            self.show_settings(ctx);
         }
-        if self.vault_dialog.is_none() && self.dialog.is_none() && !self.rdp.prompt(ctx) {
+        if self.vault_dialog.is_none()
+            && self.dialog.is_none()
+            && self.help.is_none()
+            && self.settings.is_none()
+            && !self.rdp.prompt(ctx)
+        {
             self.ssh.prompt(ctx);
         }
         let blocked = blocked || self.shortcuts_blocked(ctx);
