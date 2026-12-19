@@ -71,7 +71,7 @@ const SHORTCUTS: [(Shortcut, egui::Key, &str, &str); 3] = [
     (
         Shortcut::NextTab,
         egui::Key::ArrowRight,
-        "Ctrl+Shift+→",
+        "Ctrl+Shift+Seta direita",
         "Próxima aba",
     ),
 ];
@@ -628,6 +628,21 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcut_labels_use_glyphs_in_the_default_ui_font() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            let font = egui::TextStyle::Body.resolve(&ctx.style());
+            for (_, _, binding, label) in SHORTCUTS {
+                let text = format!("{binding} — {label}");
+                assert!(
+                    ctx.fonts_mut(|fonts| fonts.has_glyphs(&font, &text)),
+                    "{text}"
+                );
+            }
+        });
+    }
 
     #[test]
     fn app_shortcuts_leave_word_selection_to_the_focused_text_edit() {
