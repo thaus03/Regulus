@@ -7,6 +7,7 @@ mod app;
 mod editor;
 mod instance;
 mod rdp_input;
+mod rdp_layout;
 mod rdp_tabs;
 mod secret_input;
 mod sessions;

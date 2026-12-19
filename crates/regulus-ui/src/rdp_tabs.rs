@@ -12,7 +12,7 @@ use regulus_rdp::{
 use regulus_vault::Vault;
 use zeroize::Zeroizing;
 
-use crate::{rdp_input::Keyboard, sessions};
+use crate::{rdp_input::Keyboard, rdp_layout::ClientKeyboard, sessions};
 
 #[derive(Default)]
 pub struct RdpTabs {
@@ -41,6 +41,9 @@ struct Tab {
     layout: Option<(Size, Instant)>,
     reconnect: bool,
     keyboard: Keyboard,
+    client_keyboard: Option<ClientKeyboard>,
+    #[cfg(target_os = "linux")]
+    use_ime: bool,
     input_active: bool,
     clipboard: Option<String>,
 }
@@ -68,6 +71,9 @@ impl RdpTabs {
             layout: None,
             reconnect: false,
             keyboard: Keyboard::default(),
+            client_keyboard: None,
+            #[cfg(target_os = "linux")]
+            use_ime: false,
             input_active: false,
             clipboard: None,
         };
@@ -228,6 +234,7 @@ impl Tab {
         self.reconnect = false;
         self.clipboard = None;
         self.keyboard.reset();
+        self.client_keyboard = Some(ClientKeyboard::detect());
         self.input_active = false;
         self.requested = self.size;
         self.status = "Conectando…".into();
@@ -238,6 +245,7 @@ impl Tab {
                     settings(&self.session).clone(),
                     password,
                     self.size,
+                    self.client_keyboard.as_ref().unwrap().layout,
                     move || ctx.request_repaint(),
                 )
                 .map_err(|_| "Não foi possível iniciar a sessão RDP.".into())
@@ -338,6 +346,10 @@ impl Tab {
         let mut fallback = false;
         let mut restart = false;
         let mut share_clipboard = false;
+        #[cfg(target_os = "linux")]
+        let mut focus_canvas = false;
+        #[cfg(not(target_os = "linux"))]
+        let focus_canvas = false;
         ui.horizontal(|ui| {
             ui.label(&self.status);
             restart = self.connection.is_none() && ui.button("Reconectar").clicked();
@@ -345,6 +357,10 @@ impl Tab {
             share_clipboard = self.connected
                 && allow_input
                 && ui.button("Enviar área de transferência").clicked();
+            #[cfg(target_os = "linux")]
+            if self.connected && allow_input {
+                focus_canvas = ui.checkbox(&mut self.use_ime, "IME local").changed();
+            }
         });
         if fallback && let Err(error) = regulus_rdp::launch_system_client(settings(&self.session)) {
             self.status = error.to_string();
@@ -410,7 +426,7 @@ impl Tab {
             egui::Rect::from_min_max(egui::Pos2::ZERO, egui::pos2(1.0, 1.0)),
             egui::Color32::WHITE,
         );
-        if allow_input && response.is_pointer_button_down_on() {
+        if allow_input && (response.is_pointer_button_down_on() || focus_canvas) {
             response.request_focus();
         }
         let focused = allow_input
@@ -433,13 +449,28 @@ impl Tab {
                 },
             );
         });
-        ui.ctx().output_mut(|output| {
-            output.ime = Some(egui::output::IMEOutput {
-                rect,
-                cursor_rect: rect,
+        #[cfg(target_os = "linux")]
+        let use_ime = self.use_ime;
+        #[cfg(not(target_os = "linux"))]
+        let use_ime = true;
+        if use_ime {
+            ui.ctx().output_mut(|output| {
+                output.ime = Some(egui::output::IMEOutput {
+                    rect,
+                    cursor_rect: rect,
+                });
             });
-        });
+        }
         let (events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        let read_right_alt = self.keyboard.right_alt_down()
+            || events
+                .iter()
+                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+        let right_alt = read_right_alt
+            && self
+                .client_keyboard
+                .as_ref()
+                .is_some_and(ClientKeyboard::right_alt);
         let mut operations = Vec::new();
         for (index, event) in events.iter().enumerate() {
             match event {
@@ -488,10 +519,12 @@ impl Tab {
                         }
                     }
                 }
-                event => operations.extend(self.keyboard.key(event, events.get(index + 1))),
+                event => {
+                    operations.extend(self.keyboard.key(event, events.get(index + 1), right_alt))
+                }
             }
         }
-        operations.extend(self.keyboard.release_modifiers(modifiers));
+        operations.extend(self.keyboard.release_modifiers(modifiers, right_alt));
         if !operations.is_empty() {
             self.send(Command::Input(operations));
         }

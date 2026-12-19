@@ -121,6 +121,7 @@ impl RdpClient {
         settings: RdpSettings,
         password: Zeroizing<String>,
         size: Size,
+        keyboard_layout: u32,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Connection> {
         let (commands, rx) = mpsc::channel(128);
@@ -144,7 +145,8 @@ impl RdpClient {
                 };
                 let session = async {
                     let (framed, result) =
-                        establish(settings, password, size, pins, &tx, &wake).await?;
+                        establish(settings, password, size, keyboard_layout, pins, &tx, &wake)
+                            .await?;
                     notify(&tx, &wake, Event::Connected);
                     run(framed, result, rx, &tx, &frames_tx, &wake).await
                 };
@@ -173,7 +175,7 @@ fn notify(tx: &mpsc::UnboundedSender<Event>, wake: &impl Fn(), event: Event) {
 }
 
 #[allow(deprecated)]
-fn connector_config(settings: &RdpSettings, size: Size) -> connector::Config {
+fn connector_config(settings: &RdpSettings, size: Size, keyboard_layout: u32) -> connector::Config {
     connector::Config {
         credentials: connector::Credentials::UsernamePassword {
             username: String::new(),
@@ -185,7 +187,7 @@ fn connector_config(settings: &RdpSettings, size: Size) -> connector::Config {
         enable_standard_rdp_security: false,
         keyboard_type: gcc::KeyboardType::IBM_ENHANCED,
         keyboard_subtype: 0,
-        keyboard_layout: 0,
+        keyboard_layout,
         keyboard_functional_keys_count: 12,
         connection_type: gcc::ConnectionType::Lan,
         ime_file_name: String::new(),
@@ -259,6 +261,7 @@ async fn establish(
     settings: RdpSettings,
     password: Zeroizing<String>,
     size: Size,
+    keyboard_layout: u32,
     pins: Arc<Mutex<Pins>>,
     tx: &mpsc::UnboundedSender<Event>,
     wake: &impl Fn(),
@@ -283,7 +286,7 @@ async fn establish(
     let local = tcp
         .local_addr()
         .map_err(|_| RdpError("Endereço local RDP indisponível."))?;
-    let config = connector_config(&settings, size);
+    let config = connector_config(&settings, size, keyboard_layout);
     let mut connector = ClientConnector::new(config.clone(), local);
     connector.attach_static_channel(CliprdrClient::new(Box::new(Clipboard::default())));
     connector.attach_static_channel(
@@ -669,6 +672,7 @@ mod smoke {
                 settings,
                 Zeroizing::new(password.trim_end().to_owned()),
                 Size::new(1024, 768),
+                0x0409,
                 || {},
             )
             .unwrap();
