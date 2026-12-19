@@ -13,7 +13,7 @@ Tipo futuro=#200#99%other.example.test%1234%#0##-1
 [Bookmarks_2]
 SubRep=Operações\São Paulo\Plantão
 ImgNum=41
-SSH __EGAL__ plantão=#109#0%2001:db8::5%2222%<default>%0%-1#MobaFont%10%0#0##-1
+SSH __EGAL__ plantão=;  logout#109#0%2001:db8::5%2222%<default>%0%-1#MobaFont%10%0#0##-1
 Porta inválida=#109#0%bad.example.test%65536%#0##-1
 Entrada quebrada=configuração não reconhecida
 

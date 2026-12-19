@@ -202,9 +202,15 @@ fn parse_session(record: &str) -> Result<Session, IgnoreReason> {
         return Err(IgnoreReason::InvalidEntry);
     }
     let (_, settings) = record
-        .trim_start()
-        .strip_prefix('#')
-        .and_then(|record| record.split_once('#'))
+        .split_once('#')
+        .filter(|(prefix, _)| {
+            let prefix = prefix.trim();
+            prefix.is_empty()
+                || prefix
+                    .strip_prefix(';')
+                    .is_some_and(|flag| flag.trim() == "logout")
+        })
+        .and_then(|(_, record)| record.split_once('#'))
         .ok_or(IgnoreReason::InvalidEntry)?;
     let mut fields = settings.split('#').next().unwrap_or_default().split('%');
     let protocol = fields
