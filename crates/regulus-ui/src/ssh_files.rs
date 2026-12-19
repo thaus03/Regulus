@@ -294,7 +294,8 @@ impl FilePanel {
             return;
         }
         let Some(client) = client else { return };
-        let width = (ui.available_width() * 0.46).min(464.0);
+        let available_width = ui.available_width();
+        let width = (available_width * 0.46).clamp((available_width * 0.60).min(184.0), 464.0);
         if enabled && !self.has_dialog() {
             let dropped = ui.input(|input| {
                 input
@@ -323,10 +324,18 @@ impl FilePanel {
             )
             .show_inside(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| {
+                    let short = ui.available_height() < 140.0;
+                    if short {
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle {
+                            dormant_handle_opacity: 0.8,
+                            ..egui::style::ScrollStyle::solid()
+                        };
+                    }
                     egui::ScrollArea::vertical()
                         .id_salt("panel-content")
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, false])
+                        .wheel_scroll_multiplier(egui::vec2(1.0, if short { 0.5 } else { 1.0 }))
                         .show(ui, |ui| self.content(ui, client));
                 })
             });

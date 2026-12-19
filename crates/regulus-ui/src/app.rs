@@ -771,14 +771,19 @@ impl RegulusApp {
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
+        let compact = ctx.available_rect().width() < 560.0;
         let frame = egui::Frame::side_top_panel(&ctx.style())
             .fill(ctx.style().visuals.extreme_bg_color)
-            .inner_margin(egui::Margin::symmetric(24, 11));
+            .inner_margin(if compact {
+                egui::Margin::symmetric(8, 6)
+            } else {
+                egui::Margin::symmetric(24, 11)
+            });
         egui::TopBottomPanel::top("toolbar")
             .frame(frame)
             .show(ctx, |ui| {
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 10.0 };
                     ui.label(design::title(format!("{}  Regulus", icons::ASTERISK), 16.0));
                     ui.separator();
                     if self.vault.is_some() {
@@ -810,7 +815,7 @@ impl RegulusApp {
                             }
                         }
                     });
-                    if ui.available_width() > 150.0
+                    if ui.available_size_before_wrap().x > 150.0
                         && self.vault.as_ref().is_some_and(Vault::is_unlocked)
                     {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1214,6 +1219,34 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn minimum_window_toolbar_leaves_one_row_for_the_menus() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            vault: Some(Vault::new(dir.path().join("vault.bin"))),
+            ..Default::default()
+        };
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                ..Default::default()
+            },
+            |ctx| {
+                app.top_bar(ctx);
+                assert!(
+                    ctx.available_rect().top() <= 55.0,
+                    "toolbar wrapped at minimum width: {:?}",
+                    ctx.available_rect()
+                );
+            },
+        );
+    }
 
     #[test]
     fn minimum_window_can_scroll_to_logs_and_help() {
