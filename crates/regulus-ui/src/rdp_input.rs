@@ -1,7 +1,7 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Event, Key, Modifiers};
-use regulus_rdp::{MouseButton, MousePosition, Operation, Scancode};
+use regulus_rdp::{KeyboardLocks, MouseButton, MousePosition, Operation, Scancode};
 
 #[derive(Default)]
 pub struct Keyboard {
@@ -10,11 +10,16 @@ pub struct Keyboard {
     right_alt: bool,
     suppress_paired_text: bool,
     composing: bool,
+    locks: Option<KeyboardLocks>,
 }
 
 impl Keyboard {
     pub fn reset(&mut self) {
         *self = Self::default();
+    }
+
+    pub fn changed_locks(&mut self, locks: KeyboardLocks) -> bool {
+        self.locks.replace(locks) != Some(locks)
     }
 
     fn modifiers(
@@ -238,6 +243,24 @@ fn scancode(key: Key) -> Option<(Scancode, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn locks_synchronize_on_first_input_change_and_refocus() {
+        let mut keyboard = Keyboard::default();
+        let off = KeyboardLocks {
+            scroll: false,
+            num: false,
+            caps: false,
+            kana: false,
+        };
+        let caps = KeyboardLocks { caps: true, ..off };
+        assert!(keyboard.changed_locks(off));
+        assert!(!keyboard.changed_locks(off));
+        assert!(keyboard.changed_locks(caps));
+        assert!(!keyboard.changed_locks(caps));
+        keyboard.reset();
+        assert!(keyboard.changed_locks(caps));
+    }
 
     fn key(key: Key, physical_key: Key, pressed: bool, modifiers: Modifiers) -> Event {
         Event::Key {

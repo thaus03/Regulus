@@ -87,10 +87,19 @@ pub enum Event {
 
 pub enum Command {
     Input(Vec<Operation>),
+    SynchronizeKeyboard(KeyboardLocks),
     ReleaseInput,
     Resize(Size),
     Clipboard(String),
     Paste(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct KeyboardLocks {
+    pub scroll: bool,
+    pub num: bool,
+    pub caps: bool,
+    pub kana: bool,
 }
 
 pub struct Connection {
@@ -454,6 +463,10 @@ async fn run(
                     }
                 }
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
+                Some(Command::SynchronizeKeyboard(locks)) => {
+                    let sync = ironrdp::input::synchronize_event(locks.scroll, locks.num, locks.caps, locks.kana);
+                    stage.process_fastpath_input(&mut image, &[sync]).map_err(|_| SESSION_ERROR)?
+                }
                 Some(Command::ReleaseInput) => stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?,
             },
             packet = framed.read_pdu() => {

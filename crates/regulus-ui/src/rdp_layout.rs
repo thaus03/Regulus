@@ -1,3 +1,5 @@
+use regulus_rdp::KeyboardLocks;
+
 const US: u32 = 0x0409;
 
 pub struct ClientKeyboard {
@@ -7,6 +9,30 @@ pub struct ClientKeyboard {
 }
 
 impl ClientKeyboard {
+    pub fn locks(&self) -> Option<KeyboardLocks> {
+        #[cfg(target_os = "linux")]
+        {
+            self.x11.as_ref()?.locks()
+        }
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
+                GetKeyState, VK_CAPITAL, VK_KANA, VK_NUMLOCK, VK_SCROLL,
+            };
+            let toggled = |key| (unsafe { GetKeyState(i32::from(key)) }) & 1 != 0;
+            Some(KeyboardLocks {
+                scroll: toggled(VK_SCROLL),
+                num: toggled(VK_NUMLOCK),
+                caps: toggled(VK_CAPITAL),
+                kana: toggled(VK_KANA),
+            })
+        }
+        #[cfg(not(any(windows, target_os = "linux")))]
+        {
+            None
+        }
+    }
+
     pub fn detect() -> Self {
         #[cfg(target_os = "linux")]
         {
@@ -64,10 +90,11 @@ impl ClientKeyboard {
 
 #[cfg(target_os = "linux")]
 mod linux {
+    use regulus_rdp::KeyboardLocks;
     use x11rb::{
         connection::Connection,
         protocol::{
-            xkb::{ConnectionExt as _, ID},
+            xkb::{ConnectionExt as _, ID, NameDetail},
             xproto::{AtomEnum, ConnectionExt as _},
         },
         rust_connection::RustConnection,
@@ -77,6 +104,7 @@ mod linux {
         connection: RustConnection,
         root: u32,
         level_three_keys: Vec<u8>,
+        lock_masks: Option<[u32; 4]>,
     }
 
     impl Keyboard {
@@ -101,10 +129,58 @@ mod linux {
                     .filter_map(|(symbols, code)| symbols.contains(&0xfe03).then_some(code))
                     .collect()
             };
+            let lock_masks = connection
+                .xkb_use_extension(1, 0)
+                .ok()
+                .and_then(|reply| reply.reply().ok())
+                .filter(|reply| reply.supported)
+                .and_then(|_| Self::lock_masks(&connection));
             Some(Self {
                 connection,
                 root,
                 level_three_keys,
+                lock_masks,
+            })
+        }
+
+        fn lock_masks(connection: &RustConnection) -> Option<[u32; 4]> {
+            let reply = connection
+                .xkb_get_names(ID::USE_CORE_KBD.into(), NameDetail::INDICATOR_NAMES)
+                .ok()?
+                .reply()
+                .ok()?;
+            let names = reply.value_list.indicator_names?;
+            let bits = (0..u32::BITS)
+                .map(|bit| 1 << bit)
+                .filter(|mask| reply.indicators & mask != 0);
+            let mut masks = [0; 4];
+            for (mask, name) in bits.zip(names) {
+                let name = connection.get_atom_name(name).ok()?.reply().ok()?.name;
+                match name.as_slice() {
+                    b"Scroll Lock" => masks[0] = mask,
+                    b"Num Lock" => masks[1] = mask,
+                    b"Caps Lock" => masks[2] = mask,
+                    b"Kana" | b"Kana Lock" => masks[3] = mask,
+                    _ => {}
+                }
+            }
+            (masks[2] != 0).then_some(masks)
+        }
+
+        pub fn locks(&self) -> Option<KeyboardLocks> {
+            let [scroll, num, caps, kana] = self.lock_masks?;
+            let state = self
+                .connection
+                .xkb_get_indicator_state(ID::USE_CORE_KBD.into())
+                .ok()?
+                .reply()
+                .ok()?
+                .state;
+            Some(KeyboardLocks {
+                scroll: state & scroll != 0,
+                num: state & num != 0,
+                caps: state & caps != 0,
+                kana: state & kana != 0,
             })
         }
 

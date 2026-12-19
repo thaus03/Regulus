@@ -439,6 +439,14 @@ impl Tab {
             return;
         }
         self.input_active = true;
+        if let Some(locks) = self
+            .client_keyboard
+            .as_ref()
+            .and_then(ClientKeyboard::locks)
+            && self.keyboard.changed_locks(locks)
+        {
+            self.send(Command::SynchronizeKeyboard(locks));
+        }
         ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 response.id,
