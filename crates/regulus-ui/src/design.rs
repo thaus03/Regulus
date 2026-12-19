@@ -254,14 +254,8 @@ pub fn modal(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
         .frame(egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::same(16)))
 }
 
-pub fn modal_popup<R>(
-    parent: egui::LayerId,
-    content: impl FnOnce(&mut egui::Ui) -> R,
-) -> impl FnOnce(&mut egui::Ui) -> R {
-    move |ui| {
-        ui.ctx().set_sublayer(parent, ui.layer_id());
-        content(ui)
-    }
+pub fn modal_with_popups(ctx: &egui::Context, id: egui::Id) -> egui::Modal {
+    modal(ctx, id).area(egui::Modal::default_area(id).order(egui::Order::Middle))
 }
 
 #[cfg(test)]
@@ -283,13 +277,13 @@ fn modal_popups_remain_interactive_when_the_dialog_is_raised() {
                     ..Default::default()
                 },
                 |ctx| {
-                    let dialog = modal(ctx, egui::Id::new("dialog")).show(ctx, |ui| {
+                    let dialog = modal_with_popups(ctx, egui::Id::new("dialog")).show(ctx, |ui| {
                         ui.set_min_size(egui::vec2(300.0, 240.0));
-                        let content = modal_popup(ui.layer_id(), |ui| {
+                        let content = |ui: &mut egui::Ui| {
                             let option = ui.button("Select option");
                             popup = Some((option.rect.center(), ui.layer_id()));
                             selected |= option.clicked();
-                        });
+                        };
                         trigger = if combo {
                             egui::ComboBox::from_id_salt("combo")
                                 .selected_text("Open combo")
@@ -320,6 +314,7 @@ fn modal_popups_remain_interactive_when_the_dialog_is_raised() {
         };
         let _ = frame(click(trigger));
         let (pos, layer) = frame(vec![]).1.expect("popup is open");
+        assert_eq!(layer.order, egui::Order::Foreground);
         assert_eq!(ctx.layer_id_at(pos), Some(layer));
         let _ = frame(click(pos));
         assert!(selected);

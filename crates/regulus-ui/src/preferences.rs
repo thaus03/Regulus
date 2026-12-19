@@ -54,14 +54,11 @@ impl Preferences {
             ui.label("Tema");
             ComboBox::from_id_salt("pref-theme")
                 .selected_text(THEMES.iter().find(|entry| entry.0 == *theme).unwrap().1)
-                .show_ui(
-                    ui,
-                    crate::design::modal_popup(ui.layer_id(), |ui| {
-                        for (value, label) in THEMES {
-                            ui.selectable_value(theme, value, label);
-                        }
-                    }),
-                );
+                .show_ui(ui, |ui| {
+                    for (value, label) in THEMES {
+                        ui.selectable_value(theme, value, label);
+                    }
+                });
         });
         ui.separator();
         ui.strong("Terminal");
@@ -98,18 +95,15 @@ impl Preferences {
             ui.label("Bloqueio automático do cofre");
             ComboBox::from_id_salt("pref-vault-timeout")
                 .selected_text(timeout_label(self.vault_timeout_minutes))
-                .show_ui(
-                    ui,
-                    crate::design::modal_popup(ui.layer_id(), |ui| {
-                        for mins in [0, 5, 15, 30] {
-                            ui.selectable_value(
-                                &mut self.vault_timeout_minutes,
-                                mins,
-                                timeout_label(mins),
-                            );
-                        }
-                    }),
-                );
+                .show_ui(ui, |ui| {
+                    for mins in [0, 5, 15, 30] {
+                        ui.selectable_value(
+                            &mut self.vault_timeout_minutes,
+                            mins,
+                            timeout_label(mins),
+                        );
+                    }
+                });
         });
     }
 

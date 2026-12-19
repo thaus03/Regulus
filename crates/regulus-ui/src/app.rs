@@ -1,6 +1,8 @@
 use std::{
     collections::BTreeSet,
     path::{Path, PathBuf},
+    sync::mpsc,
+    thread,
     time::{Duration, Instant},
 };
 
@@ -38,7 +40,8 @@ pub struct RegulusApp {
     theme_path: Option<PathBuf>,
     preferences: Preferences,
     settings: Option<(egui::ThemePreference, Preferences)>,
-    vault_activity: Option<Instant>,
+    vault_deadline: Option<Instant>,
+    vault_repaint: Option<mpsc::Sender<Instant>>,
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
@@ -448,9 +451,9 @@ impl RegulusApp {
                             }
                         });
                     }
-                    if let Some((_, Entry::Session(session))) = self
-                        .selected
-                        .and_then(|id| sessions::locate(&self.config.entries, id, None))
+                    if let Some(session) = hosts
+                        .iter()
+                        .find(|session| Some(session.id) == self.selected)
                     {
                         ui.horizontal(|ui| {
                             ui.label(&session.name);
@@ -929,20 +932,21 @@ impl RegulusApp {
         let Some((theme, prefs)) = &mut self.settings else {
             return;
         };
-        let modal = design::modal(ctx, egui::Id::new("local-preferences")).show(ctx, |ui| {
-            ui.set_width(ctx.content_rect().width().min(620.0) - 32.0);
-            let close =
-                design::dialog_heading(ui, icons::GEAR, "Configurações", "Preferências locais");
-            egui::ScrollArea::vertical()
-                .max_height((ctx.content_rect().height() - 130.0).max(100.0))
-                .show(ui, |ui| prefs.show(ui, theme));
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add(design::primary(ui, "Salvar")).clicked();
-                (ui.button("Cancelar").clicked() || close, save)
-            })
-            .inner
-        });
+        let modal =
+            design::modal_with_popups(ctx, egui::Id::new("local-preferences")).show(ctx, |ui| {
+                ui.set_width(ctx.content_rect().width().min(620.0) - 32.0);
+                let close =
+                    design::dialog_heading(ui, icons::GEAR, "Configurações", "Preferências locais");
+                egui::ScrollArea::vertical()
+                    .max_height((ctx.content_rect().height() - 130.0).max(100.0))
+                    .show(ui, |ui| prefs.show(ui, theme));
+                ui.separator();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let save = ui.add(design::primary(ui, "Salvar")).clicked();
+                    (ui.button("Cancelar").clicked() || close, save)
+                })
+                .inner
+            });
         if modal.inner.0 || modal.should_close() {
             self.settings = None;
         } else if modal.inner.1 {
@@ -959,49 +963,53 @@ impl RegulusApp {
             self.preferences = *prefs;
             self.theme = *theme;
             ctx.set_theme(*theme);
-            self.vault_activity = None;
+            self.vault_deadline = None;
             self.settings = None;
         }
     }
 
     fn auto_lock_vault(&mut self, ctx: &egui::Context) {
         let Some(vault) = self.vault.as_mut().filter(|vault| vault.is_unlocked()) else {
-            self.vault_activity = None;
+            self.vault_deadline = None;
+            self.vault_repaint = None;
             return;
         };
         if self.preferences.vault_timeout_minutes == 0 {
-            self.vault_activity = None;
+            self.vault_deadline = None;
+            self.vault_repaint = None;
             return;
         }
-        let timeout = Duration::from_secs(u64::from(self.preferences.vault_timeout_minutes) * 60);
-        let elapsed = self
-            .vault_activity
-            .get_or_insert_with(Instant::now)
-            .elapsed();
-        if elapsed >= timeout {
+        let now = Instant::now();
+        if self.vault_deadline.is_some_and(|deadline| now >= deadline) {
             vault.lock();
             self.vault_dialog = None;
-            self.vault_activity = None;
+            self.vault_deadline = None;
+            self.vault_repaint = None;
             return;
         }
-        if ctx.input(|input| {
-            input.events.iter().any(|event| {
-                matches!(
-                    event,
-                    egui::Event::PointerMoved(_)
-                        | egui::Event::PointerButton { .. }
-                        | egui::Event::MouseWheel { .. }
-                        | egui::Event::Key { .. }
-                        | egui::Event::Text(_)
-                        | egui::Event::Touch { .. }
-                        | egui::Event::Ime(_)
-                )
+        if self.vault_deadline.is_none()
+            || ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::PointerMoved(_)
+                            | egui::Event::PointerButton { .. }
+                            | egui::Event::MouseWheel { .. }
+                            | egui::Event::Key { .. }
+                            | egui::Event::Text(_)
+                            | egui::Event::Touch { .. }
+                            | egui::Event::Ime(_)
+                    )
+                })
             })
-        }) {
-            self.vault_activity = Some(Instant::now());
-            ctx.request_repaint_after(timeout);
-        } else {
-            ctx.request_repaint_after(timeout - elapsed);
+        {
+            let deadline =
+                now + Duration::from_secs(u64::from(self.preferences.vault_timeout_minutes) * 60);
+            self.vault_deadline = Some(deadline);
+            let repaint = self
+                .vault_repaint
+                .get_or_insert_with(|| vault_repaint_timer(ctx.clone()));
+            let _ = repaint.send(deadline);
         }
     }
 
@@ -1148,6 +1156,7 @@ impl eframe::App for RegulusApp {
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 
+        let vault_was_unlocked = self.vault.as_ref().is_some_and(Vault::is_unlocked);
         if let Some(dialog) = &mut self.vault_dialog
             && let Some(vault) = &mut self.vault
         {
@@ -1160,6 +1169,15 @@ impl eframe::App for RegulusApp {
         if self.dialog.is_none() && self.vault_dialog.is_none() {
             self.show_help(ctx);
             self.show_settings(ctx);
+        }
+        if self.vault.as_ref().is_some_and(Vault::is_unlocked)
+            && (!vault_was_unlocked
+                || (self.preferences.vault_timeout_minutes != 0 && self.vault_deadline.is_none()))
+        {
+            self.auto_lock_vault(ctx);
+            if !vault_was_unlocked {
+                ctx.request_repaint();
+            }
         }
         if self.vault_dialog.is_none()
             && self.dialog.is_none()
@@ -1187,6 +1205,25 @@ impl eframe::App for RegulusApp {
             _ => {}
         }
     }
+}
+
+fn vault_repaint_timer(ctx: egui::Context) -> mpsc::Sender<Instant> {
+    let (send, recv) = mpsc::channel::<Instant>();
+    thread::spawn(move || {
+        while let Ok(mut deadline) = recv.recv() {
+            loop {
+                match recv.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                    Ok(next) => deadline = next,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        ctx.request_repaint();
+                        break;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+            }
+        }
+    });
+    send
 }
 
 fn session_children(config: &mut Config, parent: Option<Uuid>) -> Result<&mut Vec<Entry>, String> {
@@ -1336,6 +1373,100 @@ mod tests {
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.text() == "edge-01"
         )));
+    }
+
+    #[test]
+    fn hidden_selected_host_does_not_offer_connection_actions() {
+        let config = Config::from_toml(
+            r#"
+            [[entries]]
+            kind = "session"
+            id = "b0000000-0000-4000-8000-000000000001"
+            name = "Windows QA SSH"
+            [entries.target]
+            protocol = "ssh"
+            host = "ssh.example.test"
+            port = 22
+            [entries.target.auth]
+            auth_method = "agent"
+            [[entries]]
+            kind = "session"
+            id = "b0000000-0000-4000-8000-000000000002"
+            name = "Windows QA RDP"
+            [entries.target]
+            protocol = "rdp"
+            host = "rdp.example.test"
+            port = 3389
+        "#,
+        )
+        .unwrap();
+        let mut app = RegulusApp {
+            selected: Some(config.entries[0].id()),
+            config,
+            search: "Windows".into(),
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut shows_connect = |filter, search: &str| {
+            app.protocol_filter = filter;
+            app.search = search.into();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.hosts(ui));
+            });
+            output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Conectar"
+                )
+            })
+        };
+        assert!(shows_connect(ProtocolFilter::default(), "Windows"));
+        assert!(!shows_connect(ProtocolFilter::Rdp, "Windows"));
+        assert!(!shows_connect(ProtocolFilter::default(), "RDP"));
+    }
+
+    #[test]
+    fn vault_deadline_wakes_the_ui_and_removes_the_badge_without_input() {
+        use eframe::App as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("test vault password").unwrap();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            vault: Some(vault),
+            preferences: Preferences {
+                vault_timeout_minutes: 5,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        let badge_drawn = |output: egui::FullOutput| {
+            output.shapes.iter().any(|shape| {
+                matches!(
+                    &shape.shape, egui::Shape::Text(text)
+                        if text.galley.text().ends_with("Cofre desbloqueado")
+                )
+            })
+        };
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.update(ctx, &mut frame));
+        assert!(badge_drawn(output));
+        while ctx.has_requested_repaint() {
+            let _ = ctx.run(egui::RawInput::default(), |_| {});
+        }
+        let (wake, wait) = mpsc::channel();
+        ctx.set_request_repaint_callback(move |_| {
+            let _ = wake.send(());
+        });
+        let deadline = Instant::now() + Duration::from_millis(30);
+        app.vault_deadline = Some(deadline);
+        app.vault_repaint.as_ref().unwrap().send(deadline).unwrap();
+        wait.recv_timeout(Duration::from_secs(2)).unwrap();
+        let output = ctx.run(egui::RawInput::default(), |ctx| app.update(ctx, &mut frame));
+        assert!(!app.vault.as_ref().unwrap().is_unlocked());
+        assert!(!badge_drawn(output));
     }
 
     #[test]
