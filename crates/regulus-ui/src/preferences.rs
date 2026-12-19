@@ -116,7 +116,7 @@ mod tests {
     fn linux_system_theme_prefers_portal_and_falls_back_to_desktop_settings() {
         use eframe::egui::Theme;
 
-        let dark_setting = |_| Some("prefer-dark".into());
+        let dark_setting = |_: &str| Some("prefer-dark".into());
         assert_eq!(linux_theme(Some(2), dark_setting), Theme::Light);
         assert_eq!(linux_theme(Some(1), |_| panic!()), Theme::Dark);
         assert_eq!(linux_theme(Some(0), dark_setting), Theme::Dark);
