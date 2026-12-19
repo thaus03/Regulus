@@ -819,6 +819,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn paste_special_sends_ctrl_alt_v() {
+        use FastPathInputEvent::KeyboardEvent;
+
+        let mut input = Database::new();
+        let modifiers = PasteModifiers {
+            alt: true,
+            ..PasteModifiers::default()
+        };
+        let events = paste_key_events(&mut input, modifiers);
+        assert_eq!(
+            events.as_ref(),
+            [
+                KeyboardEvent(KeyboardFlags::empty(), 0x1d),
+                KeyboardEvent(KeyboardFlags::empty(), 0x38),
+                KeyboardEvent(KeyboardFlags::empty(), 0x2f),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x2f),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x38),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x1d),
+            ]
+        );
+    }
+
+    #[test]
     fn paste_keeps_requested_shift_and_restores_other_modifiers() {
         use FastPathInputEvent::KeyboardEvent;
 

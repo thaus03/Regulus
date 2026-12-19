@@ -480,9 +480,15 @@ impl Tab {
             remove_toolbar_keys(&mut events);
         }
         let read_right_alt = self.keyboard.right_alt_down()
-            || events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                )
+            });
         let right_alt = read_right_alt
             && self
                 .client_keyboard
@@ -506,7 +512,8 @@ impl Tab {
                         text.clone(),
                         PasteModifiers {
                             shift: modifiers.shift,
-                            ..PasteModifiers::default()
+                            alt: modifiers.alt,
+                            right_alt: modifiers.alt && right_alt,
                         },
                     ));
                 }
@@ -518,16 +525,14 @@ impl Tab {
                     } else {
                         egui::Key::Insert
                     };
-                    self.keyboard.copy_or_cut(
-                        cut,
-                        clipboard_modifiers(
-                            key,
-                            cfg!(windows).then_some(alias),
-                            following,
-                            modifiers,
-                        ),
-                        &mut operations,
+                    let modifiers = clipboard_modifiers(
+                        key,
+                        cfg!(windows).then_some(alias),
+                        following,
+                        modifiers,
                     );
+                    self.keyboard
+                        .copy_or_cut(cut, modifiers, right_alt, &mut operations);
                 }
                 egui::Event::PointerMoved(pos) if rect.contains(*pos) || response.dragged() => {
                     operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
@@ -608,8 +613,8 @@ fn clipboard_modifiers(
             _ => None,
         })
         .unwrap_or((true, frame));
-    if letter && modifiers.ctrl && modifiers.shift && !modifiers.alt && !modifiers.mac_cmd {
-        egui::Modifiers::CTRL | egui::Modifiers::SHIFT
+    if letter && modifiers.ctrl {
+        modifiers
     } else {
         egui::Modifiers::CTRL
     }
@@ -669,6 +674,38 @@ mod tests {
             clipboard_modifiers(egui::Key::C, None, &[], modifiers),
             modifiers
         );
+    }
+
+    #[test]
+    fn letter_clipboard_chords_keep_alt_and_shift() {
+        use egui::{Key, Modifiers};
+
+        for (key, alias, held) in [
+            (Key::V, Key::Insert, Modifiers::CTRL | Modifiers::ALT),
+            (
+                Key::C,
+                Key::Insert,
+                Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
+            ),
+            (
+                Key::X,
+                Key::Delete,
+                Modifiers::CTRL | Modifiers::ALT | Modifiers::SHIFT,
+            ),
+        ] {
+            let release = egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: false,
+                repeat: false,
+                modifiers: held,
+            };
+            assert_eq!(clipboard_modifiers(key, Some(alias), &[], held), held);
+            assert_eq!(
+                clipboard_modifiers(key, Some(alias), &[release], Modifiers::NONE),
+                held
+            );
+        }
     }
 
     #[test]
