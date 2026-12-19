@@ -12,7 +12,8 @@ path = "src/main.rs"
 keyring = ["regulus-vault/keyring"]
 
 [dependencies]
-eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "x11"] }
+eframe = { version = "0.33.3", default-features = false, features = ["default_fonts", "glow", "wgpu", "x11"] }
+wgpu = { version = "27.0.1", default-features = false, features = ["gles", "vulkan", "wgsl"] }
 alacritty_terminal = { version = "0.26", default-features = false }
 regulus-core.workspace = true
 regulus-ssh = { path = "../regulus-ssh" }
@@ -23,3 +24,6 @@ tokio = { version = "1", features = ["sync"] }
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
+
+[target.'cfg(windows)'.dependencies]
+wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }

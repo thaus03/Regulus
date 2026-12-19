@@ -3,6 +3,7 @@
 use std::{
     fs,
     net::{Ipv4Addr, TcpListener, TcpStream},
+    os::unix::fs::PermissionsExt,
     path::Path,
     process::{Child, Command, Stdio},
     thread,
@@ -10,6 +11,7 @@ use std::{
 };
 
 use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
+use regulus_ssh::files::{Command as FileCommand, Error as FileError, Protocol, Response};
 use regulus_ssh::{Connection, Event, KnownHosts, Size, SshClient, SshError, Trust};
 use zeroize::Zeroizing;
 
@@ -82,6 +84,8 @@ fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
                 "DisableForwarding=yes",
                 "-o",
                 "LogLevel=VERBOSE",
+                "-o",
+                "Subsystem=sftp internal-sftp",
             ])
             .stdin(Stdio::null())
             .spawn()
@@ -143,6 +147,139 @@ fn wait_for_line(connection: &mut Connection, needle: &str) {
         "missing {needle:?} in {:?}",
         String::from_utf8_lossy(&output)
     );
+}
+
+#[track_caller]
+fn file_result(mut request: regulus_ssh::files::Request) -> Result<Response, FileError> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        match request.result.try_recv() {
+            Ok(result) => return result,
+            Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {}
+            Err(error) => panic!("file result channel closed: {error}"),
+        }
+        assert!(Instant::now() < deadline, "file operation timed out");
+        thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn exercise_file_channels(root: &Path, connection: &mut Connection) {
+    let request = |command| file_result(connection.files.request(command).unwrap());
+    let parent = root.join("remote").display().to_string();
+    request(FileCommand::MakeDir(parent.clone())).unwrap();
+    let remote = format!("{parent}/arquivo '1'");
+    let source = root.join("source");
+    let data = (0..=255_u8).cycle().take(131_074).collect::<Vec<_>>();
+    fs::write(&source, &data).unwrap();
+    fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
+    for protocol in [Protocol::Sftp, Protocol::Scp] {
+        let upload = || FileCommand::Upload {
+            protocol,
+            local: source.clone(),
+            remote: remote.clone(),
+        };
+        request(upload()).unwrap();
+        assert_eq!(
+            fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        if protocol == Protocol::Sftp {
+            assert!(request(upload()).is_err(), "SFTP upload must not overwrite");
+        }
+        let Response::Directory(listing) = request(FileCommand::List(parent.clone())).unwrap()
+        else {
+            panic!("expected remote listing");
+        };
+        assert_eq!(listing.path, parent);
+        assert_eq!(listing.entries.len(), 1);
+        assert_eq!(listing.entries[0].name, "arquivo '1'");
+        assert_eq!(listing.entries[0].size, Some(data.len() as u64));
+
+        let local = root.join("download");
+        let download = || FileCommand::Download {
+            protocol,
+            remote: remote.clone(),
+            local: local.clone(),
+        };
+        let mut cancelled = connection.files.request(download()).unwrap();
+        cancelled.cancel();
+        assert!(matches!(file_result(cancelled), Err(FileError::Cancelled)));
+        assert!(!local.exists());
+        let transfer = connection.files.request(download()).unwrap();
+        let progress = transfer.progress.clone();
+        file_result(transfer).unwrap();
+        assert_eq!(progress.borrow().bytes, data.len() as u64);
+        assert_eq!(fs::read(&local).unwrap(), data);
+        assert!(request(download()).is_err(), "download must not overwrite");
+        assert_eq!(fs::read(&local).unwrap(), data);
+        fs::remove_file(local).unwrap();
+
+        let renamed = format!("{parent}/renamed");
+        request(FileCommand::Rename {
+            from: remote.clone(),
+            to: renamed.clone(),
+        })
+        .unwrap();
+        assert!(!Path::new(&remote).exists());
+        request(FileCommand::Remove {
+            path: renamed,
+            directory: false,
+        })
+        .unwrap();
+    }
+    fs::create_dir(&remote).unwrap();
+    let nested = Path::new(&remote).join("arquivo '1'");
+    fs::write(&nested, b"keep this file").unwrap();
+    let nested_upload = FileCommand::Upload {
+        protocol: Protocol::Scp,
+        local: source,
+        remote: remote.clone(),
+    };
+    assert!(request(nested_upload).is_err());
+    assert_eq!(fs::read(nested).unwrap(), b"keep this file");
+    fs::remove_dir_all(remote).unwrap();
+
+    let fifo = format!("{parent}/fifo");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(matches!(
+        request(FileCommand::Download {
+            protocol: Protocol::Sftp,
+            remote: fifo.clone(),
+            local: root.join("fifo-download"),
+        }),
+        Err(FileError::InvalidPath)
+    ));
+    assert!(matches!(
+        request(FileCommand::List(parent.clone())),
+        Ok(Response::Directory(_))
+    ));
+    fs::remove_file(fifo).unwrap();
+
+    let virtual_file = "/proc/version";
+    assert_eq!(fs::metadata(virtual_file).unwrap().len(), 0);
+    let local = root.join("proc-version");
+    request(FileCommand::Download {
+        protocol: Protocol::Sftp,
+        remote: virtual_file.into(),
+        local: local.clone(),
+    })
+    .unwrap();
+    assert_eq!(fs::read(local).unwrap(), fs::read(virtual_file).unwrap());
+
+    request(FileCommand::Remove {
+        path: parent.clone(),
+        directory: true,
+    })
+    .unwrap();
+    assert!(!Path::new(&parent).exists());
+    assert!(connection.input(b"printf '\\nregulus-%s\\n' files-done\r".to_vec()));
+    wait_for_line(connection, "regulus-files-done");
 }
 
 #[test]
@@ -230,6 +367,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     });
     assert!(connection.input(b"i=0; while [ \"$(stty size)\" != \"37 91\" ] && [ \"$i\" -lt 25 ]; do i=$((i+1)); sleep .1; done; printf '\\n'; stty size\r".to_vec()));
     wait_for_line(&mut connection, "37 91");
+    exercise_file_channels(root, &mut connection);
     drop(connection);
 
     let mut reconnect = connect();

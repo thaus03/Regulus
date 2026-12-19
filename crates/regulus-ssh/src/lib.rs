@@ -1,3 +1,4 @@
+pub mod files;
 mod known_hosts;
 
 use std::{
@@ -130,6 +131,7 @@ impl SshClient {
         let (output, events) = mpsc::channel(64);
         let (input, commands) = mpsc::channel(64);
         let (resize, sizes) = watch::channel(size);
+        let (files, file_commands) = files::client();
         let events_out = Events {
             sender: output,
             wake: Arc::new(wake),
@@ -142,12 +144,14 @@ impl SshClient {
                 &events_out,
                 commands,
                 sizes,
+                file_commands,
             )
             .await;
             let _ = events_out.send(Event::Closed(result)).await;
         });
         Connection {
             events,
+            files,
             input,
             resize,
             task,
@@ -157,6 +161,7 @@ impl SshClient {
 
 pub struct Connection {
     pub events: mpsc::Receiver<Event>,
+    pub files: files::Client,
     input: mpsc::Sender<Vec<u8>>,
     resize: watch::Sender<Size>,
     task: JoinHandle<()>,
@@ -399,6 +404,7 @@ async fn run(
     events: &Events,
     mut input: mpsc::Receiver<Vec<u8>>,
     mut sizes: watch::Receiver<Size>,
+    files: files::Commands,
 ) -> Result<Option<u32>, SshError> {
     credentials(&settings, password.as_ref().map(|value| value.as_str()))?;
     let address = settings.connection;
@@ -490,7 +496,13 @@ async fn run(
             }
         }
     };
-    let result = tokio::select! { result = receiver => result, result = sender => result };
+    let shell = async {
+        tokio::select! { result = receiver => result, result = sender => result }
+    };
+    let result = tokio::select! {
+        result = shell => result,
+        () = files::serve(&session, files) => Ok(None),
+    };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
         .await;
