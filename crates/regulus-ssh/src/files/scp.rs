@@ -74,7 +74,9 @@ pub(super) async fn upload(
 ) -> Result<()> {
     let command = command("-t", remote)?;
     let (input, total, mode) = local_source(local).await?;
-    let mut stream = open_channel(ssh, Some(command)).await?.into_stream();
+    let mut stream = open_channel(ssh, ChannelRequest::Exec(command))
+        .await?
+        .into_stream();
     tokio::time::timeout(TIMEOUT, async {
         ack(&mut stream).await?;
         let record = format!("C{mode:04o} {total} {}\n", basename(remote)?);
@@ -96,7 +98,7 @@ pub(super) async fn download(
     local: &Path,
     progress: &watch::Sender<Progress>,
 ) -> Result<()> {
-    let mut stream = open_channel(ssh, Some(command("-f", remote)?))
+    let mut stream = open_channel(ssh, ChannelRequest::Exec(command("-f", remote)?))
         .await?
         .into_stream();
     let total = tokio::time::timeout(TIMEOUT, async {

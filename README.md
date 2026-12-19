@@ -1,5 +1,5 @@
 # Regulus
-Cliente desktop em Rust para conexões SSH e RDP e transferências SCP/SFTP, inspirado no MobaXterm. O Regulus tem como alvo Windows e Linux.
+Cliente desktop em Rust para conexões SSH e RDP e transferências SFTP, inspirado no MobaXterm. O Regulus tem como alvo Windows e Linux.
 
 Organize sessões SSH e RDP em pastas, busque por nome ou host e guarde senhas em um cofre local. SSH já funciona em abas; RDP ainda não conecta.
 
@@ -48,7 +48,9 @@ O Regulus lê `~/.ssh/known_hosts` sem alterá-lo. Para um host novo, compare o 
 
 O painel **Arquivos** da aba SSH usa a mesma conexão autenticada do terminal. Dê duplo clique em uma pasta para navegar ou digite um caminho remoto e pressione Enter. Use o menu de cada item para renomear, baixar ou apagar (com confirmação); somente pastas vazias podem ser apagadas.
 
-Arraste arquivos do gerenciador de arquivos com o painel aberto e confirme o destino no painel, ou use **Enviar…** e **Baixar…** para indicar os caminhos. A fila mostra progresso e permite cancelar cada transferência. SFTP só transfere arquivos individuais e não sobrescreve o destino. Para servidores sem SFTP, selecione **SCP (compatibilidade)** nos diálogos e informe os caminhos: esse modo não navega em diretórios, pode sobrescrever arquivos remotos e pode deixar um arquivo parcial no servidor se o envio for interrompido.
+Arraste arquivos do gerenciador de arquivos com o painel aberto e confirme o destino no painel, ou use **Enviar…** e **Baixar…** para indicar os caminhos. A fila mostra progresso e permite cancelar cada transferência. Por padrão, o Regulus usa apenas SFTP sobre SSH para transferir arquivos individuais, sem sobrescrever o destino.
+
+O SCP legado não é compilado por padrão porque depende da execução de comandos no shell remoto. Para compatibilidade com um servidor sem SFTP, compile com `cargo build --features scp` e selecione **SCP (compatibilidade)** no diálogo de transferência. Não há fallback automático. Um envio por SCP pode sobrescrever o destino ou deixar um arquivo parcial se for interrompido.
 
 ### Teste local com OpenSSH (Linux)
 
@@ -58,11 +60,12 @@ Instale `openssh-server` e `openssh-client`. O OpenSSH pode exigir que `/run/ssh
 cargo test --locked -p regulus-ssh --test openssh -- --ignored
 ```
 
-O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta do loopback. Cobre shell e PTY, verificação de host, navegação e operações SFTP e transferências por SFTP e SCP na mesma conexão. Não usa o serviço SSH do sistema nem altera as chaves do usuário.
+O teste gera chaves descartáveis e inicia um `sshd` isolado em uma porta alta do loopback. Cobre shell e PTY, verificação de host, navegação, operações de arquivos e transferências por SFTP na mesma conexão. Não usa o serviço SSH do sistema nem altera as chaves do usuário.
+
+Acrescente `--features scp` antes de `-- --ignored` para cobrir também o SCP.
 
 ## Roadmap
 
-- Transferências por SFTP, com SCP para compatibilidade.
 - Sessões RDP integradas, com alternativa via cliente externo.
 - Encaminhamento X11 e tunelamento SSH em sprints futuras.
 - Assistente de IA integrado ao terminal, a avaliar após a estabilização do aplicativo.

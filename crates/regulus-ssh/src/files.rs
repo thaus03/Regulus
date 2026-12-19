@@ -1,3 +1,4 @@
+#[cfg(feature = "scp")]
 mod scp;
 
 use std::{
@@ -41,6 +42,7 @@ pub enum Error {
     Ssh(#[from] russh::Error),
     #[error("Falha no SFTP: {0}")]
     Sftp(#[from] russh_sftp::client::error::Error),
+    #[cfg(feature = "scp")]
     #[error("Resposta SCP inválida ou transferência recusada.")]
     Scp,
     #[error("{0} O arquivo remoto incompleto pode precisar de remoção manual: {1}")]
@@ -50,6 +52,7 @@ pub enum Error {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Protocol {
     Sftp,
+    #[cfg(feature = "scp")]
     Scp,
 }
 
@@ -191,16 +194,22 @@ fn reset_stale_session(session: &mut Option<SftpSession>, result: &Result<Respon
     }
 }
 
+enum ChannelRequest {
+    Sftp,
+    #[cfg(feature = "scp")]
+    Exec(String),
+}
+
 async fn open_channel(
     ssh: &client::Handle<Handler>,
-    exec: Option<String>,
+    request: ChannelRequest,
 ) -> Result<Channel<client::Msg>> {
     let mut channel = tokio::time::timeout(TIMEOUT, ssh.channel_open_session()).await??;
     let result = tokio::time::timeout(TIMEOUT, async {
-        if let Some(command) = exec {
-            channel.exec(true, command).await?;
-        } else {
-            channel.request_subsystem(true, "sftp").await?;
+        match request {
+            ChannelRequest::Sftp => channel.request_subsystem(true, "sftp").await?,
+            #[cfg(feature = "scp")]
+            ChannelRequest::Exec(command) => channel.exec(true, command).await?,
         }
         while let Some(message) = channel.wait().await {
             match message {
@@ -226,7 +235,8 @@ async fn execute(
     progress: &watch::Sender<Progress>,
     cancel: &mut oneshot::Receiver<()>,
 ) -> Result<Response> {
-    match command {
+    #[cfg(feature = "scp")]
+    let command = match command {
         Command::Upload {
             protocol: Protocol::Scp,
             local,
@@ -237,6 +247,7 @@ async fn execute(
                 _ = cancel => return Err(Error::Cancelled),
                 result = scp::upload(ssh, &local, &remote, progress) => result?,
             }
+            return Ok(Response::Done);
         }
         Command::Download {
             protocol: Protocol::Scp,
@@ -248,55 +259,58 @@ async fn execute(
                 _ = cancel => return Err(Error::Cancelled),
                 result = scp::download(ssh, &remote, &local, progress) => result?,
             }
+            return Ok(Response::Done);
         }
-        command => {
-            if sftp.is_none() {
-                *sftp = Some(SftpSession::new(open_channel(ssh, None).await?.into_stream()).await?);
-            }
-            let sftp = sftp.as_ref().unwrap();
-            match command {
-                Command::List(path) => {
-                    let path = sftp.canonicalize(path).await?;
-                    let mut entries: Vec<_> = sftp
-                        .read_dir(path.clone())
-                        .await?
-                        .filter_map(|entry| {
-                            let name = entry.file_name();
-                            valid_name(&name).then(|| Entry {
-                                name,
-                                kind: entry.file_type(),
-                                size: entry.metadata().size,
-                            })
-                        })
-                        .collect();
-                    entries.sort_by(|a, b| {
-                        b.kind
-                            .is_dir()
-                            .cmp(&a.kind.is_dir())
-                            .then(a.name.cmp(&b.name))
-                    });
-                    return Ok(Response::Directory(Directory { path, entries }));
-                }
-                Command::MakeDir(path) => sftp.create_dir(path).await?,
-                Command::Rename { from, to } => sftp.rename(from, to).await?,
-                Command::Remove {
-                    path,
-                    directory: true,
-                } => sftp.remove_dir(path).await?,
-                Command::Remove {
-                    path,
-                    directory: false,
-                } => sftp.remove_file(path).await?,
-                Command::Upload { local, remote, .. } => {
-                    upload(sftp, &local, &remote, progress, cancel).await?;
-                }
-                Command::Download { remote, local, .. } => {
-                    tokio::select! {
-                        biased;
-                        _ = cancel => return Err(Error::Cancelled),
-                        result = download(sftp, &remote, &local, progress) => result?,
-                    }
-                }
+        command => command,
+    };
+
+    if sftp.is_none() {
+        *sftp = Some(
+            SftpSession::new(open_channel(ssh, ChannelRequest::Sftp).await?.into_stream()).await?,
+        );
+    }
+    let sftp = sftp.as_ref().unwrap();
+    match command {
+        Command::List(path) => {
+            let path = sftp.canonicalize(path).await?;
+            let mut entries: Vec<_> = sftp
+                .read_dir(path.clone())
+                .await?
+                .filter_map(|entry| {
+                    let name = entry.file_name();
+                    valid_name(&name).then(|| Entry {
+                        name,
+                        kind: entry.file_type(),
+                        size: entry.metadata().size,
+                    })
+                })
+                .collect();
+            entries.sort_by(|a, b| {
+                b.kind
+                    .is_dir()
+                    .cmp(&a.kind.is_dir())
+                    .then(a.name.cmp(&b.name))
+            });
+            return Ok(Response::Directory(Directory { path, entries }));
+        }
+        Command::MakeDir(path) => sftp.create_dir(path).await?,
+        Command::Rename { from, to } => sftp.rename(from, to).await?,
+        Command::Remove {
+            path,
+            directory: true,
+        } => sftp.remove_dir(path).await?,
+        Command::Remove {
+            path,
+            directory: false,
+        } => sftp.remove_file(path).await?,
+        Command::Upload { local, remote, .. } => {
+            upload(sftp, &local, &remote, progress, cancel).await?;
+        }
+        Command::Download { remote, local, .. } => {
+            tokio::select! {
+                biased;
+                _ = cancel => return Err(Error::Cancelled),
+                result = download(sftp, &remote, &local, progress) => result?,
             }
         }
     }

@@ -164,6 +164,12 @@ fn file_result(mut request: regulus_ssh::files::Request) -> Result<Response, Fil
 }
 
 fn exercise_file_channels(root: &Path, connection: &mut Connection) {
+    const PROTOCOLS: &[Protocol] = &[
+        Protocol::Sftp,
+        #[cfg(feature = "scp")]
+        Protocol::Scp,
+    ];
+
     let request = |command| file_result(connection.files.request(command).unwrap());
     let parent = root.join("remote").display().to_string();
     request(FileCommand::MakeDir(parent.clone())).unwrap();
@@ -172,7 +178,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
     let data = (0..=255_u8).cycle().take(131_074).collect::<Vec<_>>();
     fs::write(&source, &data).unwrap();
     fs::set_permissions(&source, fs::Permissions::from_mode(0o600)).unwrap();
-    for protocol in [Protocol::Sftp, Protocol::Scp] {
+    for &protocol in PROTOCOLS {
         let upload = || FileCommand::Upload {
             protocol,
             local: source.clone(),
@@ -227,17 +233,20 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
         })
         .unwrap();
     }
-    fs::create_dir(&remote).unwrap();
-    let nested = Path::new(&remote).join("arquivo '1'");
-    fs::write(&nested, b"keep this file").unwrap();
-    let nested_upload = FileCommand::Upload {
-        protocol: Protocol::Scp,
-        local: source,
-        remote: remote.clone(),
-    };
-    assert!(request(nested_upload).is_err());
-    assert_eq!(fs::read(nested).unwrap(), b"keep this file");
-    fs::remove_dir_all(remote).unwrap();
+    #[cfg(feature = "scp")]
+    {
+        fs::create_dir(&remote).unwrap();
+        let nested = Path::new(&remote).join("arquivo '1'");
+        fs::write(&nested, b"keep this file").unwrap();
+        let nested_upload = FileCommand::Upload {
+            protocol: Protocol::Scp,
+            local: source,
+            remote: remote.clone(),
+        };
+        assert!(request(nested_upload).is_err());
+        assert_eq!(fs::read(nested).unwrap(), b"keep this file");
+        fs::remove_dir_all(remote).unwrap();
+    }
 
     let fifo = format!("{parent}/fifo");
     assert!(

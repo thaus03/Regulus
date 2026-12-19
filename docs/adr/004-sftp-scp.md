@@ -1,6 +1,6 @@
 # ADR 004 — SFTP principal, SCP por compatibilidade
 
-**Status:** aceita; integração futura
+**Status:** substituída pelo [adendo à ADR 008 — SFTP por padrão; SCP opcional](008-ssh-file-channels.md#sftp-por-padrão-scp-opcional).
 
 ## Contexto
 
