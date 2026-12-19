@@ -889,8 +889,16 @@ impl RegulusApp {
                             ui.monospace(binding);
                             ui.end_row();
                         }
+                        for (label, binding) in [
+                            ("Zoom do terminal SSH", "Ctrl+roda / Ctrl+= / Ctrl+-"),
+                            ("Restaurar zoom do terminal SSH", "Ctrl+0"),
+                        ] {
+                            ui.label(label);
+                            ui.monospace(binding);
+                            ui.end_row();
+                        }
                     });
-                    ui.weak("Atalhos locais não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
+                    ui.weak("Os atalhos de navegação não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
                 }
                 Help::KnownHosts => {
                     ui.weak("Chaves SSH salvas pelo Regulus neste dispositivo.");

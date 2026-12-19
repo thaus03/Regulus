@@ -45,6 +45,7 @@ impl EventListener for Listener {
 pub struct Terminal {
     pub size: Size,
     pub has_focus: bool,
+    zoom_size: Option<f32>,
     term: Term<Listener>,
     parser: Processor,
     replies: mpsc::Receiver<Event>,
@@ -58,6 +59,7 @@ impl Default for Terminal {
         Self {
             size,
             has_focus: false,
+            zoom_size: None,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
             parser: Processor::new(),
@@ -72,6 +74,13 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    pub fn reset_for_connection(&mut self) {
+        *self = Self {
+            zoom_size: self.zoom_size,
+            ..Self::default()
+        };
+    }
+
     pub fn advance(&mut self, bytes: &[u8], scheme: TerminalColors) -> Vec<Vec<u8>> {
         self.parser.advance(&mut self.term, bytes);
         self.replies
@@ -91,10 +100,56 @@ impl Terminal {
         &mut self,
         ui: &mut egui::Ui,
         focus: bool,
-        enabled: bool,
+        online: bool,
+        allow_input: bool,
         preferences: Preferences,
     ) -> Vec<Vec<u8>> {
-        let size = f32::from(preferences.terminal_size);
+        let enabled = online && allow_input;
+        let (outer, response) =
+            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        if focus || response.clicked() || response.drag_started() {
+            response.request_focus();
+        }
+        let has_focus = response.has_focus();
+        let default_size = f32::from(preferences.terminal_size);
+        if allow_input {
+            ui.input_mut(|input| {
+                input.events.retain(|event| {
+                    let change = match event {
+                        egui::Event::Key {
+                            key,
+                            pressed: true,
+                            modifiers,
+                            ..
+                        } if has_focus && zoom_modifier(*modifiers) => match key {
+                            Key::Equals | Key::Plus => 1.0,
+                            Key::Minus => -1.0,
+                            Key::Num0 => {
+                                self.zoom_size = None;
+                                return false;
+                            }
+                            _ => return true,
+                        },
+                        egui::Event::MouseWheel {
+                            unit,
+                            delta,
+                            modifiers,
+                        } if response.hovered() && zoom_modifier(*modifiers) && delta.y != 0.0 => {
+                            match unit {
+                                egui::MouseWheelUnit::Point => delta.y / 24.0,
+                                egui::MouseWheelUnit::Line => delta.y,
+                                egui::MouseWheelUnit::Page => delta.y.signum(),
+                            }
+                        }
+                        _ => return true,
+                    };
+                    self.zoom_size =
+                        Some((self.zoom_size.unwrap_or(default_size) + change).clamp(8.0, 32.0));
+                    false
+                });
+            });
+        }
+        let size = self.zoom_size.unwrap_or(default_size);
         let font = if preferences.terminal_custom_font {
             FontId::new(size, egui::FontFamily::Name("JetBrains Mono".into()))
         } else {
@@ -102,8 +157,6 @@ impl Terminal {
         };
         let cell =
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        let (outer, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         let rect = outer.shrink(16.0);
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
@@ -125,9 +178,6 @@ impl Terminal {
             self.term.resize(GridSize(size));
         }
         self.size = size;
-        if focus || response.clicked() || response.drag_started() {
-            response.request_focus();
-        }
         if response.hovered() {
             let scroll = ui.input(|input| input.smooth_scroll_delta.y);
             if scroll.abs() >= 1.0 {
@@ -486,6 +536,10 @@ fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
     }
 }
 
+fn zoom_modifier(modifiers: Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd
+}
+
 fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event> {
     let mut events = events.into_iter().peekable();
     std::iter::from_fn(move || {
@@ -629,6 +683,7 @@ mod tests {
                         ui,
                         true,
                         true,
+                        true,
                         Preferences {
                             terminal_custom_font: false,
                             ..Preferences::default()
@@ -638,6 +693,79 @@ mod tests {
             },
         );
         sent
+    }
+
+    #[test]
+    fn zoom_shortcuts_change_only_the_terminal_grid_and_restore_the_default() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let mut other = Terminal::default();
+        let draw = |terminal: &mut Terminal, events, allow_input, default_size| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(
+                            terminal
+                                .show(
+                                    ui,
+                                    allow_input,
+                                    true,
+                                    allow_input,
+                                    Preferences {
+                                        terminal_size: default_size,
+                                        terminal_custom_font: false,
+                                        ..Preferences::default()
+                                    },
+                                )
+                                .is_empty()
+                        );
+                    });
+                },
+            );
+            let Size {
+                cols,
+                rows,
+                width,
+                height,
+            } = terminal.size;
+            (cols, rows, width, height)
+        };
+        let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let pointer = egui::Event::PointerMoved(egui::pos2(100.0, 100.0));
+        let wheel = |delta| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, delta),
+            modifiers,
+        };
+        let base = draw(&mut terminal, vec![pointer.clone()], true, 14);
+        let larger = draw(&mut terminal, vec![key(Key::Equals)], true, 14);
+        assert!(larger.0 < base.0 && larger.1 < base.1);
+        assert_eq!(draw(&mut terminal, vec![key(Key::Minus)], true, 14), base);
+        let smaller = draw(&mut terminal, vec![wheel(-2.0)], true, 14);
+        assert!(smaller.0 > base.0 && smaller.1 > base.1);
+        assert_eq!(draw(&mut terminal, vec![wheel(2.0)], true, 14), base);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+
+        let larger = draw(&mut terminal, vec![key(Key::Plus)], true, 14);
+        terminal.reset_for_connection();
+        assert_eq!(draw(&mut terminal, vec![], true, 14), larger);
+        assert_eq!(draw(&mut other, vec![], true, 14), base);
+        assert_eq!(draw(&mut terminal, vec![wheel(3.0)], false, 14), larger);
+        let reset = draw(&mut terminal, vec![key(Key::Num0)], true, 16);
+        assert_eq!(reset, draw(&mut other, vec![], true, 16));
+        assert_eq!(ctx.zoom_factor(), 1.0);
     }
 
     #[test]
@@ -674,6 +802,7 @@ mod tests {
                     terminal.show(
                         ui,
                         false,
+                        true,
                         true,
                         Preferences {
                             terminal_custom_font: false,
@@ -715,6 +844,7 @@ mod tests {
             egui::CentralPanel::default().show(ctx, |ui| {
                 sent = terminal.show(
                     ui,
+                    true,
                     true,
                     true,
                     Preferences {

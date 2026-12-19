@@ -169,7 +169,7 @@ impl Tab {
         };
         let ctx = ctx.clone();
         let size = self.terminal.size;
-        self.terminal = Terminal::default();
+        self.terminal.reset_for_connection();
         self.files.disconnected();
         self.prompt = None;
         self.connection =
@@ -224,7 +224,7 @@ impl Tab {
         let keyboard = allow_input && !self.files.has_dialog();
         let output = self
             .terminal
-            .show(ui, focus && keyboard, online && keyboard, preferences);
+            .show(ui, focus && keyboard, online, keyboard, preferences);
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
             for data in output {
