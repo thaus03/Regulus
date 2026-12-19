@@ -7,7 +7,7 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Config, Entry, Folder, SessionTarget, Uuid};
+use regulus_core::{Config, Entry, Folder, SessionTarget, Uuid, mobaxterm};
 use regulus_vault::Vault;
 
 use crate::{
@@ -57,6 +57,7 @@ enum Help {
 
 enum Dialog {
     Session(Box<SessionEditor>),
+    Import(ImportStep),
     Folder {
         parent: Option<Uuid>,
         existing: Option<Uuid>,
@@ -66,6 +67,12 @@ enum Dialog {
         id: Uuid,
         name: String,
     },
+}
+
+enum ImportStep {
+    File(String),
+    Preview(mobaxterm::Import),
+    Done(String, mobaxterm::Import),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +320,10 @@ impl RegulusApp {
                             {
                                 action = Some(TreeAction::AddFolder(self.folder));
                             }
+                            if ui.button("Importar do MobaXterm…").clicked() {
+                                self.dialog_error = None;
+                                self.dialog = Some(Dialog::Import(ImportStep::File(String::new())));
+                            }
                         });
                         for (list, icon, label) in [
                             (false, icons::SQUARES_FOUR, "Grade"),
@@ -548,10 +559,12 @@ impl RegulusApp {
             .vault
             .as_ref()
             .is_some_and(|vault| !vault.is_unlocked())
-            && !matches!(dialog, Dialog::Folder { .. });
+            && !matches!(dialog, Dialog::Folder { .. } | Dialog::Import(_));
         let modal = design::modal(ctx, egui::Id::new("session_action")).show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
             let mut dismissed = false;
+            let mut can_submit = true;
+            let mut show_cancel = true;
             let button = match &mut dialog {
                 Dialog::Session(editor) => {
                     dismissed = design::dialog_heading(
@@ -579,6 +592,47 @@ impl RegulusApp {
                         });
                     "Salvar host"
                 }
+                Dialog::Import(step) => {
+                    dismissed = design::dialog_heading(
+                        ui,
+                        icons::FOLDER_SIMPLE,
+                        "Importar do MobaXterm",
+                        "SESSÕES SSH E RDP",
+                    );
+                    ui.separator();
+                    match step {
+                        ImportStep::File(path) => {
+                            if let Some(file) = ui.input(|input| {
+                                input
+                                    .raw
+                                    .dropped_files
+                                    .first()
+                                    .and_then(|file| file.path.clone())
+                            }) {
+                                *path = file.to_string_lossy().into_owned();
+                            }
+                            ui.label("Arraste um arquivo .mxtsessions ou informe o caminho:");
+                            ui.add(design::input(
+                                egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
+                            ));
+                            ui.weak(
+                                "As sessões vão para uma nova pasta. Senhas não são importadas.",
+                            );
+                            can_submit = !path.trim().is_empty();
+                            "Prévia"
+                        }
+                        ImportStep::Preview(report) => {
+                            can_submit = report.sessions > 0;
+                            show_import_report(ui, report, None);
+                            "Importar"
+                        }
+                        ImportStep::Done(folder, report) => {
+                            show_import_report(ui, report, Some(folder));
+                            show_cancel = false;
+                            "Fechar"
+                        }
+                    }
+                }
                 Dialog::Folder { name, existing, .. } => {
                     ui.heading(if existing.is_some() {
                         "Editar pasta"
@@ -600,8 +654,10 @@ impl RegulusApp {
             }
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add(design::primary(ui, button)).clicked();
-                let cancel = ui.button("Cancelar").clicked() || dismissed;
+                let save = ui
+                    .add_enabled(can_submit, design::primary(ui, button))
+                    .clicked();
+                let cancel = (show_cancel && ui.button("Cancelar").clicked()) || dismissed;
                 let vault = needs_vault && ui.button("Abrir cofre").clicked();
                 (save, cancel, vault)
             })
@@ -616,19 +672,24 @@ impl RegulusApp {
         }
         if modal.inner.0 {
             self.dialog_error = None;
-            match self.submit_dialog(&dialog) {
-                Ok(()) => return,
+            match self.submit_dialog(&mut dialog) {
+                Ok(true) => return,
+                Ok(false) => {}
                 Err(error) => self.dialog_error = Some(error),
             }
         }
         self.dialog = Some(dialog);
     }
 
-    fn submit_dialog(&mut self, dialog: &Dialog) -> Result<(), String> {
+    fn submit_dialog(&mut self, dialog: &mut Dialog) -> Result<bool, String> {
+        if let Dialog::Import(step) = dialog {
+            return self.submit_import(step);
+        }
         let mut config = self.config.clone();
         let mut new_credential = None;
         let mut selected = self.selected;
-        match dialog {
+        match &*dialog {
+            Dialog::Import(_) => unreachable!(),
             Dialog::Session(editor) => {
                 let mut session = editor.session()?;
                 let siblings = session_children(&mut config, editor.parent)?;
@@ -688,7 +749,60 @@ impl RegulusApp {
             return Err(error);
         }
         self.selected = selected;
-        Ok(())
+        Ok(true)
+    }
+
+    fn submit_import(&mut self, step: &mut ImportStep) -> Result<bool, String> {
+        match step {
+            ImportStep::File(path) => {
+                let path = Path::new(path.trim());
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mxtsessions"))
+                {
+                    return Err("Selecione um arquivo .mxtsessions.".into());
+                }
+                *step = ImportStep::Preview(
+                    mobaxterm::Import::load(path).map_err(|error| error.to_string())?,
+                );
+            }
+            ImportStep::Preview(report) => {
+                if report.sessions == 0 {
+                    return Err("Não há sessões SSH ou RDP para importar.".into());
+                }
+                let mut config = self.config.clone();
+                let base = "Importado do MobaXterm";
+                let names = config
+                    .entries
+                    .iter()
+                    .map(|entry| match entry {
+                        Entry::Folder(folder) => folder.name.as_str(),
+                        Entry::Session(session) => session.name.as_str(),
+                    })
+                    .collect::<BTreeSet<_>>();
+                let mut name = base.to_owned();
+                let mut suffix = 2;
+                while names.contains(name.as_str()) {
+                    name = format!("{base} ({suffix})");
+                    suffix += 1;
+                }
+                let id = Uuid::new_v4();
+                config.entries.push(Entry::Folder(Folder {
+                    id,
+                    name: name.clone(),
+                    entries: report.entries.clone(),
+                }));
+                self.store(config)?;
+                self.folder = Some(id);
+                self.selected = None;
+                self.search.clear();
+                self.protocol_filter = ProtocolFilter::default();
+                *step = ImportStep::Done(name, std::mem::take(report));
+            }
+            ImportStep::Done(..) => return Ok(true),
+        }
+        Ok(false)
     }
 
     fn unlocked_vault(&mut self) -> Result<&mut Vault, String> {
@@ -1235,6 +1349,66 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
+fn show_import_report(ui: &mut egui::Ui, report: &mobaxterm::Import, folder: Option<&str>) {
+    if let Some(folder) = folder {
+        ui.label(format!("Sessões salvas na pasta «{folder}»."));
+        ui.weak("Configure a autenticação dos hosts antes de conectar.");
+    } else if report.sessions == 0 {
+        ui.label("Nenhuma sessão SSH ou RDP pôde ser importada.");
+    }
+    ui.strong(format!(
+        "{} · {}",
+        if folder.is_some() {
+            count_label(report.sessions, "sessão importada", "sessões importadas")
+        } else {
+            count_label(report.sessions, "sessão encontrada", "sessões encontradas")
+        },
+        count_label(
+            report.ignored.len(),
+            "entrada ignorada",
+            "entradas ignoradas"
+        ),
+    ));
+    egui::ScrollArea::vertical()
+        .id_salt("mobaxterm-preview")
+        .max_height((ui.ctx().content_rect().height() - 220.0).max(56.0))
+        .show(ui, |ui| {
+            if folder.is_none() {
+                show_import_entries(ui, &report.entries);
+            }
+            for entry in &report.ignored {
+                ui.weak(format!("Linha {}: {}.", entry.line, entry.reason));
+            }
+        });
+}
+
+fn show_import_entries(ui: &mut egui::Ui, entries: &[Entry]) {
+    for entry in entries {
+        match entry {
+            Entry::Folder(folder) => {
+                egui::CollapsingHeader::new(&folder.name)
+                    .id_salt(folder.id)
+                    .default_open(true)
+                    .show(ui, |ui| show_import_entries(ui, &folder.entries));
+            }
+            Entry::Session(session) => {
+                let protocol = match session.target {
+                    SessionTarget::Ssh(_) => "SSH",
+                    SessionTarget::Rdp(_) => "RDP",
+                };
+                let connection = session.target.connection();
+                let host = &connection.host;
+                let destination = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]:{}", connection.port)
+                } else {
+                    format!("{host}:{}", connection.port)
+                };
+                ui.label(format!("{protocol} · {} ({destination})", session.name));
+            }
+        }
+    }
+}
+
 fn toolbar_menu(ui: &mut egui::Ui, icon: &str, label: &str, content: impl FnOnce(&mut egui::Ui)) {
     let button = ui.add(
         egui::Button::new(format!("{icon}  {label}  {}", icons::CARET_DOWN))
@@ -1256,6 +1430,51 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mobaxterm_import_previews_before_saving_and_does_not_replace_existing_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("sessions.toml");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../regulus-core/src/mobaxterm_fixture.mxtsessions");
+        let existing = Entry::Folder(Folder {
+            id: Uuid::new_v4(),
+            name: "Importado do MobaXterm".into(),
+            entries: Vec::new(),
+        });
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![existing.clone()],
+            },
+            config_path: Some(config_path.clone()),
+            vault: Some(Vault::new(directory.path().join("vault.bin"))),
+            ..Default::default()
+        };
+        let mut dialog = Dialog::Import(ImportStep::File(fixture.to_string_lossy().into_owned()));
+        assert!(!app.submit_dialog(&mut dialog).unwrap());
+        let Dialog::Import(ImportStep::Preview(report)) = &dialog else {
+            panic!("expected preview")
+        };
+        assert_eq!((report.sessions, report.ignored.len()), (3, 4));
+        assert!(!config_path.exists());
+        assert_eq!(app.config.entries, std::slice::from_ref(&existing));
+
+        assert!(!app.submit_dialog(&mut dialog).unwrap());
+        let Dialog::Import(ImportStep::Done(name, report)) = &dialog else {
+            panic!("expected receipt")
+        };
+        assert_eq!(name, "Importado do MobaXterm (2)");
+        assert_eq!(report.ignored.len(), 4);
+        assert_eq!(Config::load(&config_path).unwrap(), app.config);
+        let [original, Entry::Folder(folder)] = app.config.entries.as_slice() else {
+            panic!("expected new folder")
+        };
+        assert_eq!(original, &existing);
+        assert_eq!(folder.name, *name);
+        assert_eq!(folder.entries, report.entries);
+        assert_eq!(app.folder, Some(folder.id));
+        assert!(app.submit_dialog(&mut dialog).unwrap());
+    }
 
     #[test]
     fn minimum_window_toolbar_leaves_one_row_for_the_menus() {

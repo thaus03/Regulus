@@ -1,0 +1,25 @@
+[Bookmarks]
+SubRep=
+ImgNum=42
+Servidor de produção=#109#0%ssh.example.test%22%operador%%0%-1#MobaFont%10%0#0#IGNORAR_CREDENCIAL_FICTICIA#-1
+Conexão serial=#131#8%COM1%9600%#MobaFont%10%0#0##-1
+
+[Bookmarks_1]
+SubRep=Operações\São Paulo
+ImgNum=41
+Área de trabalho=#91#4%rdp.example.test%3390%EXEMPLO\usuário%0%0%0%0%-1##0##-1
+Tipo futuro=#200#99%other.example.test%1234%#0##-1
+
+[Bookmarks_2]
+SubRep=Operações\São Paulo\Plantão
+ImgNum=41
+SSH __EGAL__ plantão=#109#0%2001:db8::5%2222%<default>%0%-1#MobaFont%10%0#0##-1
+Porta inválida=#109#0%bad.example.test%65536%#0##-1
+Entrada quebrada=configuração não reconhecida
+
+[Bookmarks_3]
+SubRep=Operações\São Paulo\Vazia
+ImgNum=41
+
+[Passwords]
+marcador=IGNORAR_CREDENCIAL_FICTICIA

@@ -1,3 +1,4 @@
+pub mod mobaxterm;
 mod model;
 mod storage;
 
