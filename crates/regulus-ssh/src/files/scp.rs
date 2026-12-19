@@ -131,7 +131,7 @@ pub(super) async fn download(
         Ok::<_, Error>(())
     })
     .await??;
-    publish(output, temp, local).await
+    publish(output, temp, local, false).await
 }
 
 #[cfg(test)]

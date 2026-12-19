@@ -6,6 +6,8 @@ use regulus_ssh::files::{
 };
 use tokio::sync::oneshot::error::TryRecvError;
 
+use crate::design::{self, icons};
+
 const QUEUE_LIMIT: usize = 64;
 
 pub struct FilePanel {
@@ -18,6 +20,7 @@ pub struct FilePanel {
     dialog: Option<Dialog>,
     dropped: Vec<(PathBuf, String)>,
     message: Option<String>,
+    confirm_overwrite: bool,
 }
 
 impl Default for FilePanel {
@@ -32,6 +35,7 @@ impl Default for FilePanel {
             dialog: None,
             dropped: Vec::new(),
             message: None,
+            confirm_overwrite: true,
         }
     }
 }
@@ -44,7 +48,15 @@ struct Transfer {
 
 enum TransferState {
     Queued(Command),
-    Running { request: Request, cancelling: bool },
+    Running {
+        request: Request,
+        command: Command,
+        cancelling: bool,
+    },
+    ConfirmOverwrite {
+        command: Command,
+        destination: String,
+    },
     Finished(String),
 }
 
@@ -75,6 +87,10 @@ enum Dialog {
 impl FilePanel {
     pub fn has_dialog(&self) -> bool {
         self.dialog.is_some()
+            || self
+                .queue
+                .iter()
+                .any(|transfer| matches!(transfer.state, TransferState::ConfirmOverwrite { .. }))
     }
 
     pub fn disconnected(&mut self) {
@@ -120,7 +136,12 @@ impl FilePanel {
         }
         let mut refresh = false;
         for transfer in &mut self.queue {
-            let TransferState::Running { request, .. } = &mut transfer.state else {
+            let TransferState::Running {
+                request,
+                command,
+                cancelling,
+            } = &mut transfer.state
+            else {
                 continue;
             };
             let result = match request.result.try_recv() {
@@ -128,6 +149,29 @@ impl FilePanel {
                 Err(TryRecvError::Closed) => Err(Error::Unavailable),
                 Err(TryRecvError::Empty) => continue,
             };
+            if let Err(Error::DestinationExists(destination)) = &result
+                && self.confirm_overwrite
+                && !*cancelling
+                && matches!(
+                    command,
+                    Command::Upload {
+                        protocol: Protocol::Sftp,
+                        overwrite: false,
+                        ..
+                    } | Command::Download {
+                        protocol: Protocol::Sftp,
+                        overwrite: false,
+                        ..
+                    }
+                )
+            {
+                transfer.state = TransferState::ConfirmOverwrite {
+                    command: command.clone(),
+                    destination: destination.clone(),
+                };
+                ctx.request_repaint();
+                continue;
+            }
             transfer.state = TransferState::Finished(match result {
                 Ok(_) => {
                     refresh |= transfer.refresh;
@@ -140,10 +184,12 @@ impl FilePanel {
             self.reload(client);
         }
         if self.pending.is_none()
-            && !self
-                .queue
-                .iter()
-                .any(|t| matches!(t.state, TransferState::Running { .. }))
+            && !self.queue.iter().any(|t| {
+                matches!(
+                    t.state,
+                    TransferState::Running { .. } | TransferState::ConfirmOverwrite { .. }
+                )
+            })
             && let Some(transfer) = self
                 .queue
                 .iter_mut()
@@ -151,9 +197,10 @@ impl FilePanel {
             && let TransferState::Queued(command) =
                 std::mem::replace(&mut transfer.state, TransferState::Finished(String::new()))
         {
-            transfer.state = match client.request(command) {
+            transfer.state = match client.request(command.clone()) {
                 Ok(request) => TransferState::Running {
                     request,
+                    command,
                     cancelling: false,
                 },
                 Err(error) => TransferState::Finished(error.to_string()),
@@ -196,13 +243,23 @@ impl FilePanel {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, client: Option<&Client>, enabled: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        client: Option<&Client>,
+        enabled: bool,
+        confirm_overwrite: bool,
+    ) {
+        self.confirm_overwrite = confirm_overwrite;
+        let id = ui.make_persistent_id("ssh-files");
+        if enabled && self.show_overwrite(ui.ctx(), id) {
+            return;
+        }
         if !self.open {
             return;
         }
         let Some(client) = client else { return };
         let width = (ui.available_width() * 0.43).min(330.0);
-        let id = ui.make_persistent_id("ssh-files");
         if enabled && !self.has_dialog() && self.dropped.is_empty() {
             let dropped = ui.input(|input| {
                 input
@@ -224,6 +281,36 @@ impl FilePanel {
         if enabled {
             self.show_dialog(ui, id, client);
         }
+    }
+
+    fn show_overwrite(&mut self, ctx: &egui::Context, id: egui::Id) -> bool {
+        let Some(transfer) = self
+            .queue
+            .iter_mut()
+            .find(|transfer| matches!(transfer.state, TransferState::ConfirmOverwrite { .. }))
+        else {
+            return false;
+        };
+        let TransferState::ConfirmOverwrite { destination, .. } = &transfer.state else {
+            unreachable!()
+        };
+        let modal = egui::Modal::new(id.with("overwrite")).show(ctx, |ui| {
+            ui.heading("Sobrescrever arquivo?");
+            ui.label(destination);
+            ui.weak("A transferência substituirá o arquivo no destino.");
+            ui.horizontal(|ui| {
+                (
+                    ui.button("Cancelar").clicked(),
+                    ui.button("Sobrescrever").clicked(),
+                )
+            })
+            .inner
+        });
+        if modal.inner.1 || modal.inner.0 || modal.should_close() {
+            transfer.resolve_overwrite(modal.inner.1);
+            ctx.request_repaint();
+        }
+        true
     }
 
     fn stage_dropped(&mut self, dropped: Vec<PathBuf>) {
@@ -258,6 +345,7 @@ impl FilePanel {
                 format!("Enviar: {remote}"),
                 Command::Upload {
                     protocol: Protocol::Sftp,
+                    overwrite: false,
                     local,
                     remote,
                 },
@@ -294,7 +382,10 @@ impl FilePanel {
         let mut action = None;
         ui.add_enabled_ui(available, |ui| {
             ui.horizontal_wrapped(|ui| {
-                if ui.small_button("Pasta superior").clicked()
+                if ui
+                    .small_button(icons::ARROW_UP)
+                    .on_hover_text("Pasta superior")
+                    .clicked()
                     && let Some(dir) = &self.directory
                 {
                     action = Some(Command::List(format!(
@@ -302,11 +393,19 @@ impl FilePanel {
                         dir.path.trim_end_matches('/')
                     )));
                 }
-                if ui.small_button("Atualizar").clicked() {
+                if ui
+                    .small_button(icons::ARROW_CLOCKWISE)
+                    .on_hover_text("Atualizar")
+                    .clicked()
+                {
                     action = Some(Command::List(self.address.clone()));
                 }
                 if ui
-                    .add_enabled(self.directory.is_some(), egui::Button::new("Nova pasta"))
+                    .add_enabled(
+                        self.directory.is_some(),
+                        egui::Button::new(icons::FOLDER_PLUS).small(),
+                    )
+                    .on_hover_text("Nova pasta")
                     .clicked()
                 {
                     self.dialog = Some(Dialog::Folder(String::new()));
@@ -321,7 +420,11 @@ impl FilePanel {
             let remote = self.directory.as_ref().map_or_else(String::new, |dir| {
                 format!("{}/", dir.path.trim_end_matches('/'))
             });
-            if ui.button("Enviar…").clicked() {
+            if ui
+                .small_button(icons::UPLOAD_SIMPLE)
+                .on_hover_text("Enviar arquivo")
+                .clicked()
+            {
                 self.dialog = Some(Dialog::Upload {
                     local: String::new(),
                     remote: remote.clone(),
@@ -329,7 +432,11 @@ impl FilePanel {
                     protocol: Protocol::Sftp,
                 });
             }
-            if ui.button("Baixar…").clicked() {
+            if ui
+                .small_button(icons::DOWNLOAD_SIMPLE)
+                .on_hover_text("Baixar arquivo")
+                .clicked()
+            {
                 self.dialog = Some(Dialog::Download {
                     remote,
                     local: String::new(),
@@ -359,9 +466,31 @@ impl FilePanel {
                         let is_dir = entry.kind.is_dir();
                         ui.push_id(&entry.name, |ui| {
                             ui.horizontal(|ui| {
-                                ui.menu_button("...", |ui| {
+                                let icon = if is_dir {
+                                    icons::FOLDER_SIMPLE
+                                } else {
+                                    icons::FILE
+                                };
+                                let size = entry
+                                    .size
+                                    .map(|size| format!("{size} B"))
+                                    .unwrap_or_default();
+                                let room =
+                                    ui.available_width() - if size.is_empty() { 0.0 } else { 68.0 };
+                                let row = ui
+                                    .add_sized(
+                                        [room.max(20.0), 25.0],
+                                        egui::Button::new(format!("{icon}  {}", entry.name))
+                                            .frame(false)
+                                            .truncate(),
+                                    )
+                                    .on_hover_text(&entry.name);
+                                ui.weak(size);
+                                row.context_menu(|ui| {
+                                    ui.set_min_width(154.0);
                                     if (entry.kind.is_file() || entry.kind.is_symlink())
-                                        && ui.button("Baixar…").clicked()
+                                        && design::menu_item(ui, icons::DOWNLOAD_SIMPLE, "Baixar…")
+                                            .clicked()
                                     {
                                         self.dialog = Some(Dialog::Download {
                                             remote: path.clone(),
@@ -371,9 +500,9 @@ impl FilePanel {
                                         });
                                         ui.close();
                                     }
-                                    if ui
-                                        .add_enabled(available, egui::Button::new("Renomear…"))
-                                        .clicked()
+                                    if available
+                                        && design::menu_item(ui, icons::PENCIL_SIMPLE, "Renomear…")
+                                            .clicked()
                                     {
                                         self.dialog = Some(Dialog::Rename {
                                             path: path.clone(),
@@ -381,9 +510,8 @@ impl FilePanel {
                                         });
                                         ui.close();
                                     }
-                                    if ui
-                                        .add_enabled(available, egui::Button::new("Apagar…"))
-                                        .clicked()
+                                    if available
+                                        && design::menu_item(ui, icons::TRASH, "Apagar…").clicked()
                                     {
                                         self.dialog = Some(Dialog::Delete {
                                             path: path.clone(),
@@ -392,17 +520,6 @@ impl FilePanel {
                                         ui.close();
                                     }
                                 });
-                                let label = if is_dir {
-                                    format!("{}/", entry.name)
-                                } else {
-                                    entry.name.clone()
-                                };
-                                let row = ui
-                                    .add(egui::Button::new(label).frame(false).truncate())
-                                    .on_hover_text(entry.size.map_or_else(
-                                        || entry.name.clone(),
-                                        |size| format!("{} — {size} bytes", entry.name),
-                                    ));
                                 if available
                                     && (is_dir || entry.kind.is_symlink())
                                     && row.double_clicked()
@@ -454,6 +571,7 @@ impl FilePanel {
                         TransferState::Running {
                             request,
                             cancelling,
+                            ..
                         } => {
                             let progress = *request.progress.borrow();
                             if let Some(total) = progress.total {
@@ -488,6 +606,9 @@ impl FilePanel {
                         }
                         TransferState::Finished(text) => {
                             ui.label(text.as_str());
+                        }
+                        TransferState::ConfirmOverwrite { .. } => {
+                            ui.weak("Aguardando confirmação");
                         }
                     }
                 }
@@ -524,6 +645,7 @@ impl FilePanel {
                             protocol: *protocol,
                             local: PathBuf::from(&*local),
                             remote: remote.clone(),
+                            overwrite: false,
                         });
                     (command, "Adicionar à fila")
                 }
@@ -545,6 +667,7 @@ impl FilePanel {
                             protocol: *protocol,
                             remote: remote.clone(),
                             local: PathBuf::from(&*local),
+                            overwrite: false,
                         });
                     (command, "Adicionar à fila")
                 }
@@ -617,6 +740,26 @@ impl FilePanel {
     }
 }
 
+impl Transfer {
+    fn resolve_overwrite(&mut self, confirm: bool) {
+        let previous = std::mem::replace(
+            &mut self.state,
+            TransferState::Finished("Sobrescrita cancelada.".into()),
+        );
+        if let TransferState::ConfirmOverwrite { mut command, .. } = previous
+            && confirm
+        {
+            match &mut command {
+                Command::Upload { overwrite, .. } | Command::Download { overwrite, .. } => {
+                    *overwrite = true
+                }
+                _ => unreachable!(),
+            }
+            self.state = TransferState::Queued(command);
+        }
+    }
+}
+
 fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     let label = ui.label(label);
     ui.add(egui::TextEdit::singleline(value).desired_width(f32::INFINITY))
@@ -641,6 +784,35 @@ fn remote_name(path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_explicit_overwrite_confirmation_requeues_with_permission() {
+        let pending = || Transfer {
+            label: "Baixar".into(),
+            state: TransferState::ConfirmOverwrite {
+                command: Command::Download {
+                    protocol: Protocol::Sftp,
+                    remote: "/file".into(),
+                    local: "file".into(),
+                    overwrite: false,
+                },
+                destination: "file".into(),
+            },
+            refresh: false,
+        };
+        let mut cancelled = pending();
+        cancelled.resolve_overwrite(false);
+        assert!(matches!(cancelled.state, TransferState::Finished(_)));
+        let mut confirmed = pending();
+        confirmed.resolve_overwrite(true);
+        assert!(matches!(
+            confirmed.state,
+            TransferState::Queued(Command::Download {
+                overwrite: true,
+                ..
+            })
+        ));
+    }
 
     #[test]
     fn dropped_files_are_not_queued_until_confirmed_and_keep_their_destination() {

@@ -208,7 +208,8 @@ impl Tab {
             .as_ref()
             .filter(|_| online)
             .map(|connection| &connection.files);
-        self.files.show(ui, client, allow_input);
+        self.files
+            .show(ui, client, allow_input, preferences.confirm_overwrite);
         let keyboard = allow_input && !self.files.has_dialog();
         let output = self
             .terminal

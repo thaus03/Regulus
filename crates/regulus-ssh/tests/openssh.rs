@@ -183,6 +183,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
             protocol,
             local: source.clone(),
             remote: remote.clone(),
+            overwrite: false,
         };
         request(upload()).unwrap();
         assert_eq!(
@@ -206,6 +207,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
             protocol,
             remote: remote.clone(),
             local: local.clone(),
+            overwrite: false,
         };
         let mut cancelled = connection.files.request(download()).unwrap();
         cancelled.cancel();
@@ -218,6 +220,36 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
         assert_eq!(fs::read(&local).unwrap(), data);
         assert!(request(download()).is_err(), "download must not overwrite");
         assert_eq!(fs::read(&local).unwrap(), data);
+        if protocol == Protocol::Sftp {
+            fs::write(&remote, b"remote original").unwrap();
+            assert!(matches!(
+                request(upload()),
+                Err(FileError::DestinationExists(_))
+            ));
+            assert_eq!(fs::read(&remote).unwrap(), b"remote original");
+            request(FileCommand::Upload {
+                protocol,
+                local: source.clone(),
+                remote: remote.clone(),
+                overwrite: true,
+            })
+            .unwrap();
+            assert_eq!(fs::read(&remote).unwrap(), data);
+            fs::write(&local, b"local original").unwrap();
+            assert!(matches!(
+                request(download()),
+                Err(FileError::DestinationExists(_))
+            ));
+            assert_eq!(fs::read(&local).unwrap(), b"local original");
+            request(FileCommand::Download {
+                protocol,
+                local: local.clone(),
+                remote: remote.clone(),
+                overwrite: true,
+            })
+            .unwrap();
+            assert_eq!(fs::read(&local).unwrap(), data);
+        }
         fs::remove_file(local).unwrap();
 
         let renamed = format!("{parent}/renamed");
@@ -242,6 +274,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
             protocol: Protocol::Scp,
             local: source,
             remote: remote.clone(),
+            overwrite: false,
         };
         assert!(request(nested_upload).is_err());
         assert_eq!(fs::read(nested).unwrap(), b"keep this file");
@@ -261,6 +294,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
             protocol: Protocol::Sftp,
             remote: fifo.clone(),
             local: root.join("fifo-download"),
+            overwrite: false,
         }),
         Err(FileError::InvalidPath)
     ));
@@ -277,6 +311,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
         protocol: Protocol::Sftp,
         remote: virtual_file.into(),
         local: local.clone(),
+        overwrite: false,
     })
     .unwrap();
     assert_eq!(fs::read(local).unwrap(), fs::read(virtual_file).unwrap());
