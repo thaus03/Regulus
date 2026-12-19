@@ -7,6 +7,8 @@ use ironrdp::cliprdr::{
 };
 use tokio::time::Instant;
 
+use crate::PasteModifiers;
+
 pub(crate) const TEXT: ClipboardFormatId = ClipboardFormatId::CF_UNICODETEXT;
 pub(crate) static FORMATS: [ClipboardFormat; 1] = [ClipboardFormat::new(TEXT)];
 pub(crate) const LIMIT: usize = 1024 * 1024;
@@ -18,7 +20,13 @@ pub(crate) struct LocalClipboard {
     pub text: Option<String>,
     outstanding: usize,
     accepted: bool,
-    pub paste_deadline: Option<Instant>,
+    pub pending_paste: Option<PendingPaste>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PendingPaste {
+    pub deadline: Instant,
+    pub modifiers: PasteModifiers,
 }
 
 impl LocalClipboard {
@@ -26,35 +34,37 @@ impl LocalClipboard {
         self.accepted && self.text.as_deref() == Some(text)
     }
 
-    pub fn await_existing_offer(&mut self, text: &str, deadline: Option<Instant>) -> bool {
+    pub fn await_existing_offer(&mut self, text: &str, paste: Option<PendingPaste>) -> bool {
         if self.outstanding == 0 || self.text.as_deref() != Some(text) {
             return false;
         }
-        if deadline.is_some() {
-            self.paste_deadline = deadline;
+        if paste.is_some() {
+            self.pending_paste = paste;
         }
         true
     }
 
-    pub fn advertised(&mut self, text: Option<String>, deadline: Option<Instant>) {
+    pub fn advertised(&mut self, text: Option<String>, paste: Option<PendingPaste>) {
         self.outstanding += 1;
         self.accepted = false;
         self.text = text;
-        self.paste_deadline = deadline;
+        self.pending_paste = paste;
     }
 
-    pub fn acknowledge(&mut self, accepted: bool) -> Option<bool> {
+    pub fn acknowledge(&mut self, accepted: bool) -> Option<Result<PasteModifiers, ()>> {
         self.outstanding = self.outstanding.checked_sub(1)?;
         if self.outstanding != 0 {
             return None;
         }
         self.accepted = accepted && self.text.is_some();
-        self.paste_deadline.take().map(|_| self.accepted)
+        self.pending_paste
+            .take()
+            .map(|paste| self.accepted.then_some(paste.modifiers).ok_or(()))
     }
 
     pub fn remote_offer(&mut self) {
         self.accepted = false;
-        self.paste_deadline = None;
+        self.pending_paste = None;
     }
 }
 
@@ -82,17 +92,24 @@ mod tests {
     #[test]
     fn paste_waits_for_the_latest_format_list_and_reuses_accepted_text() {
         let mut local = LocalClipboard::default();
-        let deadline = Some(Instant::now());
+        let modifiers = PasteModifiers {
+            shift: true,
+            ..PasteModifiers::default()
+        };
+        let paste = Some(PendingPaste {
+            deadline: Instant::now(),
+            modifiers,
+        });
         local.advertised(None, None);
         local.advertised(Some("new".into()), None);
-        assert!(local.await_existing_offer("new", deadline));
-        assert!(!local.await_existing_offer("other", deadline));
+        assert!(local.await_existing_offer("new", paste));
+        assert!(!local.await_existing_offer("other", paste));
         assert!(!local.already_accepted("new"));
         assert_eq!(local.acknowledge(true), None);
-        assert_eq!(local.acknowledge(false), Some(false));
+        assert_eq!(local.acknowledge(false), Some(Err(())));
         assert!(!local.already_accepted("new"));
-        local.advertised(Some("new".into()), deadline);
-        assert_eq!(local.acknowledge(true), Some(true));
+        local.advertised(Some("new".into()), paste);
+        assert_eq!(local.acknowledge(true), Some(Ok(modifiers)));
         assert!(local.already_accepted("new"));
         assert_eq!(local.acknowledge(true), None);
         local.remote_offer();

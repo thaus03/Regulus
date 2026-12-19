@@ -6,8 +6,8 @@ use std::{
 use eframe::egui;
 use regulus_core::{Entry, RdpSettings, Session, SessionTarget, Uuid};
 use regulus_rdp::{
-    Command, Connection, Event, MouseButton, MousePosition, Operation, RdpClient, Size, Trust,
-    WheelRotations,
+    Command, Connection, Event, MouseButton, MousePosition, Operation, PasteModifiers, RdpClient,
+    Size, Trust, WheelRotations,
 };
 use regulus_vault::Vault;
 use zeroize::Zeroizing;
@@ -480,9 +480,15 @@ impl Tab {
             remove_toolbar_keys(&mut events);
         }
         let read_right_alt = self.keyboard.right_alt_down()
-            || events
-                .iter()
-                .any(|event| matches!(event, egui::Event::Key { pressed: true, .. }));
+            || events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key { pressed: true, .. }
+                        | egui::Event::Copy
+                        | egui::Event::Cut
+                        | egui::Event::Paste(_)
+                )
+            });
         let right_alt = read_right_alt
             && self
                 .client_keyboard
@@ -490,12 +496,31 @@ impl Tab {
                 .is_some_and(ClientKeyboard::right_alt);
         let mut operations = Vec::new();
         for (index, event) in events.iter().enumerate() {
+            let following = &events[index + 1..];
             match event {
                 egui::Event::Paste(text) => {
                     if !operations.is_empty() {
                         self.send(Command::Input(std::mem::take(&mut operations)));
                     }
-                    self.send(Command::Paste(text.clone()));
+                    let modifiers = clipboard_modifiers(egui::Key::V, following, modifiers);
+                    self.send(Command::Paste(
+                        text.clone(),
+                        PasteModifiers {
+                            shift: modifiers.shift,
+                            alt: modifiers.alt,
+                            right_alt,
+                        },
+                    ));
+                }
+                egui::Event::Copy | egui::Event::Cut => {
+                    let cut = matches!(event, egui::Event::Cut);
+                    let key = if cut { egui::Key::X } else { egui::Key::C };
+                    self.keyboard.copy_or_cut(
+                        cut,
+                        clipboard_modifiers(key, following, modifiers),
+                        right_alt,
+                        &mut operations,
+                    );
                 }
                 egui::Event::PointerMoved(pos) if rect.contains(*pos) || response.dragged() => {
                     operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
@@ -536,9 +561,7 @@ impl Tab {
                         }
                     }
                 }
-                event => {
-                    operations.extend(self.keyboard.key(event, events.get(index + 1), right_alt))
-                }
+                event => operations.extend(self.keyboard.key(event, following.first(), right_alt)),
             }
         }
         operations.extend(self.keyboard.release_modifiers(modifiers, right_alt));
@@ -546,6 +569,35 @@ impl Tab {
             self.send(Command::Input(operations));
         }
     }
+}
+
+fn clipboard_modifiers(
+    key: egui::Key,
+    following: &[egui::Event],
+    frame: egui::Modifiers,
+) -> egui::Modifiers {
+    // egui drops the modifier snapshot on clipboard events, but not on the key release.
+    following
+        .iter()
+        .take_while(|event| {
+            !matches!(
+                event,
+                egui::Event::Key { pressed: true, .. }
+                    | egui::Event::Copy
+                    | egui::Event::Cut
+                    | egui::Event::Paste(_)
+            )
+        })
+        .find_map(|event| match event {
+            egui::Event::Key {
+                key: released,
+                pressed: false,
+                modifiers,
+                ..
+            } if *released == key => Some(*modifiers),
+            _ => None,
+        })
+        .unwrap_or(frame)
 }
 
 fn activated_without_pointer(response: &egui::Response) -> bool {
@@ -583,6 +635,23 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn clipboard_event_can_recover_shift_from_same_frame_key_release() {
+        let modifiers = egui::Modifiers::CTRL | egui::Modifiers::SHIFT;
+        let release = egui::Event::Key {
+            key: egui::Key::C,
+            physical_key: Some(egui::Key::C),
+            pressed: false,
+            repeat: false,
+            modifiers,
+        };
+        assert_eq!(
+            clipboard_modifiers(egui::Key::C, &[release], egui::Modifiers::NONE),
+            modifiers
+        );
+        assert_eq!(clipboard_modifiers(egui::Key::C, &[], modifiers), modifiers);
+    }
 
     #[test]
     fn toolbar_activation_drops_enter_and_space_but_not_unpaired_input() {

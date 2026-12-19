@@ -4,7 +4,7 @@ mod trust;
 
 use std::{path::Path, sync::Arc, time::Duration};
 
-use clipboard::{Clipboard, ClipboardAction, LocalClipboard};
+use clipboard::{Clipboard, ClipboardAction, LocalClipboard, PendingPaste};
 pub use fallback::launch_system_client;
 pub use ironrdp::input::{MouseButton, MousePosition, Operation, Scancode, WheelRotations};
 use ironrdp::{
@@ -96,7 +96,14 @@ pub enum Command {
     ReleaseInput,
     Resize(Size),
     Clipboard(String),
-    Paste(String),
+    Paste(String, PasteModifiers),
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct PasteModifiers {
+    pub shift: bool,
+    pub alt: bool,
+    pub right_alt: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -460,18 +467,27 @@ async fn run(
     loop {
         let mut outputs = tokio::select! {
             // Keep input in the command FIFO until the earlier paste is sent or expires.
-            command = commands.recv(), if clipboard.paste_deadline.is_none() => match command {
+            command = commands.recv(), if clipboard.pending_paste.is_none() => match command {
                 None => return Ok(()),
                 Some(Command::Resize(size)) => { resize = Some(size); Vec::new() }
-                Some(command @ (Command::Clipboard(_) | Command::Paste(_))) => {
-                    let paste = matches!(command, Command::Paste(_));
-                    let (Command::Clipboard(text) | Command::Paste(text)) = command else { unreachable!() };
-                    let deadline = paste.then(|| Instant::now() + CLIPBOARD_ACK_TIMEOUT);
+                Some(command @ (Command::Clipboard(_) | Command::Paste(..))) => {
+                    let (text, paste) = match command {
+                        Command::Clipboard(text) => (text, None),
+                        Command::Paste(text, modifiers) => (text, Some(PendingPaste {
+                            deadline: Instant::now() + CLIPBOARD_ACK_TIMEOUT,
+                            modifiers,
+                        })),
+                        _ => unreachable!(),
+                    };
                     if clipboard.already_accepted(&text) {
-                        if paste { paste_keys(&mut stage, &mut image, &mut input)? } else { Vec::new() }
+                        if let Some(paste) = paste {
+                            paste_keys(&mut stage, &mut image, &mut input, paste.modifiers)?
+                        } else {
+                            Vec::new()
+                        }
                     } else {
-                        if !clipboard.await_existing_offer(&text, deadline)
-                            && let Some(reason) = set_clipboard(&mut framed, &mut stage, &mut clipboard, text, deadline).await?
+                        if !clipboard.await_existing_offer(&text, paste)
+                            && let Some(reason) = set_clipboard(&mut framed, &mut stage, &mut clipboard, text, paste).await?
                         {
                             notify(events, wake, Event::ClipboardUnavailable(reason));
                         }
@@ -492,8 +508,8 @@ async fn run(
                 let (action, data) = packet.map_err(|_| RdpError("O servidor RDP fechou a conexão."))?;
                 stage.process(&mut image, action, &data, framed.last_read_at()).map_err(|_| SESSION_ERROR)?
             }
-            () = tokio::time::sleep_until(clipboard.paste_deadline.unwrap_or_else(Instant::now)), if clipboard.paste_deadline.is_some() => {
-                clipboard.paste_deadline = None;
+            () = tokio::time::sleep_until(clipboard.pending_paste.map_or_else(Instant::now, |paste| paste.deadline)), if clipboard.pending_paste.is_some() => {
+                clipboard.pending_paste = None;
                 notify(events, wake, Event::ClipboardUnavailable(clipboard::ACK_TIMEOUT));
                 Vec::new()
             }
@@ -537,8 +553,10 @@ async fn run(
                 resize = None;
             }
         }
-        if drain_clipboard(&mut framed, &mut stage, &mut clipboard, events, wake).await? {
-            for output in paste_keys(&mut stage, &mut image, &mut input)? {
+        if let Some(modifiers) =
+            drain_clipboard(&mut framed, &mut stage, &mut clipboard, events, wake).await?
+        {
+            for output in paste_keys(&mut stage, &mut image, &mut input, modifiers)? {
                 if let ActiveStageOutput::ResponseFrame(bytes) = output {
                     write(&mut framed, &bytes).await?;
                 }
@@ -601,28 +619,42 @@ fn paste_keys(
     stage: &mut ActiveStage,
     image: &mut DecodedImage,
     input: &mut Database,
+    modifiers: PasteModifiers,
 ) -> Result<Vec<ActiveStageOutput>> {
-    let ctrl = Scancode::from_u16(0x1d);
-    let v = Scancode::from_u16(0x2f);
-    let held = input.is_key_pressed(ctrl);
-    let other_modifiers = [0x2a, 0x38, 0xe038]
-        .map(Scancode::from_u16)
-        .into_iter()
-        .filter(|&key| input.is_key_pressed(key))
-        .collect::<Vec<_>>();
-    let keys = input.apply(
-        other_modifiers
-            .iter()
-            .copied()
-            .map(Operation::KeyReleased)
-            .chain((!held).then_some(Operation::KeyPressed(ctrl)))
-            .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
-            .chain((!held).then_some(Operation::KeyReleased(ctrl)))
-            .chain(other_modifiers.iter().copied().map(Operation::KeyPressed)),
-    );
     stage
-        .process_fastpath_input(image, &keys)
+        .process_fastpath_input(image, paste_key_events(input, modifiers).as_ref())
         .map_err(|_| SESSION_ERROR)
+}
+
+fn paste_key_events(
+    input: &mut Database,
+    modifiers: PasteModifiers,
+) -> impl AsRef<[FastPathInputEvent]> + use<> {
+    let v = Scancode::from_u16(0x2f);
+    let changes = [
+        (0x1d, true),
+        (0x2a, modifiers.shift),
+        (0x38, modifiers.alt && !modifiers.right_alt),
+        (0xe038, modifiers.right_alt),
+    ]
+    .map(|(code, wanted)| {
+        let key = Scancode::from_u16(code);
+        (key, wanted, input.is_key_pressed(key))
+    });
+    let transition = |(key, before, after)| {
+        (before != after).then_some(if after {
+            Operation::KeyPressed(key)
+        } else {
+            Operation::KeyReleased(key)
+        })
+    };
+    input.apply(
+        changes
+            .into_iter()
+            .filter_map(|(key, wanted, held)| transition((key, held, wanted)))
+            .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
+            .chain(changes.into_iter().rev().filter_map(transition)),
+    )
 }
 
 fn new_image(size: DesktopSize) -> Result<DecodedImage> {
@@ -684,7 +716,7 @@ async fn set_clipboard(
     stage: &mut ActiveStage,
     clipboard: &mut LocalClipboard,
     text: String,
-    deadline: Option<Instant>,
+    paste: Option<PendingPaste>,
 ) -> Result<Option<&'static str>> {
     let channel = stage
         .get_svc_processor_mut::<CliprdrClient>()
@@ -703,7 +735,7 @@ async fn set_clipboard(
             .map_err(|_| SESSION_ERROR)?,
     )
     .await?;
-    clipboard.advertised(Some(text), deadline);
+    clipboard.advertised(Some(text), paste);
     Ok(None)
 }
 
@@ -713,15 +745,15 @@ async fn drain_clipboard(
     local: &mut LocalClipboard,
     events: &mpsc::UnboundedSender<Event>,
     wake: &impl Fn(),
-) -> Result<bool> {
+) -> Result<Option<PasteModifiers>> {
     use ironrdp::cliprdr::pdu::{FileContentsResponse, FormatDataResponse};
     let Some(channel) = stage.get_svc_processor_mut::<CliprdrClient>() else {
-        return Ok(false);
+        return Ok(None);
     };
     let Some(backend) = channel.downcast_backend_mut::<Clipboard>() else {
-        return Ok(false);
+        return Ok(None);
     };
-    let mut paste = false;
+    let mut paste = None;
     for action in std::mem::take(&mut backend.actions) {
         let channel = stage
             .get_svc_processor_mut::<CliprdrClient>()
@@ -732,9 +764,9 @@ async fn drain_clipboard(
                 channel.initiate_copy(&[])
             }
             ClipboardAction::Acknowledged(accepted) => {
-                if let Some(should_paste) = local.acknowledge(accepted) {
-                    paste = should_paste;
-                    if !should_paste {
+                if let Some(acknowledged) = local.acknowledge(accepted) {
+                    paste = acknowledged.ok();
+                    if acknowledged.is_err() {
                         notify(
                             events,
                             wake,
@@ -746,7 +778,7 @@ async fn drain_clipboard(
             }
             ClipboardAction::RemoteOffer(has_text) => {
                 local.remote_offer();
-                paste = false;
+                paste = None;
                 if !has_text || !channel.is_ready() {
                     continue;
                 }
@@ -785,6 +817,34 @@ async fn drain_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn paste_keeps_requested_shift_and_restores_other_modifiers() {
+        use FastPathInputEvent::KeyboardEvent;
+
+        let mut input = Database::new();
+        let [ctrl, shift, alt] = [0x1d, 0x2a, 0x38].map(Scancode::from_u16);
+        input.apply([ctrl, alt].map(Operation::KeyPressed));
+        let modifiers = PasteModifiers {
+            shift: true,
+            ..PasteModifiers::default()
+        };
+        let events = paste_key_events(&mut input, modifiers);
+        assert_eq!(
+            events.as_ref(),
+            [
+                KeyboardEvent(KeyboardFlags::empty(), 0x2a),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x38),
+                KeyboardEvent(KeyboardFlags::empty(), 0x2f),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x2f),
+                KeyboardEvent(KeyboardFlags::empty(), 0x38),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x2a),
+            ]
+        );
+        assert!(input.is_key_pressed(ctrl));
+        assert!(input.is_key_pressed(alt));
+        assert!(!input.is_key_pressed(shift));
+    }
 
     #[test]
     fn keyboard_sync_replays_held_modifiers_as_key_downs() {

@@ -101,19 +101,31 @@ impl Keyboard {
                     ]);
                 }
             }
-            Event::Copy | Event::Cut => {
-                self.modifiers(Modifiers::CTRL, false, &mut operations);
-                let key = Scancode::from_u16(if matches!(event, Event::Copy) {
-                    0x2e
-                } else {
-                    0x2d
-                });
-                operations.extend([Operation::KeyPressed(key), Operation::KeyReleased(key)]);
-                self.modifiers(Modifiers::NONE, false, &mut operations);
-            }
             _ => {}
         }
         operations
+    }
+
+    pub fn copy_or_cut(
+        &mut self,
+        cut: bool,
+        modifiers: Modifiers,
+        right_alt: bool,
+        operations: &mut Vec<Operation>,
+    ) {
+        let previous = (self.modifiers, self.right_alt);
+        self.modifiers(
+            Modifiers {
+                ctrl: true,
+                alt: modifiers.alt && !right_alt,
+                ..modifiers
+            },
+            right_alt,
+            operations,
+        );
+        let key = Scancode::from_u16(if cut { 0x2d } else { 0x2e });
+        operations.extend([Operation::KeyPressed(key), Operation::KeyReleased(key)]);
+        self.modifiers(previous.0, previous.1, operations);
     }
 
     pub fn right_alt_down(&self) -> bool {
@@ -270,6 +282,20 @@ mod tests {
             pressed,
             repeat: false,
             modifiers,
+        }
+    }
+
+    #[test]
+    fn copy_and_cut_preserve_shift() {
+        for (cut, code) in [(false, 0x2e), (true, 0x2d)] {
+            let mut keyboard = Keyboard::default();
+            let mut ops = Vec::new();
+            keyboard.copy_or_cut(cut, Modifiers::CTRL | Modifiers::SHIFT, false, &mut ops);
+            assert!(matches!(
+                ops.as_slice(),
+                [Operation::KeyPressed(ctrl), Operation::KeyPressed(shift), Operation::KeyPressed(key), Operation::KeyReleased(released), Operation::KeyReleased(ctrl_up), Operation::KeyReleased(shift_up)]
+                if ctrl.as_u16() == 0x1d && shift.as_u16() == 0x2a && key.as_u16() == code && key == released && ctrl == ctrl_up && shift == shift_up
+            ));
         }
     }
 
