@@ -195,7 +195,8 @@ fn scancode(key: Key) -> Option<(Scancode, bool)> {
                 Num9 => 0x0a,
                 Num0 => 0x0b,
                 Minus => 0x0c,
-                Equals | Plus => 0x0d,
+                Equals => 0x0d,
+                Plus => 0x4e,
                 Q => 0x10,
                 W => 0x11,
                 E => 0x12,
@@ -323,6 +324,20 @@ mod tests {
                 ]
             ));
         }
+    }
+
+    #[test]
+    fn keypad_add_is_not_the_top_row_equals_key() {
+        let mut keyboard = Keyboard::default();
+        let text = Event::Text("+".into());
+        let ops = keyboard.key(
+            &key(Key::Plus, Key::Plus, true, Modifiers::NONE),
+            Some(&text),
+            false,
+        );
+        assert!(matches!(ops.as_slice(), [Operation::KeyPressed(key)] if key.as_u16() == 0x4e));
+        assert!(keyboard.key(&text, None, false).is_empty());
+        assert_eq!(scancode(Key::Equals).unwrap().0.as_u16(), 0x0d);
     }
 
     #[test]
