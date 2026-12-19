@@ -12,7 +12,8 @@ maintainer = "Regulus contributors"
 copyright = "Regulus contributors"
 license-file = ["../../LICENSE", "0"]
 section = "net"
-depends = "$auto, libegl1, libgl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0"
+depends = "$auto, libegl1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0"
+recommends = "libgl1-mesa-dri, libvulkan1"
 assets = [
     ["target/release/regulus", "usr/bin/", "755"],
     ["../../packaging/linux/regulus.desktop", "usr/share/applications/", "644"],

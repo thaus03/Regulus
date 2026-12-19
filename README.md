@@ -12,6 +12,7 @@ Baixe o pacote x86-64 e o arquivo `SHA256SUMS` na página de [Releases](https://
 - **Linux (AppImage):** conceda permissão com `chmod +x Regulus-<versão>-x86_64.AppImage` e execute o arquivo. Se o sistema não tiver FUSE 2, execute com `--appimage-extract-and-run`.
 
 Os pacotes Linux são compilados no Ubuntu 22.04 e exigem um ambiente gráfico com X11 ou XWayland.
+O AppImage usa as bibliotecas X11, Wayland e OpenGL/EGL do ambiente gráfico. O Vulkan é opcional; mantenha os drivers gráficos do sistema instalados.
 
 Antes de instalar, compare o SHA-256 do pacote com a linha do mesmo arquivo em `SHA256SUMS`:
 

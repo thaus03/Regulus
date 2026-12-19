@@ -26,6 +26,8 @@ LDAI_RUNTIME_FILE="$(dirname "$(command -v linuxdeploy-x86_64.AppImage)")/runtim
 linuxdeploy-x86_64.AppImage \
     --appdir "$staging/AppDir" \
     --executable "$target_dir/release/regulus" \
+    --library /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 \
+    --library /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 \
     --desktop-file "$PWD/packaging/linux/regulus.desktop" \
     --icon-file "$PWD/packaging/linux/regulus.svg" \
     --output appimage
