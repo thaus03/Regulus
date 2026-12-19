@@ -192,24 +192,28 @@ impl Tab {
         preferences: Preferences,
     ) {
         let online = matches!(self.status, Status::Connected);
-        ui.horizontal_wrapped(|ui| {
-            if let Some(error) = &self.reconnect_error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
-            }
-            if online && ui.toggle_value(&mut self.files.open, "Arquivos").changed() {
-                ui.ctx().request_repaint();
-            }
-            if let Some(since) = self.input_busy
-                && since.elapsed() < Duration::from_secs(4)
-            {
-                ui.colored_label(
-                    ui.visuals().error_fg_color,
-                    "Envio congestionado: parte da entrada não foi enviada.",
-                );
-                ui.ctx()
-                    .request_repaint_after(Duration::from_secs(4).saturating_sub(since.elapsed()));
-            }
-        });
+        if self.reconnect_error.is_some()
+            || self
+                .input_busy
+                .is_some_and(|since| since.elapsed() < Duration::from_secs(4))
+        {
+            ui.horizontal_wrapped(|ui| {
+                if let Some(error) = &self.reconnect_error {
+                    ui.colored_label(ui.visuals().error_fg_color, error);
+                }
+                if let Some(since) = self.input_busy
+                    && since.elapsed() < Duration::from_secs(4)
+                {
+                    ui.colored_label(
+                        ui.visuals().error_fg_color,
+                        "Envio congestionado: parte da entrada não foi enviada.",
+                    );
+                    ui.ctx().request_repaint_after(
+                        Duration::from_secs(4).saturating_sub(since.elapsed()),
+                    );
+                }
+            });
+        }
         let client = self
             .connection
             .as_ref()
@@ -330,49 +334,31 @@ impl SshTabs {
     ) -> bool {
         let mut action = None;
         let mut selected = false;
-        egui::ScrollArea::horizontal()
-            .id_salt("ssh-tabs")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(format!("{}  Início", design::icons::HOUSE_SIMPLE))
-                                .selected(self.active.is_none())
-                                .min_size(egui::vec2(104.0, 43.0)),
-                        )
-                        .clicked()
-                    {
-                        self.active = None;
-                        selected = true;
-                    }
-                    for tab in &self.tabs {
-                        ui.push_id(tab.id, |ui| {
-                            let (status, detail) = match &tab.status {
-                                Status::Connecting => (ConnectionStatus::Connecting, ""),
-                                Status::Connected => (ConnectionStatus::Connected, ""),
-                                Status::Closed(message) => {
-                                    (ConnectionStatus::Disconnected, message.as_str())
-                                }
-                            };
-                            let (clicked, item) = design::connection_tab(
-                                ui,
-                                tab.alias.as_deref().unwrap_or(&tab.session.name),
-                                self.active == Some(tab.id),
-                                status,
-                                detail,
-                            );
-                            if clicked {
-                                self.active = Some(tab.id);
-                                self.focus = true;
-                                selected = true;
-                            }
-                            if let Some(item) = item {
-                                action = Some((tab.id, item));
-                            }
-                        });
-                    }
-                });
+        for tab in &self.tabs {
+            ui.push_id(tab.id, |ui| {
+                let (status, detail) = match &tab.status {
+                    Status::Connecting => (ConnectionStatus::Connecting, ""),
+                    Status::Connected => (ConnectionStatus::Connected, ""),
+                    Status::Closed(message) => (ConnectionStatus::Disconnected, message.as_str()),
+                };
+                let (clicked, item) = design::connection_tab(
+                    ui,
+                    design::icons::TERMINAL_WINDOW,
+                    tab.alias.as_deref().unwrap_or(&tab.session.name),
+                    self.active == Some(tab.id),
+                    status,
+                    detail,
+                );
+                if clicked {
+                    self.active = Some(tab.id);
+                    self.focus = true;
+                    selected = true;
+                }
+                if let Some(item) = item {
+                    action = Some((tab.id, item));
+                }
             });
+        }
         if let Some((id, TabAction::Close)) = action
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
         {
@@ -431,6 +417,28 @@ impl SshTabs {
             }
         }
         selected
+    }
+
+    pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
+            && matches!(tab.status, Status::Connected)
+            && ui
+                .add(
+                    egui::Button::new(format!("{}  SFTP", design::icons::FOLDER_SIMPLE))
+                        .selected(tab.files.open)
+                        .min_size(egui::vec2(82.0, 43.0)),
+                )
+                .on_hover_text("Alternar painel SFTP")
+                .clicked()
+        {
+            tab.files.open = !tab.files.open;
+        }
+    }
+
+    pub fn has_sftp_toggle(&self) -> bool {
+        self.tabs
+            .iter()
+            .any(|tab| Some(tab.id) == self.active && matches!(tab.status, Status::Connected))
     }
 
     pub fn workspace(

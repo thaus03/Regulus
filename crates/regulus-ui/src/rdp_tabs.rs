@@ -195,36 +195,31 @@ impl RdpTabs {
         }
         let mut action = None;
         let mut select = None;
-        egui::ScrollArea::horizontal()
-            .id_salt("rdp-tabs")
-            .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    for tab in &self.tabs {
-                        ui.push_id(tab.id, |ui| {
-                            let status = if tab.connected {
-                                ConnectionStatus::Connected
-                            } else if tab.connection.is_some() {
-                                ConnectionStatus::Connecting
-                            } else {
-                                ConnectionStatus::Disconnected
-                            };
-                            let (clicked, item) = design::connection_tab(
-                                ui,
-                                tab.alias.as_deref().unwrap_or(&tab.session.name),
-                                self.active == Some(tab.id),
-                                status,
-                                &tab.status,
-                            );
-                            if clicked {
-                                select = Some(tab.id);
-                            }
-                            if let Some(item) = item {
-                                action = Some((tab.id, item));
-                            }
-                        });
-                    }
-                });
+        for tab in &self.tabs {
+            ui.push_id(tab.id, |ui| {
+                let status = if tab.connected {
+                    ConnectionStatus::Connected
+                } else if tab.connection.is_some() {
+                    ConnectionStatus::Connecting
+                } else {
+                    ConnectionStatus::Disconnected
+                };
+                let (clicked, item) = design::connection_tab(
+                    ui,
+                    design::icons::MONITOR,
+                    tab.alias.as_deref().unwrap_or(&tab.session.name),
+                    self.active == Some(tab.id),
+                    status,
+                    &tab.status,
+                );
+                if clicked {
+                    select = Some(tab.id);
+                }
+                if let Some(item) = item {
+                    action = Some((tab.id, item));
+                }
             });
+        }
         if let Some((id, TabAction::Close)) = action {
             self.tabs.retain(|tab| tab.id != id);
             if self.active == Some(id) {

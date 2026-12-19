@@ -201,6 +201,7 @@ fn exercise_file_channels(root: &Path, connection: &mut Connection) {
         assert_eq!(listing.entries.len(), 1);
         assert_eq!(listing.entries[0].name, "arquivo '1'");
         assert_eq!(listing.entries[0].size, Some(data.len() as u64));
+        assert!(listing.entries[0].modified.is_some());
 
         let local = root.join("download");
         let download = || FileCommand::Download {

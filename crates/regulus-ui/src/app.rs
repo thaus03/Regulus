@@ -557,9 +557,14 @@ impl RegulusApp {
                             _ => None,
                         })
                         .unwrap_or("Raiz");
+                    let height = (ctx.content_rect().height() - 180.0).max(70.0);
                     egui::ScrollArea::vertical()
-                        .max_height((ctx.content_rect().height() - 130.0).max(100.0))
-                        .show(ui, |ui| editor.show(ui, folder));
+                        .max_height(height)
+                        .min_scrolled_height(height)
+                        .show(ui, |ui| {
+                            editor.show(ui, folder);
+                            ui.add_space(8.0);
+                        });
                     "Salvar host"
                 }
                 Dialog::Folder { name, existing, .. } => {
@@ -988,17 +993,60 @@ impl RegulusApp {
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
         let dir = self.config_path.as_deref().and_then(Path::parent);
-        if self
-            .ssh
-            .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
-        {
-            self.rdp.hide();
-        }
-        if self
-            .rdp
-            .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
-        {
-            self.ssh.hide();
+        let new_host = ui
+            .horizontal(|ui| {
+                let sftp = self.ssh.has_sftp_toggle();
+                let width = (ui.available_width() - if sftp { 92.0 } else { 0.0 }).max(0.0);
+                let new_host = egui::ScrollArea::horizontal()
+                    .id_salt("workspace-tabs")
+                    .max_width(width)
+                    .auto_shrink([false, true])
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(format!("{}  Início", icons::HOUSE_SIMPLE))
+                                        .selected(
+                                            self.ssh.active().is_none()
+                                                && self.rdp.active().is_none(),
+                                        )
+                                        .min_size(egui::vec2(104.0, 43.0)),
+                                )
+                                .clicked()
+                            {
+                                self.ssh.hide();
+                                self.rdp.hide();
+                            }
+                            if self
+                                .ssh
+                                .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
+                            {
+                                self.rdp.hide();
+                            }
+                            if self
+                                .rdp
+                                .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
+                            {
+                                self.ssh.hide();
+                            }
+                            ui.add_enabled(
+                                dir.is_some(),
+                                egui::Button::new(icons::PLUS).min_size(egui::vec2(43.0, 43.0)),
+                            )
+                            .on_hover_text("Novo host")
+                            .clicked()
+                        })
+                        .inner
+                    })
+                    .inner;
+                if sftp {
+                    self.ssh.sftp_toggle(ui);
+                }
+                new_host
+            })
+            .inner;
+        if new_host {
+            self.tree_action(ui.ctx(), TreeAction::AddSession(self.folder));
         }
         ui.separator();
         if let Some(error) = &self.error {

@@ -153,6 +153,7 @@ impl SessionEditor {
         if self.accepts_password() {
             ui.weak("Senha (opcional)");
             ui.add_enabled_ui(!self.forget_password, |ui| {
+                ui.spacing_mut().text_edit_width = f32::INFINITY;
                 let hint = if self.original_credential.is_some() {
                     "Em branco para manter"
                 } else {

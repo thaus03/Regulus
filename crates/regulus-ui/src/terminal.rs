@@ -104,7 +104,7 @@ impl Terminal {
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
         let (outer, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
-        let rect = outer.shrink(9.0);
+        let rect = outer.shrink(16.0);
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
@@ -294,7 +294,7 @@ impl Terminal {
             self.term.renderable_content().colors,
             preferences.terminal_colors,
         );
-        ui.painter().rect_filled(outer, 0.0, bg);
+        ui.painter().rect_filled(outer, 10.0, bg);
         self.paint(ui, rect, cell, &font, preferences, bg);
         output
     }

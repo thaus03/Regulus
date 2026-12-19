@@ -64,6 +64,7 @@ pub struct Entry {
     pub name: String,
     pub kind: FileType,
     pub size: Option<u64>,
+    pub modified: Option<u32>,
 }
 
 pub struct Directory {
@@ -287,10 +288,12 @@ async fn execute(
                 .await?
                 .filter_map(|entry| {
                     let name = entry.file_name();
+                    let metadata = entry.metadata();
                     valid_name(&name).then(|| Entry {
                         name,
                         kind: entry.file_type(),
-                        size: entry.metadata().size,
+                        size: metadata.size,
+                        modified: metadata.mtime,
                     })
                 })
                 .collect();

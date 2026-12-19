@@ -14,6 +14,8 @@ pub struct FilePanel {
     pub open: bool,
     directory: Option<Directory>,
     address: String,
+    editing_address: bool,
+    selected_file: Option<String>,
     loaded: bool,
     pending: Option<Request>,
     queue: Vec<Transfer>,
@@ -29,6 +31,8 @@ impl Default for FilePanel {
             open: true,
             directory: None,
             address: ".".into(),
+            editing_address: false,
+            selected_file: None,
             loaded: false,
             pending: None,
             queue: Vec::new(),
@@ -113,6 +117,8 @@ impl FilePanel {
     }
 
     pub fn disconnected(&mut self) {
+        self.editing_address = false;
+        self.selected_file = None;
         self.pending = None;
         self.dialog = None;
         self.dropped.clear();
@@ -139,6 +145,13 @@ impl FilePanel {
                     self.pending = None;
                     match result {
                         Ok(Response::Directory(directory)) => {
+                            if self
+                                .directory
+                                .as_ref()
+                                .is_none_or(|old| old.path != directory.path)
+                            {
+                                self.selected_file = None;
+                            }
                             self.address = directory.path.clone();
                             self.directory = Some(directory);
                         }
@@ -278,7 +291,7 @@ impl FilePanel {
             return;
         }
         let Some(client) = client else { return };
-        let width = (ui.available_width() * 0.43).min(330.0);
+        let width = (ui.available_width() * 0.46).min(464.0);
         if enabled && !self.has_dialog() && self.dropped.is_empty() {
             let dropped = ui.input(|input| {
                 input
@@ -294,6 +307,17 @@ impl FilePanel {
         egui::SidePanel::right(id)
             .resizable(false)
             .exact_width(width)
+            .frame(
+                egui::Frame::new()
+                    .fill(ui.visuals().widgets.noninteractive.bg_fill)
+                    .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+                    .corner_radius(10)
+                    .inner_margin(12)
+                    .outer_margin(egui::Margin {
+                        left: 8,
+                        ..egui::Margin::ZERO
+                    }),
+            )
             .show_inside(ui, |ui| {
                 ui.add_enabled_ui(enabled, |ui| self.content(ui, client))
             });
@@ -374,7 +398,14 @@ impl FilePanel {
     }
 
     fn content(&mut self, ui: &mut egui::Ui, client: &Client) {
-        ui.strong("Arquivos remotos");
+        ui.horizontal(|ui| {
+            ui.strong("Arquivos remotos");
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if icon_button(ui, icons::X, "Fechar painel SFTP", true) {
+                    self.open = false;
+                }
+            });
+        });
         if let Some((_, remote)) = self.dropped.first() {
             let directory = remote
                 .rsplit_once('/')
@@ -399,51 +430,70 @@ impl FilePanel {
                 .iter()
                 .any(|t| matches!(t.state, TransferState::Running { .. }));
         let mut action = None;
-        ui.add_enabled_ui(available, |ui| {
-            ui.horizontal_wrapped(|ui| {
-                if ui
-                    .small_button(icons::ARROW_UP)
-                    .on_hover_text("Pasta superior")
-                    .clicked()
-                    && let Some(dir) = &self.directory
-                {
-                    action = Some(Command::List(format!(
-                        "{}/..",
-                        dir.path.trim_end_matches('/')
-                    )));
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            ui.spacing_mut().button_padding.x = 4.0;
+            ui.spacing_mut().interact_size.y = 26.0;
+            let width = (ui.available_width() - 140.0).max(0.0);
+            if self.editing_address {
+                let field = ui.add_enabled(
+                    available,
+                    egui::TextEdit::singleline(&mut self.address)
+                        .desired_width(width)
+                        .min_size(egui::vec2(0.0, 26.0)),
+                );
+                if field.lost_focus() {
+                    self.editing_address = false;
+                    if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+                        action = Some(Command::List(self.address.clone()));
+                    } else if let Some(directory) = &self.directory {
+                        self.address.clone_from(&directory.path);
+                    }
+                } else if !field.has_focus() {
+                    field.request_focus();
                 }
-                if ui
-                    .small_button(icons::ARROW_CLOCKWISE)
-                    .on_hover_text("Atualizar")
-                    .clicked()
-                {
-                    action = Some(Command::List(self.address.clone()));
-                }
+            } else {
+                let label = path_tail(ui, &self.address, (width - 14.0).max(0.0));
                 if ui
                     .add_enabled(
-                        self.directory.is_some(),
-                        egui::Button::new(icons::FOLDER_PLUS).small(),
+                        available,
+                        egui::Button::new(label)
+                            .min_size(egui::vec2(width, 26.0))
+                            .truncate(),
                     )
-                    .on_hover_text("Nova pasta")
+                    .on_hover_text(format!("{} · Editar caminho", self.address))
                     .clicked()
                 {
-                    self.dialog = Some(Dialog::Folder(String::new()));
+                    self.editing_address = true;
                 }
-            });
-            let field = ui.add(design::input(egui::TextEdit::singleline(&mut self.address)));
-            if field.lost_focus() && ui.input(|input| input.key_pressed(egui::Key::Enter)) {
+            }
+            if icon_button(
+                ui,
+                icons::ARROW_UP,
+                "Pasta superior",
+                available && self.directory.is_some(),
+            ) && let Some(dir) = &self.directory
+            {
+                action = Some(Command::List(format!(
+                    "{}/..",
+                    dir.path.trim_end_matches('/')
+                )));
+            }
+            if icon_button(ui, icons::ARROW_CLOCKWISE, "Atualizar", available) {
                 action = Some(Command::List(self.address.clone()));
             }
-        });
-        ui.horizontal_wrapped(|ui| {
+            if icon_button(
+                ui,
+                icons::FOLDER_PLUS,
+                "Nova pasta",
+                available && self.directory.is_some(),
+            ) {
+                self.dialog = Some(Dialog::Folder(String::new()));
+            }
             let remote = self.directory.as_ref().map_or_else(String::new, |dir| {
                 format!("{}/", dir.path.trim_end_matches('/'))
             });
-            if ui
-                .small_button(icons::UPLOAD_SIMPLE)
-                .on_hover_text("Enviar arquivo")
-                .clicked()
-            {
+            if icon_button(ui, icons::UPLOAD_SIMPLE, "Enviar arquivo", true) {
                 self.dialog = Some(Dialog::Upload {
                     local: String::new(),
                     remote: remote.clone(),
@@ -451,11 +501,7 @@ impl FilePanel {
                     protocol: Protocol::Sftp,
                 });
             }
-            if ui
-                .small_button(icons::DOWNLOAD_SIMPLE)
-                .on_hover_text("Baixar arquivo")
-                .clicked()
-            {
+            if icon_button(ui, icons::DOWNLOAD_SIMPLE, "Baixar arquivo", true) {
                 self.dialog = Some(Dialog::Download {
                     remote,
                     local: String::new(),
@@ -468,15 +514,20 @@ impl FilePanel {
             ui.colored_label(ui.visuals().error_fg_color, message);
         }
         let reserve = if self.queue.is_empty() {
-            30.0
+            65.0
         } else {
             (ui.available_height() * 0.4).max(50.0)
         };
-        let height = (ui.available_height() - reserve).max(25.0);
+        let columns = FileColumns::new(ui.available_width() - 10.0);
+        columns.header(ui);
+        let height = (ui.available_height() - reserve).max(0.0);
         egui::ScrollArea::vertical()
             .id_salt("directory")
             .max_height(height)
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, false])
             .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 0.0;
                 if let Some(directory) = &self.directory {
                     for entry in &directory.entries {
                         let Some(path) = remote_child(&directory.path, &entry.name) else {
@@ -484,68 +535,53 @@ impl FilePanel {
                         };
                         let is_dir = entry.kind.is_dir();
                         ui.push_id(&entry.name, |ui| {
-                            ui.horizontal(|ui| {
-                                let icon = if is_dir {
-                                    icons::FOLDER_SIMPLE
-                                } else {
-                                    icons::FILE
-                                };
-                                let size = entry
-                                    .size
-                                    .map(|size| format!("{size} B"))
-                                    .unwrap_or_default();
-                                let room =
-                                    ui.available_width() - if size.is_empty() { 0.0 } else { 68.0 };
-                                let row = ui
-                                    .add_sized(
-                                        [room.max(20.0), 25.0],
-                                        egui::Button::new(format!("{icon}  {}", entry.name))
-                                            .frame(false)
-                                            .truncate(),
-                                    )
-                                    .on_hover_text(&entry.name);
-                                ui.weak(size);
-                                row.context_menu(|ui| {
-                                    ui.set_min_width(154.0);
-                                    if (entry.kind.is_file() || entry.kind.is_symlink())
-                                        && design::menu_item(ui, icons::DOWNLOAD_SIMPLE, "Baixar…")
-                                            .clicked()
-                                    {
-                                        self.dialog = Some(Dialog::Download {
-                                            remote: path.clone(),
-                                            local: String::new(),
-                                            #[cfg(feature = "scp")]
-                                            protocol: Protocol::Sftp,
-                                        });
-                                        ui.close();
-                                    }
-                                    if available
-                                        && design::menu_item(ui, icons::PENCIL_SIMPLE, "Renomear…")
-                                            .clicked()
-                                    {
-                                        self.dialog = Some(Dialog::Rename {
-                                            path: path.clone(),
-                                            name: entry.name.clone(),
-                                        });
-                                        ui.close();
-                                    }
-                                    if available
-                                        && design::menu_item(ui, icons::TRASH, "Apagar…").clicked()
-                                    {
-                                        self.dialog = Some(Dialog::Delete {
-                                            path: path.clone(),
-                                            directory: is_dir,
-                                        });
-                                        ui.close();
-                                    }
-                                });
-                                if available
-                                    && (is_dir || entry.kind.is_symlink())
-                                    && row.double_clicked()
+                            let (row, more) =
+                                columns.row(ui, entry, self.selected_file.as_ref() == Some(&path));
+                            if row.clicked() || row.secondary_clicked() || more.clicked() {
+                                self.selected_file = Some(path.clone());
+                            }
+                            let mut menu = |ui: &mut egui::Ui| {
+                                ui.set_width(164.0);
+                                if (entry.kind.is_file() || entry.kind.is_symlink())
+                                    && design::menu_item(ui, icons::DOWNLOAD_SIMPLE, "Baixar…")
+                                        .clicked()
                                 {
-                                    action = Some(Command::List(path));
+                                    self.dialog = Some(Dialog::Download {
+                                        remote: path.clone(),
+                                        local: String::new(),
+                                        #[cfg(feature = "scp")]
+                                        protocol: Protocol::Sftp,
+                                    });
+                                    ui.close();
                                 }
-                            })
+                                if available
+                                    && design::menu_item(ui, icons::PENCIL_SIMPLE, "Renomear…")
+                                        .clicked()
+                                {
+                                    self.dialog = Some(Dialog::Rename {
+                                        path: path.clone(),
+                                        name: entry.name.clone(),
+                                    });
+                                    ui.close();
+                                }
+                                if available
+                                    && design::menu_item(ui, icons::TRASH, "Apagar…").clicked()
+                                {
+                                    self.dialog = Some(Dialog::Delete {
+                                        path: path.clone(),
+                                        directory: is_dir,
+                                    });
+                                    ui.close();
+                                }
+                            };
+                            egui::Popup::menu(&more).width(164.0).show(&mut menu);
+                            egui::Popup::context_menu(&row).width(164.0).show(menu);
+                            if available
+                                && (is_dir || entry.kind.is_symlink())
+                                && row.double_clicked()
+                            {
+                                action = Some(Command::List(path));
+                            }
                         });
                     }
                 } else {
@@ -565,71 +601,90 @@ impl FilePanel {
     }
 
     fn show_queue(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.strong("Transferências");
-            if ui.small_button("Limpar encerradas").clicked() {
-                self.queue
-                    .retain(|t| !matches!(t.state, TransferState::Finished(_)));
-            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui.link("Limpar encerradas").clicked() {
+                    self.queue
+                        .retain(|t| !matches!(t.state, TransferState::Finished(_)));
+                }
+            });
         });
         egui::ScrollArea::vertical()
             .id_salt("queue")
             .show(ui, |ui| {
                 for transfer in &mut self.queue {
-                    ui.label(egui::RichText::new(&transfer.label).strong());
-                    match &mut transfer.state {
-                        TransferState::Queued(_) => {
-                            ui.horizontal_wrapped(|ui| {
+                    ui.horizontal(|ui| {
+                        let name_width = (ui.available_width() * 0.46).max(24.0);
+                        ui.add_sized(
+                            [name_width, 26.0],
+                            egui::Label::new(format!(
+                                "{}  {}",
+                                if transfer.refresh {
+                                    icons::UPLOAD_SIMPLE
+                                } else {
+                                    icons::DOWNLOAD_SIMPLE
+                                },
+                                transfer.label
+                            ))
+                            .truncate(),
+                        )
+                        .on_hover_text(&transfer.label);
+                        match &mut transfer.state {
+                            TransferState::Queued(_) => {
                                 ui.label("Na fila");
                                 if ui.small_button("Cancelar").clicked() {
                                     transfer.state =
                                         TransferState::Finished("Transferência cancelada.".into());
                                 }
-                            });
-                        }
-                        TransferState::Running {
-                            request,
-                            cancelling,
-                            ..
-                        } => {
-                            let progress = *request.progress.borrow();
-                            if let Some(total) = progress.total {
-                                let fraction = if total == 0 {
-                                    1.0
-                                } else {
-                                    (progress.bytes as f64 / total as f64) as f32
-                                };
-                                ui.add(
-                                    egui::ProgressBar::new(fraction)
-                                        .text(format!("{} / {total} B", progress.bytes)),
-                                );
-                            } else if progress.bytes != 0 {
-                                ui.label(format!("{} B", progress.bytes));
-                            } else {
-                                ui.label("Preparando…");
                             }
-                            if ui
-                                .add_enabled(
-                                    !*cancelling,
-                                    egui::Button::new(if *cancelling {
-                                        "Cancelando…"
+                            TransferState::Running {
+                                request,
+                                cancelling,
+                                ..
+                            } => {
+                                let progress = *request.progress.borrow();
+                                if let Some(total) = progress.total {
+                                    let fraction = if total == 0 {
+                                        1.0
                                     } else {
-                                        "Cancelar"
-                                    }),
-                                )
-                                .clicked()
-                            {
-                                request.cancel();
-                                *cancelling = true;
+                                        (progress.bytes as f64 / total as f64) as f32
+                                    };
+                                    ui.add(
+                                        egui::ProgressBar::new(fraction)
+                                            .show_percentage()
+                                            .desired_width((ui.available_width() - 76.0).max(28.0)),
+                                    )
+                                    .on_hover_text(format!("{} / {total} B", progress.bytes));
+                                } else if progress.bytes != 0 {
+                                    ui.label(format!("{} B", progress.bytes));
+                                } else {
+                                    ui.label("Preparando…");
+                                }
+                                if ui
+                                    .add_enabled(
+                                        !*cancelling,
+                                        egui::Button::new(if *cancelling {
+                                            "Cancelando…"
+                                        } else {
+                                            "Cancelar"
+                                        }),
+                                    )
+                                    .clicked()
+                                {
+                                    request.cancel();
+                                    *cancelling = true;
+                                }
+                            }
+                            TransferState::Finished(text) => {
+                                ui.add(egui::Label::new(text.as_str()).truncate())
+                                    .on_hover_text(text.as_str());
+                            }
+                            TransferState::ConfirmOverwrite { .. } => {
+                                ui.weak("Aguardando confirmação");
                             }
                         }
-                        TransferState::Finished(text) => {
-                            ui.label(text.as_str());
-                        }
-                        TransferState::ConfirmOverwrite { .. } => {
-                            ui.weak("Aguardando confirmação");
-                        }
-                    }
+                    });
                 }
             });
     }
@@ -779,6 +834,188 @@ impl Transfer {
     }
 }
 
+fn icon_button(ui: &mut egui::Ui, icon: &str, label: &str, enabled: bool) -> bool {
+    ui.add_enabled(
+        enabled,
+        egui::Button::new(icon).min_size(egui::vec2(25.0, 26.0)),
+    )
+    .on_hover_text(label)
+    .clicked()
+}
+
+fn path_tail(ui: &egui::Ui, path: &str, width: f32) -> String {
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let fits = |text: &str| {
+        ui.painter()
+            .layout_no_wrap(text.into(), font.clone(), egui::Color32::PLACEHOLDER)
+            .size()
+            .x
+            <= width
+    };
+    if fits(path) {
+        return path.into();
+    }
+    let mut offsets: Vec<_> = path.char_indices().map(|(i, _)| i).collect();
+    offsets.push(path.len());
+    let index = offsets.partition_point(|&i| !fits(&format!("…{}", &path[i..])));
+    offsets
+        .get(index)
+        .map_or_else(String::new, |&i| format!("…{}", &path[i..]))
+}
+
+struct FileColumns {
+    name: f32,
+    size: f32,
+    date: f32,
+}
+
+impl FileColumns {
+    fn new(width: f32) -> Self {
+        let available = (width - 28.0).max(0.0);
+        let size = (available * 0.23).min(76.0);
+        let date = (available * 0.37).min(116.0);
+        Self {
+            name: available - size - date,
+            size,
+            date,
+        }
+    }
+
+    fn header(&self, ui: &mut egui::Ui) {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(self.name + self.size + self.date, 24.0),
+            egui::Sense::hover(),
+        );
+        self.paint(
+            ui,
+            rect,
+            [
+                &format!("Nome {}", icons::CARET_UP),
+                "Tamanho",
+                "Modificado",
+            ],
+            ui.visuals().weak_text_color(),
+        );
+    }
+
+    fn row(
+        &self,
+        ui: &mut egui::Ui,
+        entry: &regulus_ssh::files::Entry,
+        selected: bool,
+    ) -> (egui::Response, egui::Response) {
+        let (rect, _) = ui.allocate_exact_size(
+            egui::vec2(self.name + self.size + self.date + 28.0, 32.0),
+            egui::Sense::hover(),
+        );
+        let split = rect.right() - 28.0;
+        let row = ui.interact(
+            egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom())),
+            ui.id().with("file"),
+            egui::Sense::click(),
+        );
+        row.widget_info(|| {
+            egui::WidgetInfo::selected(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                selected,
+                &entry.name,
+            )
+        });
+        let more = ui
+            .interact(
+                egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max),
+                ui.id().with("more"),
+                egui::Sense::click(),
+            )
+            .on_hover_text("Ações do arquivo");
+        more.widget_info(|| {
+            egui::WidgetInfo::labeled(
+                egui::WidgetType::Button,
+                ui.is_enabled(),
+                "Ações do arquivo",
+            )
+        });
+        let visual = ui.style().interact_selectable(&row, selected);
+        if row.hovered() || row.has_focus() || more.hovered() || more.has_focus() || selected {
+            ui.painter().rect_filled(
+                rect,
+                5,
+                if more.hovered() || more.has_focus() {
+                    ui.style().interact(&more).weak_bg_fill
+                } else {
+                    visual.weak_bg_fill
+                },
+            );
+        }
+        let icon = if entry.kind.is_dir() {
+            icons::FOLDER_SIMPLE
+        } else {
+            icons::FILE
+        };
+        let name = format!("{icon}  {}", entry.name);
+        let size = if entry.kind.is_dir() {
+            None
+        } else {
+            entry.size
+        }
+        .map_or_else(|| "—".into(), |v| format!("{v} B"));
+        self.paint(
+            ui,
+            rect,
+            [&name, &size, &modified_label(entry.modified)],
+            visual.text_color(),
+        );
+        ui.painter().text(
+            more.rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icons::DOTS_THREE,
+            egui::TextStyle::Body.resolve(ui.style()),
+            visual.text_color(),
+        );
+        (row.on_hover_text(&entry.name), more)
+    }
+
+    fn paint(&self, ui: &egui::Ui, rect: egui::Rect, text: [&str; 3], color: egui::Color32) {
+        let mut x = rect.left();
+        for (width, text) in [self.name, self.size, self.date].into_iter().zip(text) {
+            let galley = ui.painter().layout(
+                text.into(),
+                egui::TextStyle::Small.resolve(ui.style()),
+                color,
+                f32::INFINITY,
+            );
+            let pos = egui::pos2(x + 6.0, rect.center().y - galley.size().y / 2.0);
+            let cell = egui::Rect::from_min_max(
+                egui::pos2(x, rect.top()),
+                egui::pos2(x + width - 2.0, rect.bottom()),
+            );
+            ui.painter()
+                .with_clip_rect(cell.intersect(ui.clip_rect()))
+                .galley(pos, galley, color);
+            x += width;
+        }
+    }
+}
+
+fn modified_label(timestamp: Option<u32>) -> String {
+    timestamp
+        .and_then(|timestamp| time::OffsetDateTime::from_unix_timestamp(timestamp.into()).ok())
+        .map_or_else(
+            || "—".into(),
+            |date| {
+                format!(
+                    "{:02}/{:02}/{:04} {:02}:{:02}",
+                    date.day(),
+                    u8::from(date.month()),
+                    date.year(),
+                    date.hour(),
+                    date.minute()
+                )
+            },
+        )
+}
+
 fn path_field(ui: &mut egui::Ui, label: &str, value: &mut String) {
     let label = ui.label(label);
     ui.add(design::input(
@@ -804,6 +1041,26 @@ fn remote_name(path: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn remote_modified_dates_use_utc_and_allow_missing_metadata() {
+        assert_eq!(modified_label(Some(1_767_225_600)), "01/01/2026 00:00");
+        assert_eq!(modified_label(None), "—");
+    }
+
+    #[test]
+    fn a_long_path_keeps_its_tail_and_unicode_boundaries() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let path = "/produção/rede/servidores/backup.txt";
+                assert_eq!(path_tail(ui, path, 500.0), path);
+                let shortened = path_tail(ui, path, 90.0);
+                assert!(shortened.starts_with('…'));
+                assert!(shortened.ends_with("/backup.txt"));
+            });
+        });
+    }
+
     use super::*;
 
     #[test]

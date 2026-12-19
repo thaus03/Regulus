@@ -234,10 +234,10 @@ pub fn dialog_heading(ui: &mut egui::Ui, icon: &str, title_text: &str, subtitle:
                 ui.colored_label(ui.visuals().hyperlink_color, RichText::new(icon).size(21.0));
             });
         ui.vertical(|ui| {
-            ui.label(title(title_text, 23.0));
             if !subtitle.is_empty() {
                 ui.label(RichText::new(subtitle).size(11.0).weak());
             }
+            ui.label(title(title_text, 23.0));
         });
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.add(egui::Button::new(icons::X).min_size(egui::vec2(34.0, 34.0)))
@@ -271,6 +271,7 @@ pub enum TabAction {
 
 pub fn connection_tab(
     ui: &mut egui::Ui,
+    icon: &str,
     name: &str,
     selected: bool,
     status: ConnectionStatus,
@@ -281,43 +282,86 @@ pub fn connection_tab(
         ConnectionStatus::Connecting => ("Conectando", hex(0xc8952e)),
         ConnectionStatus::Disconnected => ("Desconectado", ui.visuals().weak_text_color()),
     };
-    let response = ui.add(
-        egui::Button::new(format!("     {name}"))
-            .selected(selected)
-            .min_size(egui::vec2(96.0, 34.0)),
+    let text = format!("{icon}  {name}");
+    let galley = ui.painter().layout_no_wrap(
+        text,
+        egui::TextStyle::Button.resolve(ui.style()),
+        Color32::PLACEHOLDER,
     );
-    let center = response.rect.left_center() + egui::vec2(12.0, 0.0);
+    let (rect, _) = ui.allocate_exact_size(
+        egui::vec2((galley.size().x + 69.0).clamp(104.0, 264.0), 43.0),
+        egui::Sense::hover(),
+    );
+    let split = rect.right() - 29.0;
+    let body = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
+    let response = ui.interact(body, ui.id().with("body"), egui::Sense::click());
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, name)
+    });
+    let close = ui
+        .interact(
+            egui::Rect::from_min_max(egui::pos2(split, rect.top()), rect.max),
+            ui.id().with("close"),
+            egui::Sense::click(),
+        )
+        .on_hover_text("Fechar aba");
+    close.widget_info(|| {
+        egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Fechar aba")
+    });
+    let visual = ui.style().interact_selectable(&response, selected);
+    ui.painter().rect(
+        rect,
+        visual.corner_radius,
+        visual.weak_bg_fill,
+        visual.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let mut text_clip = body.shrink2(egui::vec2(10.0, 0.0));
+    text_clip.max.x = split - 18.0;
+    ui.painter()
+        .with_clip_rect(text_clip.intersect(ui.clip_rect()))
+        .galley(
+            egui::pos2(text_clip.left(), rect.center().y - galley.size().y / 2.0),
+            galley,
+            visual.text_color(),
+        );
+    let center = egui::pos2(split - 9.0, rect.center().y);
+    ui.painter().text(
+        close.rect.center(),
+        egui::Align2::CENTER_CENTER,
+        icons::X,
+        egui::TextStyle::Button.resolve(ui.style()),
+        ui.style().interact(&close).text_color(),
+    );
     if matches!(status, ConnectionStatus::Disconnected) {
         ui.painter().circle_stroke(center, 3.5, (1.0_f32, color));
     } else {
         ui.painter().circle_filled(center, 3.5, color);
     }
     let mut action = None;
-    response.context_menu(|ui| {
-        ui.set_min_width(192.0);
-        for (icon, label, item) in [
-            (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
-            (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
-            (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
-            (icons::X, "Fechar", TabAction::Close),
-        ] {
-            if menu_item(ui, icon, label).clicked() {
-                action = Some(item);
-                ui.close();
+    egui::Popup::context_menu(&response)
+        .width(224.0)
+        .show(|ui| {
+            ui.set_width(224.0);
+            for (icon, label, item) in [
+                (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
+                (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
+                (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
+                (icons::X, "Fechar", TabAction::Close),
+            ] {
+                if menu_item(ui, icon, label).clicked() {
+                    action = Some(item);
+                    ui.close();
+                }
             }
-        }
-    });
+        });
     let tip = if detail.is_empty() || detail == label {
         label.to_owned()
     } else {
         format!("{label}: {detail}")
     };
-    let clicked = response.on_hover_text(tip).clicked();
-    if ui
-        .small_button(icons::X)
-        .on_hover_text("Fechar aba")
-        .clicked()
-    {
+    let clicked = response.on_hover_text(format!("{name} · {tip}")).clicked();
+    if close.clicked() {
         action = Some(TabAction::Close);
     }
     (clicked, action)
