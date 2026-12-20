@@ -474,10 +474,15 @@ impl Tab {
         let body_height = ui.available_height() - reserved_height - header_height - spacing;
         if body_height < ui.text_style_height(&egui::TextStyle::Body) {
             let width = ui.available_width().min(440.0);
-            ui.menu_button(heading, |ui| {
-                ui.set_width(width);
-                show_list(ui, 84.0);
-            });
+            egui::containers::menu::MenuButton::new(heading)
+                .config(
+                    egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    ui.set_width(width);
+                    show_list(ui, 84.0);
+                });
         } else {
             egui::CollapsingHeader::new(heading)
                 .id_salt("ssh-tunnels")
@@ -1192,6 +1197,8 @@ mod tests {
     fn very_short_ssh_workspace_keeps_tunnel_errors_accessible() {
         let ctx = egui::Context::default();
         design::install(&ctx);
+        let scroll_style = egui::style::ScrollStyle::solid();
+        ctx.all_styles_mut(|style| style.spacing.scroll = scroll_style);
         let mut tabs = multi_exec_tabs(1);
         let tab = &mut tabs.tabs[0];
         tab.status = Status::Connected;
@@ -1199,10 +1206,12 @@ mod tests {
             unreachable!()
         };
         settings.remote_monitor = true;
-        settings.tunnels = vec![regulus_core::SshTunnel {
-            listen_port: 4000,
-            kind: SshTunnelKind::Dynamic,
-        }];
+        settings.tunnels = (4000..4020)
+            .map(|listen_port| regulus_core::SshTunnel {
+                listen_port,
+                kind: SshTunnelKind::Dynamic,
+            })
+            .collect();
         tab.tunnel_status = vec![Some(Err("Porta ocupada.".into()))];
         let preferences = Preferences::default();
         let mut frame = |height, events| {
@@ -1237,32 +1246,51 @@ mod tests {
                     _ => None,
                 })
             };
+            let scroll_track_end = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.width() < 16.0 && rect.rect.height() > 50.0 =>
+                {
+                    Some(rect.rect.center_bottom() - egui::vec2(0.0, 4.0))
+                }
+                _ => None,
+            });
             assert!(tab.terminal.size.rows >= 4);
             (
                 compact_height,
                 locate("Túneis SSH · 1 com erro"),
                 locate("Porta ocupada.").is_some(),
+                scroll_track_end,
+                locate("-D · SOCKS5 127.0.0.1:4019").is_some(),
             )
         };
-        let (height, _, error_visible) = frame(360.0, vec![]);
+        let (height, _, error_visible, _, _) = frame(360.0, vec![]);
         assert!(
             error_visible,
             "the expanded tunnel list should show its error at normal height"
         );
-        let (_, button, _) = frame(height, vec![]);
+        let (_, button, _, _, _) = frame(height, vec![]);
         let pos = button.expect("the tunnel controls should still fit");
-        let click = |pressed| egui::Event::PointerButton {
+        let click = |pos, pressed| egui::Event::PointerButton {
             pos,
             button: egui::PointerButton::Primary,
             pressed,
             modifiers: egui::Modifiers::NONE,
         };
         frame(height, vec![egui::Event::PointerMoved(pos)]);
-        frame(height, vec![click(true)]);
-        frame(height, vec![click(false)]);
+        frame(height, vec![click(pos, true)]);
+        frame(height, vec![click(pos, false)]);
+        let (_, _, error_visible, track, _) = frame(height, vec![]);
         assert!(
-            frame(height, vec![]).2,
+            error_visible,
             "the tunnel error must be readable at compact height"
+        );
+        let track = track.expect("the popup should show a scrollbar track");
+        frame(height, vec![egui::Event::PointerMoved(track)]);
+        frame(height, vec![click(track, true)]);
+        frame(height, vec![click(track, false)]);
+        assert!(
+            frame(height, vec![]).4,
+            "a scrollbar click should reveal the last tunnel without closing the popup"
         );
     }
 
