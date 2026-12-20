@@ -33,12 +33,14 @@ pub struct SshTabs {
 
 struct MultiExec {
     receiving: HashSet<Uuid>,
+    layout: Option<(usize, egui::Vec2)>,
 }
 
 impl MultiExec {
     fn new(connected: impl IntoIterator<Item = Uuid>) -> Self {
         Self {
             receiving: connected.into_iter().collect(),
+            layout: None,
         }
     }
 
@@ -347,7 +349,7 @@ impl Tab {
                 let input = self.terminal.show_input(
                     ui,
                     focus && allow_input,
-                    connected && allow_input && ui.clip_rect().is_positive(),
+                    connected && allow_input,
                     preferences,
                 );
                 if let Some(connection) = &self.connection {
@@ -657,6 +659,11 @@ impl SshTabs {
         let height = ((ui.available_height() - gap.y * (rows - 1) as f32) / rows as f32).max(130.0);
         let width = ((ui.available_width() - gap.x * (columns - 1) as f32 - 10.0) / columns as f32)
             .max(1.0);
+        let layout = (columns, ui.available_size());
+        let reflowed = mode
+            .layout
+            .replace(layout)
+            .is_some_and(|previous| previous != layout);
         let mut pending = Vec::new();
         let focused = ui.ctx().memory(|memory| memory.focused());
         egui::ScrollArea::vertical()
@@ -677,7 +684,8 @@ impl SshTabs {
                                     .max_rect(rect),
                             );
                             let focus = self.focus && self.active == Some(tab.id) && allow_input;
-                            let keep_visible = allow_input
+                            let keep_visible = reflowed
+                                && allow_input
                                 && !self.focus
                                 && focused.is_some()
                                 && tab.terminal.focus_id == focused
@@ -977,7 +985,7 @@ mod tests {
     }
 
     #[test]
-    fn reflow_reveals_the_focused_terminal_and_restores_input() {
+    fn reflow_reveals_focus_but_manual_scrolling_keeps_hidden_terminal_input() {
         let ctx = egui::Context::default();
         let mut tabs = multi_exec_tabs(6);
         let index = 3;
@@ -1008,6 +1016,26 @@ mod tests {
         }
         assert!(offset() > wide);
         assert_eq!(ctx.memory(|memory| memory.focused()), focus);
+        let pointer = egui::Event::PointerMoved(egui::pos2(540.0, 150.0));
+        draw_multi_exec_events(&ctx, &mut tabs, 550.0, vec![pointer.clone()]);
+        draw_multi_exec_events(
+            &ctx,
+            &mut tabs,
+            550.0,
+            vec![
+                pointer,
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, 6000.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        for _ in 0..3 {
+            draw_multi_exec(&ctx, &mut tabs, 550.0);
+        }
+        assert!(offset() <= 1.0, "manual scroll offset {}", offset());
+        assert_eq!(ctx.memory(|memory| memory.focused()), focus);
         for event in [
             egui::Event::Text("a".into()),
             egui::Event::Paste("pasted".into()),
@@ -1015,6 +1043,7 @@ mod tests {
             tabs.tabs[index].input_busy = None;
             draw_multi_exec_events(&ctx, &mut tabs, 550.0, vec![event]);
             assert!(tabs.tabs[index].input_busy.is_some());
+            assert!(offset() <= 1.0);
         }
     }
 
