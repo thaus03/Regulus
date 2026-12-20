@@ -322,30 +322,39 @@ fn interface(line: &str) -> Option<(u64, u64)> {
     Some((words.next()?.parse().ok()?, words.nth(7)?.parse().ok()?))
 }
 
-fn mount(mut line: &str) -> Option<Mount> {
+fn mount(line: &str) -> Option<Mount> {
+    line.rmatch_indices(char::is_whitespace)
+        .find_map(|(index, separator)| {
+            let path = &line[index + separator.len()..];
+            path.starts_with('/')
+                .then(|| mount_fields(&line[..index], path))
+                .flatten()
+        })
+}
+
+fn mount_fields(mut line: &str, path: &str) -> Option<Mount> {
     let mut field = || {
-        line = line.trim_start();
-        let end = line.find(char::is_whitespace)?;
-        let (value, rest) = line.split_at(end);
+        let (rest, value) = line.trim_end().rsplit_once(char::is_whitespace)?;
         line = rest;
         Some(value)
     };
-    let device = field()?.into();
-    let filesystem = field()?.into();
-    let total = field()?.parse::<u64>().ok()?.checked_mul(1024)?;
-    let used = field()?.parse::<u64>().ok()?.checked_mul(1024)?;
-    field()?;
     let usage = field()?;
+    let available = field()?;
+    if !available.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    let used = field()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    let total = field()?.parse::<u64>().ok()?.checked_mul(1024)?;
+    let filesystem = field()?.into();
     let percent = if usage == "-" && total == 0 {
         0
     } else {
         usage.strip_suffix('%')?.parse().ok()?
     };
-    let path = line.trim_start();
     Some(Mount {
         path: path.into(),
         filesystem,
-        device,
+        device: line.trim().into(),
         used,
         total,
         percent,
@@ -468,6 +477,21 @@ mod tests {
             }
         );
         assert_eq!(users[1].origins, ["tty1"]);
+    }
+
+    #[test]
+    fn parses_df_sources_and_mount_points_containing_spaces() {
+        assert_eq!(
+            mount("nas:/share name nfs4 800 600 200 75% /srv/team docs"),
+            Some(Mount {
+                path: "/srv/team docs".into(),
+                filesystem: "nfs4".into(),
+                device: "nas:/share name".into(),
+                used: 600 * 1024,
+                total: 800 * 1024,
+                percent: 75,
+            })
+        );
     }
 
     #[test]
