@@ -658,6 +658,7 @@ impl SshTabs {
         let width = ((ui.available_width() - gap.x * (columns - 1) as f32 - 10.0) / columns as f32)
             .max(1.0);
         let mut pending = Vec::new();
+        let focused = ui.ctx().memory(|memory| memory.focused());
         egui::ScrollArea::vertical()
             .id_salt("multi-exec-grid")
             .auto_shrink([false, false])
@@ -676,10 +677,15 @@ impl SshTabs {
                                     .max_rect(rect),
                             );
                             let focus = self.focus && self.active == Some(tab.id) && allow_input;
-                            if focus {
+                            let keep_visible = allow_input
+                                && !self.focus
+                                && focused.is_some()
+                                && tab.terminal.focus_id == focused
+                                && !ui.clip_rect().intersects(rect);
+                            if focus || keep_visible {
                                 ui.scroll_to_rect_animation(
                                     rect,
-                                    None,
+                                    keep_visible.then_some(egui::Align::Center),
                                     egui::style::ScrollAnimation::none(),
                                 );
                             }
@@ -888,6 +894,15 @@ mod tests {
     }
 
     fn draw_multi_exec(ctx: &egui::Context, tabs: &mut SshTabs, width: f32) -> egui::Id {
+        draw_multi_exec_events(ctx, tabs, width, vec![])
+    }
+
+    fn draw_multi_exec_events(
+        ctx: &egui::Context,
+        tabs: &mut SshTabs,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::Id {
         let mut grid = egui::Id::NULL;
         let _ = ctx.run(
             egui::RawInput {
@@ -895,6 +910,7 @@ mod tests {
                     egui::Pos2::ZERO,
                     egui::vec2(width, 500.0),
                 )),
+                events,
                 ..Default::default()
             },
             |ctx| {
@@ -958,6 +974,48 @@ mod tests {
             rect(id)
         );
         assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
+    }
+
+    #[test]
+    fn reflow_reveals_the_focused_terminal_and_restores_input() {
+        let ctx = egui::Context::default();
+        let mut tabs = multi_exec_tabs(6);
+        let index = 3;
+        let id = tabs.tabs[index].id;
+        let dir = tempfile::tempdir().unwrap();
+        let SessionTarget::Ssh(settings) = &mut tabs.tabs[index].session.target else {
+            unreachable!()
+        };
+        settings.connection.host = "127.0.0.1".into();
+        settings.connection.port = 0;
+        settings.connection.username = Some("tester".into());
+        assert!(tabs.start_tab(&ctx, id, None, dir.path()));
+        // Keep the failed transport attached: attempting to send will set input_busy.
+        let events = &mut tabs.tabs[index].connection.as_mut().unwrap().events;
+        assert!(matches!(events.blocking_recv(), Some(Event::Closed(_))));
+        tabs.tabs[index].status = Status::Connected;
+
+        tabs.select(id);
+        let grid = draw_multi_exec(&ctx, &mut tabs, 800.0);
+        let offset = || egui::scroll_area::State::load(&ctx, grid).unwrap().offset.y;
+        let wide = offset();
+        let focus = tabs.tabs[index].terminal.focus_id;
+        assert_eq!(ctx.memory(|memory| memory.focused()), focus);
+        assert!(!tabs.focus);
+
+        for _ in 0..3 {
+            draw_multi_exec(&ctx, &mut tabs, 550.0);
+        }
+        assert!(offset() > wide);
+        assert_eq!(ctx.memory(|memory| memory.focused()), focus);
+        for event in [
+            egui::Event::Text("a".into()),
+            egui::Event::Paste("pasted".into()),
+        ] {
+            tabs.tabs[index].input_busy = None;
+            draw_multi_exec_events(&ctx, &mut tabs, 550.0, vec![event]);
+            assert!(tabs.tabs[index].input_busy.is_some());
+        }
     }
 
     #[test]
