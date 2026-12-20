@@ -866,6 +866,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
             let ctx = egui::Context::default();
+            design::install(&ctx);
             let mut tabs = RdpTabs::default();
             let session = Session {
                 id: Uuid::new_v4(),
@@ -912,6 +913,29 @@ mod tests {
                     .into(),
                 ..Default::default()
             }));
+            let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+            for event in [
+                egui::Event::Key {
+                    key: egui::Key::Equals,
+                    physical_key: Some(egui::Key::Equals),
+                    pressed: true,
+                    repeat: false,
+                    modifiers,
+                },
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Line,
+                    delta: egui::vec2(0.0, 1.0),
+                    modifiers,
+                },
+            ] {
+                assert!(draw(egui::RawInput {
+                    modifiers,
+                    events: vec![egui::Event::PointerMoved(pos), event],
+                    ..Default::default()
+                }));
+                draw(egui::RawInput::default());
+                assert_eq!(ctx.zoom_factor(), 1.0);
+            }
         }
     }
 
