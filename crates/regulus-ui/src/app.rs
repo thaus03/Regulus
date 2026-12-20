@@ -207,8 +207,9 @@ impl RegulusApp {
                         if design::menu_item(ui, icons::LIST_BULLETS, "Logs").clicked() {
                             self.help = Some(Help::Logs);
                         }
-                        let settings = design::menu_item(ui, icons::GEAR, "Configurações");
-                        egui::Popup::menu(&settings).show(|ui| self.settings_menu(ui));
+                        if design::menu_item(ui, icons::GEAR, "Configurações").clicked() {
+                            self.settings = Some((self.theme, self.preferences));
+                        }
                         let help = design::menu_item(ui, icons::QUESTION, "Ajuda");
                         egui::Popup::menu(&help).show(|ui| self.help_menu(ui));
                     });
@@ -969,21 +970,6 @@ impl RegulusApp {
                 if let Err(error) = vault.forget_master_password() {
                     self.error = Some(error.to_string());
                 }
-                ui.close();
-            }
-        }
-    }
-
-    fn settings_menu(&mut self, ui: &mut egui::Ui) {
-        ui.set_width(235.0);
-        for (icon, label) in [
-            (icons::PALETTE, "Aparência"),
-            (icons::TERMINAL_WINDOW, "Terminal"),
-            (icons::FOLDER_SIMPLE, "SFTP"),
-            (icons::SHIELD_CHECK, "Segurança"),
-        ] {
-            if design::menu_item(ui, icon, label).clicked() {
-                self.settings = Some((self.theme, self.preferences));
                 ui.close();
             }
         }
@@ -2091,6 +2077,25 @@ mod tests {
                 "{label} is clipped"
             );
         }
+        let settings = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Configurações" => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .unwrap();
+        let click = |pressed| egui::Event::PointerButton {
+            pos: settings,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![egui::Event::PointerMoved(settings), click(true)]);
+        frame(vec![click(false)]);
+        assert!(app.settings.is_some(), "one click should open preferences");
     }
 
     #[test]
