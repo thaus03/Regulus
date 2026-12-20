@@ -634,6 +634,8 @@ fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event
     std::iter::from_fn(move || {
         let event = events.next()?;
         if let egui::Event::Key {
+            key,
+            physical_key,
             pressed: true,
             modifiers,
             ..
@@ -641,11 +643,20 @@ fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event
             && modifiers.alt
             && !modifiers.ctrl
             && !modifiers.command
-            && matches!(events.peek(), Some(egui::Event::Text(text)) if !text.is_empty())
-            && let Some(egui::Event::Text(mut text)) = events.next()
         {
-            text.insert(0, '\x1b');
-            return Some(egui::Event::Text(text));
+            if matches!(events.peek(), Some(egui::Event::Text(text)) if !text.is_empty())
+                && let Some(egui::Event::Text(mut text)) = events.next()
+            {
+                text.insert(0, '\x1b');
+                return Some(egui::Event::Text(text));
+            }
+            if *key == Key::Backtick
+                && *physical_key == Some(Key::Backtick)
+                && !modifiers.shift
+                && !matches!(events.peek(), Some(egui::Event::Ime(_)))
+            {
+                return Some(egui::Event::Text("\x1b`".into()));
+            }
         }
         Some(event)
     })
@@ -995,6 +1006,29 @@ mod tests {
         let reset = draw(&mut terminal, vec![key(Key::Num0)], true, 16);
         assert_eq!(reset, draw(&mut other, vec![], true, 16));
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn alt_grave_without_a_text_event_sends_meta_grave() {
+        let press = |modifiers| egui::Event::Key {
+            key: Key::Backtick,
+            physical_key: Some(Key::Backtick),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert_eq!(sent_input(vec![press(Modifiers::ALT)]), [b"\x1b`".to_vec()]);
+        assert_eq!(
+            sent_input(vec![press(Modifiers::ALT), egui::Event::Text("²".into())]),
+            ["\x1b²".as_bytes().to_vec()]
+        );
+        for modifiers in [
+            Modifiers::NONE,
+            Modifiers::ALT | Modifiers::CTRL,
+            Modifiers::ALT | Modifiers::SHIFT,
+        ] {
+            assert!(sent_input(vec![press(modifiers)]).is_empty());
+        }
     }
 
     #[test]
