@@ -2,6 +2,7 @@
 
 use std::{
     fs,
+    io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     os::unix::fs::PermissionsExt,
     path::Path,
@@ -10,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
+use regulus_core::{ConnectionSettings, SshAuth, SshSettings, SshTunnel, SshTunnelKind};
 use regulus_ssh::files::{Command as FileCommand, Error as FileError, Protocol, Response};
 use regulus_ssh::{Connection, Endpoint, Event, KnownHosts, Size, SshClient, SshError, Trust};
 use zeroize::Zeroizing;
@@ -46,21 +47,20 @@ fn username() -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn start_server(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, u16) {
+fn start_server(dir: &Path, username: &str, next_hop: Option<u16>, tunnels: bool) -> (Sshd, u16) {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
-    let forwarding = next_hop.map_or_else(
-        || vec!["-o".to_owned(), "DisableForwarding=yes".into()],
-        |port| {
-            vec![
-                "-o".into(),
-                "AllowTcpForwarding=local".into(),
-                "-o".into(),
-                format!("PermitOpen=127.0.0.1:{port}"),
-            ]
-        },
-    );
+    let forwarding = match (next_hop, tunnels) {
+        (Some(port), _) => vec![
+            "-o".into(),
+            "AllowTcpForwarding=local".into(),
+            "-o".into(),
+            format!("PermitOpen=127.0.0.1:{port}"),
+        ],
+        (None, true) => vec!["-o".to_owned(), "AllowTcpForwarding=yes".into()],
+        (None, false) => vec!["-o".to_owned(), "DisableForwarding=yes".into()],
+    };
     let mut server = Sshd(
         Command::new("sudo")
             .args(["-n", "--", "/usr/bin/timeout", "45s", "/usr/sbin/sshd"])
@@ -98,6 +98,8 @@ fn start_server(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, u16
                 "PermitRootLogin=no",
                 "-o",
                 "AllowAgentForwarding=no",
+                "-o",
+                "GatewayPorts=no",
                 "-o",
                 "LogLevel=VERBOSE",
                 "-o",
@@ -361,7 +363,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
-    let (_server, port) = start_server(root, &user, None);
+    let (_server, port) = start_server(root, &user, None, false);
     let client = SshClient::new().unwrap();
     let paths = KnownHosts {
         openssh: None,
@@ -379,6 +381,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         keepalive_seconds: 30,
         remote_monitor: true,
         jump_hosts: Vec::new(),
+        tunnels: Vec::new(),
     };
     let connect = || {
         client.connect(
@@ -479,7 +482,7 @@ fn wait_for_monitor(connection: &mut Connection) {
 fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, Endpoint) {
     make_key(&dir.join("host"), "");
     make_key(&dir.join("user"), PASSPHRASE);
-    let (server, port) = start_server(dir, username, next_hop);
+    let (server, port) = start_server(dir, username, next_hop, false);
     let endpoint = Endpoint {
         settings: SshSettings {
             connection: ConnectionSettings {
@@ -493,6 +496,7 @@ fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, End
             keepalive_seconds: 30,
             jump_hosts: Vec::new(),
             remote_monitor: false,
+            tunnels: Vec::new(),
         },
         password: None,
     };
@@ -622,5 +626,232 @@ fn localhost_rejects_changed_key_on_intermediate_jump() {
         }
         Event::Closed(result) => panic!("expected intermediate host key rejection, got {result:?}"),
         _ => panic!("intermediate key mismatch must stop before authentication"),
+    }
+}
+
+fn loopback_socket() -> TcpListener {
+    TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap()
+}
+
+fn tcp_client(port: u16) -> TcpStream {
+    let stream =
+        TcpStream::connect_timeout(&(Ipv4Addr::LOCALHOST, port).into(), Duration::from_secs(3))
+            .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+        .set_write_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    stream
+}
+
+fn echo(stream: &mut TcpStream) {
+    for message in [b"regulus", b"tunnels"] {
+        stream.write_all(message).unwrap();
+        let mut response = [0; 7];
+        stream.read_exact(&mut response).unwrap();
+        assert_eq!(&response, message);
+    }
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_tunnels_forward_local_remote_and_socks5_until_disconnect() {
+    check_tunnels(false);
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_tunnels_forward_local_remote_and_socks5_through_a_jump() {
+    check_tunnels(true);
+}
+
+fn check_tunnels(via_jump: bool) {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    make_key(&root.join("host"), "");
+    make_key(&root.join("host_rsa"), "");
+    make_key(&root.join("user"), "");
+    let user = username();
+    let (_server, ssh_port) = start_server(root, &user, None, true);
+    let jump_dir = via_jump.then(|| tempfile::tempdir().unwrap());
+    let (jump_server, jumps) = match &jump_dir {
+        Some(dir) => {
+            let (server, endpoint) = jump_fixture(dir.path(), &user, Some(ssh_port));
+            (Some(server), vec![endpoint])
+        }
+        None => (None, Vec::new()),
+    };
+    let jump_port = jumps.first().map(|jump| jump.settings.connection.port);
+    let _jump_server = jump_server;
+    let destination = loopback_socket();
+    let target = destination.local_addr().unwrap().port();
+    destination.set_nonblocking(true).unwrap();
+    let echo_task = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        for index in 0..3 {
+            let mut stream = loop {
+                match destination.accept() {
+                    Ok((stream, _)) => break stream,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(
+                            Instant::now() < deadline,
+                            "no connection reached the echo server"
+                        );
+                        thread::sleep(Duration::from_millis(10));
+                    }
+                    Err(error) => panic!("echo accept: {error}"),
+                }
+            };
+            stream
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+            for _ in 0..2 {
+                let mut message = [0; 7];
+                stream.read_exact(&mut message).unwrap();
+                stream.write_all(&message).unwrap();
+            }
+            if index == 2 {
+                assert_eq!(
+                    stream.read(&mut [0]).unwrap(),
+                    0,
+                    "disconnect must close the open tunnel"
+                );
+            }
+        }
+    });
+    let occupied = loopback_socket();
+    let occupied_port = occupied.local_addr().unwrap().port();
+    let reserved = [loopback_socket(), loopback_socket(), loopback_socket()];
+    let [local, remote, socks] = reserved
+        .each_ref()
+        .map(|socket| socket.local_addr().unwrap().port());
+    let host = || "127.0.0.1".to_owned();
+    let rules = [
+        (
+            local,
+            SshTunnelKind::Local {
+                host: host(),
+                port: target,
+            },
+        ),
+        (
+            remote,
+            SshTunnelKind::Remote {
+                host: host(),
+                port: target,
+            },
+        ),
+        (socks, SshTunnelKind::Dynamic),
+        (occupied_port, SshTunnelKind::Dynamic),
+        (
+            occupied_port,
+            SshTunnelKind::Remote {
+                host: host(),
+                port: target,
+            },
+        ),
+    ];
+    let client = SshClient::new().unwrap();
+    drop(reserved);
+    let mut connection = client.connect_via(
+        Endpoint {
+            settings: SshSettings {
+                connection: ConnectionSettings {
+                    host: host(),
+                    port: ssh_port,
+                    username: Some(user),
+                },
+                auth: SshAuth::Key {
+                    key_path: root.join("user"),
+                },
+                keepalive_seconds: 30,
+                jump_hosts: Vec::new(),
+                remote_monitor: via_jump,
+                tunnels: rules
+                    .into_iter()
+                    .map(|(listen_port, kind)| SshTunnel { listen_port, kind })
+                    .collect(),
+            },
+            password: None,
+        },
+        jumps,
+        KnownHosts {
+            openssh: None,
+            regulus: root.join("known_hosts"),
+        },
+        Size::default(),
+        || {},
+    );
+    if let Some(port) = jump_port {
+        accept_jump(&mut connection, port);
+    }
+    let mut statuses = [false; 5];
+    let mut monitor_ready = !via_jump;
+    while !monitor_ready || statuses.iter().any(|seen| !seen) {
+        match next(&mut connection) {
+            Event::VerifyHost { reply, .. } => reply.send(Trust::Once).ok().unwrap(),
+            Event::Connected | Event::Output(_) => {}
+            Event::Monitor(Some(sample)) if via_jump => {
+                assert!(sample.uptime.is_some());
+                assert!(sample.memory.is_some());
+                monitor_ready = true;
+            }
+            Event::Tunnel { index, error } => {
+                match index {
+                    0..=2 => assert!(error.is_none(), "{error:?}"),
+                    3 => assert!(error.unwrap().contains("em uso")),
+                    4 => assert!(error.unwrap().contains("ocupada")),
+                    _ => panic!("unexpected tunnel index: {index}"),
+                }
+                statuses[index] = true;
+            }
+            Event::Closed(result) => panic!("session closed during tunnel setup: {result:?}"),
+            _ => panic!("unexpected SSH event"),
+        }
+    }
+    echo(&mut tcp_client(local));
+    echo(&mut tcp_client(remote));
+
+    let mut rejected = tcp_client(socks);
+    rejected.write_all(&[5, 1, 2]).unwrap();
+    let mut method = [0; 2];
+    rejected.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0xff]);
+    let mut unsupported = tcp_client(socks);
+    unsupported.write_all(&[5, 1, 0, 5, 3, 0, 1]).unwrap();
+    unsupported.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    let mut response = [0; 10];
+    unsupported.read_exact(&mut response).unwrap();
+    assert_eq!(response[1], 7);
+
+    let mut proxy = tcp_client(socks);
+    let mut request = vec![5, 1, 0, 5, 1, 0, 3, 9];
+    request.extend(b"127.0.0.1");
+    request.extend(target.to_be_bytes());
+    proxy.write_all(&request).unwrap();
+    proxy.read_exact(&mut method).unwrap();
+    assert_eq!(method, [5, 0]);
+    proxy.read_exact(&mut response).unwrap();
+    assert_eq!(response[1], 0);
+    echo(&mut proxy);
+
+    assert!(connection.input(b"printf '\\nregulus-%s\\n' tunnels-alive\r".to_vec()));
+    wait_for_line(&mut connection, "regulus-tunnels-alive");
+    drop(connection);
+    assert_eq!(proxy.read(&mut [0]).unwrap(), 0);
+    echo_task.join().unwrap();
+    let deadline = Instant::now() + Duration::from_secs(3);
+    for port in [local, remote, socks] {
+        loop {
+            match TcpStream::connect((Ipv4Addr::LOCALHOST, port)) {
+                Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => break,
+                Err(error) => panic!("unexpected error checking closed port {port}: {error}"),
+                Ok(_) => assert!(Instant::now() < deadline, "port {port} remained open"),
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
     }
 }

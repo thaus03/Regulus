@@ -339,6 +339,7 @@ mod tests {
                     keepalive_seconds: regulus_core::default_ssh_keepalive(),
                     remote_monitor: false,
                     jump_hosts: Vec::new(),
+                    tunnels: Vec::new(),
                 }),
             })],
         });

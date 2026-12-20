@@ -1,6 +1,7 @@
 use eframe::egui;
 use regulus_core::{
-    ConnectionSettings, Entry, RdpSettings, Session, SessionTarget, SshAuth, SshSettings, Uuid,
+    ConnectionSettings, Entry, RdpSettings, Session, SessionTarget, SshAuth, SshSettings,
+    SshTunnel, SshTunnelKind, Uuid,
 };
 use zeroize::Zeroizing;
 
@@ -36,6 +37,7 @@ pub struct SessionEditor {
     keepalive: String,
     remote_monitor: bool,
     jump_hosts: Vec<Uuid>,
+    tunnels: Vec<SshTunnel>,
     protocol: Protocol,
     auth: Auth,
     password: Zeroizing<String>,
@@ -58,6 +60,7 @@ impl SessionEditor {
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
             remote_monitor: false,
             jump_hosts: Vec::new(),
+            tunnels: Vec::new(),
             protocol: Protocol::Ssh,
             auth: Auth::Password,
             password: Zeroizing::default(),
@@ -76,6 +79,7 @@ impl SessionEditor {
                     editor.keepalive = settings.keepalive_seconds.to_string();
                     editor.remote_monitor = settings.remote_monitor;
                     editor.jump_hosts.clone_from(&settings.jump_hosts);
+                    editor.tunnels.clone_from(&settings.tunnels);
                     match &settings.auth {
                         SshAuth::Password => {}
                         SshAuth::Agent => editor.auth = Auth::Agent,
@@ -179,6 +183,7 @@ impl SessionEditor {
         }
         if protocol == Protocol::Ssh {
             self.show_jump_hosts(ui, entries);
+            self.show_tunnels(ui);
         }
     }
 
@@ -253,6 +258,74 @@ impl SessionEditor {
         self.jump_hosts.extend(add);
     }
 
+    fn show_tunnels(&mut self, ui: &mut egui::Ui) {
+        ui.separator();
+        ui.strong("Túneis SSH");
+        ui.weak("Escuta em 127.0.0.1. Para -R, o servidor SSH precisa manter GatewayPorts desativado ou em clientspecified.");
+        let mut remove = None;
+        for (index, tunnel) in self.tunnels.iter_mut().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let label = match tunnel.kind {
+                        SshTunnelKind::Local { .. } => "-L · Local",
+                        SshTunnelKind::Remote { .. } => "-R · Remoto",
+                        SshTunnelKind::Dynamic => "-D · SOCKS5",
+                    };
+                    ui.strong(label);
+                    ui.label("Porta de escuta");
+                    ui.add(egui::DragValue::new(&mut tunnel.listen_port).range(1..=u16::MAX));
+                    if ui.button("Remover").clicked() {
+                        remove = Some(index);
+                    }
+                });
+                if let SshTunnelKind::Local { host, port } | SshTunnelKind::Remote { host, port } =
+                    &mut tunnel.kind
+                {
+                    let width = ui.available_width();
+                    ui.horizontal_wrapped(|ui| {
+                        text_field(ui, "Host de destino", host, (width * 0.65).max(1.0));
+                        ui.vertical(|ui| {
+                            ui.weak("Porta de destino");
+                            ui.add(egui::DragValue::new(port).range(1..=u16::MAX));
+                        });
+                    });
+                }
+                ui.add_space(4.0);
+            });
+        }
+        if let Some(index) = remove {
+            self.tunnels.remove(index);
+        }
+        ui.horizontal_wrapped(|ui| {
+            let host = || "127.0.0.1".into();
+            let local = ui.button("+ Local (-L)").clicked();
+            let remote = ui.button("+ Remoto (-R)").clicked();
+            let dynamic = ui.button("+ SOCKS5 (-D)").clicked();
+            let (listen_port, kind) = if local {
+                (
+                    8080,
+                    SshTunnelKind::Local {
+                        host: host(),
+                        port: 80,
+                    },
+                )
+            } else if remote {
+                (
+                    8080,
+                    SshTunnelKind::Remote {
+                        host: host(),
+                        port: 80,
+                    },
+                )
+            } else if dynamic {
+                (1080, SshTunnelKind::Dynamic)
+            } else {
+                return;
+            };
+            self.tunnels.push(SshTunnel { listen_port, kind });
+        });
+    }
+
     fn show_auth(&mut self, ui: &mut egui::Ui) -> egui::Response {
         design::segmented(
             ui,
@@ -290,11 +363,17 @@ impl SessionEditor {
             port,
             username: optional_field(&self.username),
         };
+        if self.protocol == Protocol::Ssh {
+            for tunnel in &self.tunnels {
+                tunnel.validate()?;
+            }
+        }
         let target = match self.protocol {
             Protocol::Ssh => SessionTarget::Ssh(SshSettings {
                 connection,
                 remote_monitor: self.remote_monitor,
                 jump_hosts: self.jump_hosts.clone(),
+                tunnels: self.tunnels.clone(),
                 keepalive_seconds: self
                     .keepalive
                     .trim()
@@ -439,6 +518,7 @@ mod tests {
                 keepalive_seconds: 30,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
+                tunnels: Vec::new(),
             }),
         };
         let mut editor = SessionEditor::new(None, Some(&session));

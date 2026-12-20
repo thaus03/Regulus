@@ -38,6 +38,26 @@ mod tests {
                             keepalive_seconds: 45,
                             remote_monitor: true,
                             jump_hosts: Vec::new(),
+                            tunnels: vec![
+                                SshTunnel {
+                                    listen_port: 8111,
+                                    kind: SshTunnelKind::Dynamic,
+                                },
+                                SshTunnel {
+                                    listen_port: 8112,
+                                    kind: SshTunnelKind::Local {
+                                        host: "localhost".into(),
+                                        port: 80,
+                                    },
+                                },
+                                SshTunnel {
+                                    listen_port: 8113,
+                                    kind: SshTunnelKind::Remote {
+                                        host: "localhost".into(),
+                                        port: 443,
+                                    },
+                                },
+                            ],
                         }),
                     }),
                     Entry::Folder(Folder {
@@ -101,6 +121,7 @@ mod tests {
                     keepalive_seconds: default_ssh_keepalive(),
                     jump_hosts,
                     remote_monitor: false,
+                    tunnels: Vec::new(),
                 }),
             }
         }
