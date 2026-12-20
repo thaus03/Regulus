@@ -9,7 +9,9 @@ use eframe::egui;
 use regulus_core::{
     Entry, Session, SessionTarget, SshAuth, SshTunnelKind, Uuid, resolve_jump_hosts,
 };
-use regulus_ssh::{Connection, Endpoint, Event, KnownHosts, SshClient, Trust};
+use regulus_ssh::{
+    Connection, Endpoint, Event, KnownHosts, REMOTE_FORWARD_BIND_ADDRESS, SshClient, Trust,
+};
 use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
@@ -81,7 +83,7 @@ struct Tab {
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
     reconnect_error: Option<String>,
-    tunnel_status: Vec<Option<Result<(), String>>>,
+    tunnel_status: Vec<Option<Result<Option<u32>, String>>>,
 }
 
 enum Status {
@@ -149,9 +151,13 @@ impl Tab {
                     ctx.request_repaint();
                 }
                 Ok(Event::Monitor(sample)) => self.monitor.record(sample),
-                Ok(Event::Tunnel { index, error }) => {
+                Ok(Event::Tunnel {
+                    index,
+                    error,
+                    reported_port,
+                }) => {
                     if let Some(status) = self.tunnel_status.get_mut(index) {
-                        *status = Some(error.map_or(Ok(()), Err));
+                        *status = Some(error.map_or(Ok(reported_port), Err));
                     }
                 }
                 Ok(Event::Output(data)) => {
@@ -438,7 +444,7 @@ impl Tab {
                                     format!("-L · local 127.0.0.1:{port} → {host} ({target})")
                                 }
                                 SshTunnelKind::Remote { host, port: target } => {
-                                    format!("-R · remoto 127.0.0.1:{port} → {host} ({target})")
+                                    remote_tunnel_label(port, host, *target)
                                 }
                                 SshTunnelKind::Dynamic => format!("-D · SOCKS5 127.0.0.1:{port}"),
                             };
@@ -451,8 +457,14 @@ impl Tab {
                                     (Status::Closed(_), _) => {
                                         ui.weak("Fechado");
                                     }
-                                    (_, Some(Ok(()))) => {
+                                    (_, Some(Ok(reported_port))) => {
                                         ui.strong("Ativo");
+                                        if matches!(tunnel.kind, SshTunnelKind::Remote { .. }) {
+                                            ui.weak("O servidor não informa o endereço de escuta real (GatewayPorts).");
+                                            if let Some(warning) = remote_tunnel_port_warning(port, *reported_port) {
+                                                ui.colored_label(ui.visuals().warn_fg_color, warning);
+                                            }
+                                        }
                                     }
                                     (_, Some(Err(error))) => {
                                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -466,6 +478,16 @@ impl Tab {
                     });
             });
     }
+}
+
+fn remote_tunnel_label(port: u16, host: &str, target: u16) -> String {
+    format!("-R · solicitado {REMOTE_FORWARD_BIND_ADDRESS}:{port} → {host} ({target})")
+}
+
+fn remote_tunnel_port_warning(requested: u16, reported: Option<u32>) -> Option<String> {
+    reported
+        .filter(|&port| port != u32::from(requested))
+        .map(|port| format!("O servidor informou a porta {port}, diferente da solicitada."))
 }
 
 fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, String> {
@@ -1077,6 +1099,20 @@ mod tests {
             },
         );
         grid
+    }
+
+    #[test]
+    fn remote_tunnel_label_does_not_claim_the_server_bound_to_loopback() {
+        assert_eq!(
+            remote_tunnel_label(40574, "target", 22),
+            "-R · solicitado 127.0.0.1:40574 → target (22)"
+        );
+        assert_eq!(remote_tunnel_port_warning(40574, None), None);
+        assert_eq!(remote_tunnel_port_warning(40574, Some(40574)), None);
+        assert_eq!(
+            remote_tunnel_port_warning(40574, Some(40575)).as_deref(),
+            Some("O servidor informou a porta 40575, diferente da solicitada.")
+        );
     }
 
     #[test]

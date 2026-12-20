@@ -798,7 +798,15 @@ fn check_tunnels(via_jump: bool) {
                 assert!(sample.memory.is_some());
                 monitor_ready = true;
             }
-            Event::Tunnel { index, error } => {
+            Event::Tunnel {
+                index,
+                error,
+                reported_port,
+            } => {
+                assert_eq!(
+                    reported_port, None,
+                    "fixed-port OpenSSH reply has no port payload"
+                );
                 match index {
                     0..=2 => assert!(error.is_none(), "{error:?}"),
                     3 => assert!(error.unwrap().contains("em uso")),
