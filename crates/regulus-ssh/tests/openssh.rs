@@ -379,6 +379,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
             key_path: root.join("user"),
         },
         keepalive_seconds: 30,
+        remote_monitor: true,
         jump_hosts: Vec::new(),
         tunnels: Vec::new(),
     };
@@ -423,6 +424,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         !paths.regulus.exists(),
         "accept once must not persist the key"
     );
+    wait_for_monitor(&mut connection);
     assert!(connection.input(b"printf '\\nregulus-%s\\n' sshd\r".to_vec()));
     wait_for_line(&mut connection, "regulus-sshd");
     connection.resize(Size {
@@ -463,6 +465,20 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     ));
 }
 
+fn wait_for_monitor(connection: &mut Connection) {
+    loop {
+        match next(connection) {
+            Event::Monitor(Some(sample)) => {
+                assert!(sample.uptime.is_some());
+                assert!(sample.memory.is_some());
+                break;
+            }
+            Event::Output(_) => {}
+            _ => panic!("expected Linux metrics while the shell is open"),
+        }
+    }
+}
+
 fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, Endpoint) {
     make_key(&dir.join("host"), "");
     make_key(&dir.join("user"), PASSPHRASE);
@@ -479,6 +495,7 @@ fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, End
             },
             keepalive_seconds: 30,
             jump_hosts: Vec::new(),
+            remote_monitor: false,
             tunnels: Vec::new(),
         },
         password: None,
@@ -520,7 +537,8 @@ fn localhost_connects_through_two_jump_hosts() {
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
     );
-    let (_target, destination) = jump_fixture(target.path(), &username, None);
+    let (_target, mut destination) = jump_fixture(target.path(), &username, None);
+    destination.settings.remote_monitor = true;
     let target_port = destination.settings.connection.port;
     let (_middle, second) = jump_fixture(middle.path(), &username, Some(target_port));
     let middle_port = second.settings.connection.port;
@@ -549,6 +567,7 @@ fn localhost_connects_through_two_jump_hosts() {
             _ => panic!("unexpected event before shell opened"),
         }
     }
+    wait_for_monitor(&mut connection);
     assert!(matches!(
         file_result(
             connection
@@ -749,6 +768,7 @@ fn check_tunnels(via_jump: bool) {
                 },
                 keepalive_seconds: 30,
                 jump_hosts: Vec::new(),
+                remote_monitor: via_jump,
                 tunnels: rules
                     .into_iter()
                     .map(|(listen_port, kind)| SshTunnel { listen_port, kind })
@@ -768,10 +788,16 @@ fn check_tunnels(via_jump: bool) {
         accept_jump(&mut connection, port);
     }
     let mut statuses = [false; 5];
-    loop {
+    let mut monitor_ready = !via_jump;
+    while !monitor_ready || statuses.iter().any(|seen| !seen) {
         match next(&mut connection) {
             Event::VerifyHost { reply, .. } => reply.send(Trust::Once).ok().unwrap(),
             Event::Connected | Event::Output(_) => {}
+            Event::Monitor(Some(sample)) if via_jump => {
+                assert!(sample.uptime.is_some());
+                assert!(sample.memory.is_some());
+                monitor_ready = true;
+            }
             Event::Tunnel { index, error } => {
                 match index {
                     0..=2 => assert!(error.is_none(), "{error:?}"),
@@ -780,9 +806,6 @@ fn check_tunnels(via_jump: bool) {
                     _ => panic!("unexpected tunnel index: {index}"),
                 }
                 statuses[index] = true;
-                if statuses.iter().all(|seen| *seen) {
-                    break;
-                }
             }
             Event::Closed(result) => panic!("session closed during tunnel setup: {result:?}"),
             _ => panic!("unexpected SSH event"),

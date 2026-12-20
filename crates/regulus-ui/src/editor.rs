@@ -35,6 +35,7 @@ pub struct SessionEditor {
     domain: String,
     key_path: String,
     keepalive: String,
+    remote_monitor: bool,
     jump_hosts: Vec<Uuid>,
     tunnels: Vec<SshTunnel>,
     protocol: Protocol,
@@ -57,6 +58,7 @@ impl SessionEditor {
             domain: String::new(),
             key_path: String::new(),
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
+            remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
             protocol: Protocol::Ssh,
@@ -75,6 +77,7 @@ impl SessionEditor {
             match &session.target {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
+                    editor.remote_monitor = settings.remote_monitor;
                     editor.jump_hosts.clone_from(&settings.jump_hosts);
                     editor.tunnels.clone_from(&settings.tunnels);
                     match &settings.auth {
@@ -148,6 +151,7 @@ impl SessionEditor {
         });
         if protocol == Protocol::Ssh {
             ui.weak("Use 0 para desativar o keepalive.");
+            ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
         }
         ui.separator();
         ui.strong("Autenticação");
@@ -367,6 +371,7 @@ impl SessionEditor {
         let target = match self.protocol {
             Protocol::Ssh => SessionTarget::Ssh(SshSettings {
                 connection,
+                remote_monitor: self.remote_monitor,
                 jump_hosts: self.jump_hosts.clone(),
                 tunnels: self.tunnels.clone(),
                 keepalive_seconds: self
@@ -511,6 +516,7 @@ mod tests {
                     key_path: "id".into(),
                 },
                 keepalive_seconds: 30,
+                remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),

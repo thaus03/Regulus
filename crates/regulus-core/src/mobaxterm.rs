@@ -271,6 +271,7 @@ fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
             auth: SshAuth::Password,
             keepalive_seconds: default_ssh_keepalive(),
             jump_hosts: Vec::new(),
+            remote_monitor: false,
             tunnels: Vec::new(),
         }),
         _ => SessionTarget::Rdp(RdpSettings {

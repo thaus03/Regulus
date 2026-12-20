@@ -1,5 +1,6 @@
 pub mod files;
 mod known_hosts;
+pub mod monitor;
 mod tunnels;
 
 use std::{
@@ -96,6 +97,7 @@ pub enum Event {
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
     },
     Connected,
+    Monitor(Option<monitor::Sample>),
     Tunnel {
         index: usize,
         error: Option<String>,
@@ -548,6 +550,7 @@ async fn run(
     mut sizes: watch::Receiver<Size>,
     files: files::Commands,
 ) -> Result<Option<u32>, SshError> {
+    let remote_monitor = destination.settings.remote_monitor;
     let (routes, incoming) = tunnels::remote_routes();
     let tunnel_rules = std::mem::take(&mut destination.settings.tunnels);
     let mut chain = Vec::with_capacity(jumps.len());
@@ -629,6 +632,7 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
+        () = monitor::poll(&session, events), if remote_monitor => Ok(None),
         () = tunnels::serve(Arc::clone(&session), tunnel_rules, routes, incoming, events) => Ok(None),
     };
     let _ = session
@@ -754,6 +758,7 @@ mod tests {
             },
             auth: SshAuth::Password,
             keepalive_seconds: 30,
+            remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
         };

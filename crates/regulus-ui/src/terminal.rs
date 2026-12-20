@@ -14,6 +14,8 @@ use regulus_ssh::Size;
 
 use crate::preferences::{Preferences, RightClick, TerminalColors};
 
+const PADDING: f32 = 16.0;
+
 struct GridSize(Size);
 
 impl Dimensions for GridSize {
@@ -110,6 +112,23 @@ impl Terminal {
                 _ => unreachable!(),
             })
             .collect()
+    }
+
+    fn font(&self, preferences: Preferences) -> FontId {
+        let size = self
+            .zoom_size
+            .unwrap_or(f32::from(preferences.terminal_size));
+        if preferences.terminal_custom_font {
+            FontId::new(size, egui::FontFamily::Name("JetBrains Mono".into()))
+        } else {
+            FontId::monospace(size)
+        }
+    }
+
+    pub fn height_for_rows(&self, ui: &egui::Ui, preferences: Preferences, rows: u16) -> f32 {
+        let font = self.font(preferences);
+        let row_height = ui.fonts_mut(|fonts| fonts.row_height(&font));
+        (row_height * f32::from(rows) + 2.0 * PADDING).ceil()
     }
 
     pub fn show(
@@ -220,15 +239,10 @@ impl Terminal {
                 })
             });
         }
-        let size = self.zoom_size.unwrap_or(default_size);
-        let font = if preferences.terminal_custom_font {
-            FontId::new(size, egui::FontFamily::Name("JetBrains Mono".into()))
-        } else {
-            FontId::monospace(size)
-        };
+        let font = self.font(preferences);
         let cell =
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        let rect = outer.shrink(16.0);
+        let rect = outer.shrink(PADDING);
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
