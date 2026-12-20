@@ -36,6 +36,7 @@ mod tests {
                                 key_path: "/home/example/.ssh/id_ed25519".into(),
                             },
                             keepalive_seconds: 45,
+                            jump_hosts: Vec::new(),
                         }),
                     }),
                     Entry::Folder(Folder {
@@ -69,5 +70,88 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap(), config);
         Config::default().save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
+    }
+
+    #[test]
+    fn resolves_ordered_nested_jumps_and_rejects_bad_references() {
+        fn ssh(name: &str, jump_hosts: Vec<Uuid>) -> Session {
+            Session {
+                id: Uuid::new_v4(),
+                name: name.into(),
+                credential_id: None,
+                target: SessionTarget::Ssh(SshSettings {
+                    connection: ConnectionSettings {
+                        host: format!("{name}.example.test"),
+                        port: 22,
+                        username: None,
+                    },
+                    auth: SshAuth::Agent,
+                    keepalive_seconds: default_ssh_keepalive(),
+                    jump_hosts,
+                }),
+            }
+        }
+        let first = ssh("first", vec![]);
+        let nested = ssh("nested", vec![]);
+        let second = ssh("second", vec![nested.id]);
+        let target = ssh("target", vec![first.id, second.id]);
+        let config = Config {
+            entries: vec![
+                Entry::Folder(Folder {
+                    id: Uuid::new_v4(),
+                    name: "Infra".into(),
+                    entries: vec![
+                        Entry::Session(first.clone()),
+                        Entry::Session(nested.clone()),
+                    ],
+                }),
+                Entry::Session(second.clone()),
+                Entry::Session(target.clone()),
+            ],
+        };
+        let serialized = config.to_toml().unwrap();
+        assert_eq!(Config::from_toml(&serialized).unwrap(), config);
+        assert_eq!(
+            resolve_jump_hosts(&config.entries, &target)
+                .unwrap()
+                .into_iter()
+                .map(|session| session.id)
+                .collect::<Vec<_>>(),
+            [first.id, nested.id, second.id]
+        );
+        let cycle = ssh("cycle", vec![target.id]);
+        let mut destination = target.clone();
+        let SessionTarget::Ssh(settings) = &mut destination.target else {
+            unreachable!()
+        };
+        settings.jump_hosts = vec![cycle.id];
+        assert_eq!(
+            resolve_jump_hosts(&[Entry::Session(cycle)], &destination),
+            Err(JumpError::Cycle {
+                id: target.id,
+                name: target.name.clone()
+            })
+        );
+        let missing = Uuid::new_v4();
+        assert_eq!(
+            resolve_jump_hosts(&[], &ssh("missing", vec![missing])),
+            Err(JumpError::Invalid(missing))
+        );
+        let mut rdp = first.clone();
+        rdp.target = SessionTarget::Rdp(RdpSettings {
+            connection: rdp.target.connection().clone(),
+            domain: None,
+        });
+        assert_eq!(
+            resolve_jump_hosts(&[Entry::Session(rdp)], &ssh("non-ssh", vec![first.id])),
+            Err(JumpError::Invalid(first.id))
+        );
+        assert_eq!(
+            resolve_jump_hosts(&config.entries, &ssh("repeat", vec![first.id, first.id])),
+            Err(JumpError::Repeated {
+                id: first.id,
+                name: first.name
+            })
+        );
     }
 }

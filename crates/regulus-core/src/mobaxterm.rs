@@ -270,6 +270,7 @@ fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
             connection,
             auth: SshAuth::Password,
             keepalive_seconds: default_ssh_keepalive(),
+            jump_hosts: Vec::new(),
         }),
         _ => SessionTarget::Rdp(RdpSettings {
             connection,
@@ -357,6 +358,7 @@ mod tests {
             panic!("expected SSH")
         };
         assert_eq!(settings.auth, SshAuth::Password);
+        assert!(settings.jump_hosts.is_empty());
         assert_eq!(settings.connection.host, "ssh.example.test");
         assert_eq!(settings.connection.port, 22);
         assert_eq!(settings.connection.username.as_deref(), Some("operador"));
