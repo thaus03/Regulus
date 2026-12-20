@@ -197,16 +197,19 @@ impl RegulusApp {
                             self.rdp.hide();
                         }
                         let vault = design::menu_item(ui, icons::VAULT, "Cofre");
-                        egui::Popup::menu(&vault).show(|ui| self.vault_menu(ui));
+                        egui::Popup::menu(&vault)
+                            .layout(egui::Layout::top_down(egui::Align::Min))
+                            .show(|ui| self.vault_menu(ui));
                         if design::menu_item(ui, icons::SHIELD_CHECK, "Known hosts").clicked() {
                             self.help = Some(Help::KnownHosts);
                         }
                         if design::menu_item(ui, icons::LIST_BULLETS, "Logs").clicked() {
                             self.help = Some(Help::Logs);
                         }
-                        if design::menu_item(ui, icons::QUESTION, "Ajuda").clicked() {
-                            self.help = Some(Help::Shortcuts);
-                        }
+                        let settings = design::menu_item(ui, icons::GEAR, "Configurações");
+                        egui::Popup::menu(&settings).show(|ui| self.settings_menu(ui));
+                        let help = design::menu_item(ui, icons::QUESTION, "Ajuda");
+                        egui::Popup::menu(&help).show(|ui| self.help_menu(ui));
                     });
                 if show_profile {
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -899,23 +902,25 @@ impl RegulusApp {
     }
 
     fn vault_menu(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(242.0);
+        ui.spacing_mut().interact_size.y = 28.0;
+        ui.spacing_mut().button_padding.x = 10.0;
+        ui.spacing_mut().item_spacing.y = 2.0;
         if let Some(vault) = &mut self.vault {
             if vault.is_unlocked() {
-                if design::menu_item(ui, icons::LOCK_KEY, "Bloquear cofre").clicked() {
+                if vault_menu_item(ui, icons::LOCK_KEY, "Bloquear cofre").clicked() {
                     vault.lock();
                     ui.close();
                 }
-                if design::menu_item(ui, icons::KEY, "Trocar senha mestra…").clicked() {
+                if vault_menu_item(ui, icons::KEY, "Trocar senha mestra…").clicked() {
                     self.vault_dialog = Some(VaultDialog::change_password());
                     ui.close();
                 }
-            } else if design::menu_item(ui, icons::LOCK_KEY_OPEN, "Abrir cofre…").clicked() {
+            } else if vault_menu_item(ui, icons::LOCK_KEY_OPEN, "Abrir cofre…").clicked() {
                 self.vault_dialog = Some(VaultDialog::default());
                 ui.close();
             }
             #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
-            if ui.button("Esquecer senha lembrada").clicked() {
+            if vault_menu_item(ui, icons::KEY, "Esquecer senha lembrada").clicked() {
                 if let Err(error) = vault.forget_master_password() {
                     self.error = Some(error.to_string());
                 }
@@ -924,11 +929,38 @@ impl RegulusApp {
         }
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        let compact = ctx.available_rect().width() < 560.0;
+    fn settings_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(235.0);
+        for (icon, label) in [
+            (icons::PALETTE, "Aparência"),
+            (icons::TERMINAL_WINDOW, "Terminal"),
+            (icons::FOLDER_SIMPLE, "SFTP"),
+            (icons::SHIELD_CHECK, "Segurança"),
+        ] {
+            if design::menu_item(ui, icon, label).clicked() {
+                self.settings = Some((self.theme, self.preferences));
+                ui.close();
+            }
+        }
+    }
+
+    fn help_menu(&mut self, ui: &mut egui::Ui) {
+        ui.set_width(210.0);
+        for (item, icon, label) in [
+            (Help::About, icons::INFO, "Sobre"),
+            (Help::Shortcuts, icons::KEYBOARD, "Atalhos"),
+        ] {
+            if design::menu_item(ui, icon, label).clicked() {
+                self.help = Some(item);
+                ui.close();
+            }
+        }
+    }
+
+    fn top_bar(ctx: &egui::Context) {
         let frame = egui::Frame::side_top_panel(&ctx.style())
             .fill(ctx.style().visuals.extreme_bg_color)
-            .inner_margin(if compact {
+            .inner_margin(if ctx.available_rect().width() < 560.0 {
                 egui::Margin::symmetric(8, 6)
             } else {
                 egui::Margin::symmetric(24, 11)
@@ -936,50 +968,7 @@ impl RegulusApp {
         egui::TopBottomPanel::top("toolbar")
             .frame(frame)
             .show(ctx, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing.x = if compact { 4.0 } else { 10.0 };
-                    ui.label(design::title(format!("{}  Regulus", icons::ASTERISK), 16.0));
-                    ui.separator();
-                    if self.vault.is_some() {
-                        toolbar_menu(ui, icons::VAULT, "Cofre", |ui| self.vault_menu(ui));
-                    }
-                    toolbar_menu(ui, icons::GEAR, "Configurações", |ui| {
-                        ui.set_min_width(235.0);
-                        for (icon, label) in [
-                            (icons::PALETTE, "Aparência"),
-                            (icons::TERMINAL_WINDOW, "Terminal"),
-                            (icons::FOLDER_SIMPLE, "SFTP"),
-                            (icons::SHIELD_CHECK, "Segurança"),
-                        ] {
-                            if design::menu_item(ui, icon, label).clicked() {
-                                self.settings = Some((self.theme, self.preferences));
-                                ui.close();
-                            }
-                        }
-                    });
-                    toolbar_menu(ui, icons::QUESTION, "Ajuda", |ui| {
-                        ui.set_min_width(210.0);
-                        for (item, icon, label) in [
-                            (Help::About, icons::INFO, "Sobre"),
-                            (Help::Shortcuts, icons::KEYBOARD, "Atalhos"),
-                        ] {
-                            if design::menu_item(ui, icon, label).clicked() {
-                                self.help = Some(item);
-                                ui.close();
-                            }
-                        }
-                    });
-                    if ui.available_size_before_wrap().x > 150.0
-                        && self.vault.as_ref().is_some_and(Vault::is_unlocked)
-                    {
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            design::badge(
-                                ui,
-                                format!("{}  Cofre desbloqueado", icons::LOCK_KEY_OPEN),
-                            );
-                        });
-                    }
-                });
+                ui.label(design::title(format!("{}  Regulus", icons::ASTERISK), 16.0));
             });
     }
 
@@ -1008,6 +997,20 @@ impl RegulusApp {
                                 .size(11.0)
                                 .weak(),
                         );
+                        if let Some(vault) = &self.vault {
+                            let unlocked = vault.is_unlocked();
+                            let (icon, label) = if unlocked {
+                                (icons::LOCK_KEY_OPEN, "Cofre desbloqueado")
+                            } else {
+                                (icons::LOCK_KEY, "Cofre bloqueado")
+                            };
+                            let text = egui::RichText::new(format!("{icon}  {label}")).size(11.0);
+                            ui.label(if unlocked {
+                                text.color(ui.visuals().hyperlink_color)
+                            } else {
+                                text.weak()
+                            });
+                        }
                     });
                 });
             });
@@ -1176,6 +1179,8 @@ impl RegulusApp {
         let dir = self.config_path.as_deref().and_then(Path::parent);
         let new_host = ui
             .horizontal(|ui| {
+                ui.spacing_mut().interact_size.y = design::TAB_HEIGHT;
+                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
                 let sftp = self.ssh.has_sftp_toggle();
                 let multi_exec = self.ssh.has_multi_exec_toggle();
                 let width = (ui.available_width()
@@ -1195,7 +1200,7 @@ impl RegulusApp {
                                             self.ssh.active().is_none()
                                                 && self.rdp.active().is_none(),
                                         )
-                                        .min_size(egui::vec2(104.0, 43.0)),
+                                        .min_size(egui::vec2(104.0, design::TAB_HEIGHT)),
                                 )
                                 .clicked()
                             {
@@ -1216,7 +1221,8 @@ impl RegulusApp {
                             }
                             ui.add_enabled(
                                 dir.is_some(),
-                                egui::Button::new(icons::PLUS).min_size(egui::vec2(43.0, 43.0)),
+                                egui::Button::new(icons::PLUS)
+                                    .min_size(egui::Vec2::splat(design::TAB_HEIGHT)),
                             )
                             .on_hover_text("Novo host")
                             .clicked()
@@ -1318,7 +1324,7 @@ impl eframe::App for RegulusApp {
         self.rdp.poll(ctx);
         self.auto_lock_vault(ctx);
         let blocked = self.shortcuts_blocked(ctx);
-        self.top_bar(ctx);
+        Self::top_bar(ctx);
         self.status_bar(ctx);
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
@@ -1505,12 +1511,8 @@ fn show_import_entries(ui: &mut egui::Ui, entries: &[Entry]) {
     }
 }
 
-fn toolbar_menu(ui: &mut egui::Ui, icon: &str, label: &str, content: impl FnOnce(&mut egui::Ui)) {
-    let button = ui.add(
-        egui::Button::new(format!("{icon}  {label}  {}", icons::CARET_DOWN))
-            .min_size(egui::vec2(86.0, 36.0)),
-    );
-    egui::Popup::menu(&button).show(content);
+fn vault_menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
+    ui.add(egui::Button::new(format!("{icon}  {label}")).wrap_mode(egui::TextWrapMode::Extend))
 }
 
 fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry) {
@@ -1762,6 +1764,34 @@ mod tests {
     }
 
     #[test]
+    fn workspace_tabs_and_controls_use_a_compact_row() {
+        let (ctx, mut app, _directory) = zoom_workspace();
+        let output = workspace_frame(&ctx, &mut app, vec![]);
+        for label in [
+            "Início",
+            "SSH de teste",
+            "RDP de teste",
+            icons::PLUS,
+            "MultiExec",
+        ] {
+            let center = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                        Some(text.pos.y + text.galley.size().y / 2.0)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"));
+            assert!(
+                (center - 24.0).abs() <= 3.0,
+                "unexpected {label} center: {center}"
+            );
+        }
+    }
+
+    #[test]
     fn shortcuts_do_not_zoom_the_app_with_a_modal_over_the_selected_ssh_tab() {
         for settings in [false, true] {
             let (ctx, mut app, _directory) = zoom_workspace();
@@ -1874,15 +1904,10 @@ mod tests {
     }
 
     #[test]
-    fn minimum_window_toolbar_leaves_one_row_for_the_menus() {
-        let dir = tempfile::tempdir().unwrap();
+    fn minimum_window_toolbar_only_displays_the_title() {
         let ctx = egui::Context::default();
         design::install(&ctx);
-        let mut app = RegulusApp {
-            vault: Some(Vault::new(dir.path().join("vault.bin"))),
-            ..Default::default()
-        };
-        let _ = ctx.run(
+        let output = ctx.run(
             egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -1891,7 +1916,7 @@ mod tests {
                 ..Default::default()
             },
             |ctx| {
-                app.top_bar(ctx);
+                RegulusApp::top_bar(ctx);
                 assert!(
                     ctx.available_rect().top() <= 55.0,
                     "toolbar wrapped at minimum width: {:?}",
@@ -1899,10 +1924,22 @@ mod tests {
                 );
             },
         );
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                if let egui::Shape::Text(text) = &shape.shape {
+                    Some(text.galley.text())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        assert_eq!(labels, [format!("{}  Regulus", icons::ASTERISK)]);
     }
 
     #[test]
-    fn minimum_window_can_scroll_to_logs_and_help() {
+    fn minimum_window_can_scroll_to_logs_settings_and_help() {
         let dir = tempfile::tempdir().unwrap();
         let ctx = egui::Context::default();
         design::install(&ctx);
@@ -1921,7 +1958,7 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    app.top_bar(ctx);
+                    RegulusApp::top_bar(ctx);
                     app.status_bar(ctx);
                     app.show_sessions(ctx);
                 },
@@ -1935,7 +1972,7 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         let output = frame(vec![]);
-        for label in ["Logs", "Ajuda"] {
+        for label in ["Logs", "Configurações", "Ajuda"] {
             assert!(
                 output.shapes.iter().any(|shape| matches!(
                     &shape.shape, egui::Shape::Text(text)
@@ -1946,6 +1983,66 @@ mod tests {
                 "{label} is clipped"
             );
         }
+    }
+
+    #[test]
+    fn unlocked_vault_popup_fits_its_longest_label_with_padding() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("test vault password").unwrap();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            vault: Some(vault),
+            ..Default::default()
+        };
+        let mut popup_rect = egui::Rect::NOTHING;
+        let mut draw = || {
+            ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let button = design::menu_item(ui, icons::VAULT, "Cofre");
+                    popup_rect = egui::Popup::menu(&button)
+                        .open(true)
+                        .layout(egui::Layout::top_down(egui::Align::Min))
+                        .show(|ui| app.vault_menu(ui))
+                        .unwrap()
+                        .response
+                        .rect;
+                });
+            })
+        };
+        let _ = draw();
+        let output = draw();
+        let labels: Vec<_> = output
+            .shapes
+            .iter()
+            .filter_map(|shape| {
+                let egui::Shape::Text(text) = &shape.shape else {
+                    return None;
+                };
+                [
+                    "Bloquear cofre",
+                    "Trocar senha mestra…",
+                    "Esquecer senha lembrada",
+                ]
+                .iter()
+                .any(|label| text.galley.text().ends_with(label))
+                .then(|| {
+                    assert!(
+                        !text.galley.elided
+                            && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    );
+                    text.galley.size().x
+                })
+            })
+            .collect();
+        assert!(labels.len() >= 2);
+        let longest = labels.into_iter().fold(0.0_f32, f32::max);
+        assert!(
+            (20.0..=40.0).contains(&(popup_rect.width() - longest)),
+            "{popup_rect:?}, label: {longest}"
+        );
+        assert!(popup_rect.height() < 110.0, "{popup_rect:?}");
     }
 
     #[test]
@@ -2042,7 +2139,7 @@ mod tests {
     }
 
     #[test]
-    fn vault_deadline_wakes_the_ui_and_removes_the_badge_without_input() {
+    fn vault_deadline_wakes_the_ui_and_updates_the_footer_without_input() {
         use eframe::App as _;
 
         let dir = tempfile::tempdir().unwrap();
@@ -2059,16 +2156,16 @@ mod tests {
             ..Default::default()
         };
         let mut frame = eframe::Frame::_new_kittest();
-        let badge_drawn = |output: egui::FullOutput| {
+        let state_drawn = |output: egui::FullOutput, state: &str| {
             output.shapes.iter().any(|shape| {
                 matches!(
                     &shape.shape, egui::Shape::Text(text)
-                        if text.galley.text().ends_with("Cofre desbloqueado")
+                        if text.galley.text().ends_with(state) && text.pos.y > 250.0
                 )
             })
         };
         let output = ctx.run(egui::RawInput::default(), |ctx| app.update(ctx, &mut frame));
-        assert!(badge_drawn(output));
+        assert!(state_drawn(output, "Cofre desbloqueado"));
         while ctx.has_requested_repaint() {
             let _ = ctx.run(egui::RawInput::default(), |_| {});
         }
@@ -2082,7 +2179,7 @@ mod tests {
         wait.recv_timeout(Duration::from_secs(2)).unwrap();
         let output = ctx.run(egui::RawInput::default(), |ctx| app.update(ctx, &mut frame));
         assert!(!app.vault.as_ref().unwrap().is_unlocked());
-        assert!(!badge_drawn(output));
+        assert!(state_drawn(output, "Cofre bloqueado"));
     }
 
     #[test]
