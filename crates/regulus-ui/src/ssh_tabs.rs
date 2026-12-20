@@ -169,7 +169,7 @@ impl Tab {
         };
         let ctx = ctx.clone();
         let size = self.terminal.size;
-        self.terminal = Terminal::default();
+        self.terminal.reset_for_connection();
         self.files.disconnected();
         self.prompt = None;
         self.connection =
@@ -222,9 +222,14 @@ impl Tab {
         self.files
             .show(ui, client, allow_input, preferences.confirm_overwrite);
         let keyboard = allow_input && !self.files.has_dialog();
-        let output = self
-            .terminal
-            .show(ui, focus && keyboard, online && keyboard, preferences);
+        let output = self.terminal.show(
+            ui,
+            focus && keyboard,
+            online,
+            keyboard,
+            self.files.path_has_focus(ui.ctx()),
+            preferences,
+        );
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
             for data in output {
@@ -448,7 +453,8 @@ impl SshTabs {
         preferences: Preferences,
     ) -> bool {
         let Some(id) = self.active else { return false };
-        let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.prompt.is_some());
+        let allow_input =
+            !blocked && self.rename.is_none() && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
@@ -612,6 +618,122 @@ mod tests {
         tab.start(&ui, &client, None, dir.path()).unwrap();
         assert!(!tab.files.has_dialog());
         assert!(tab.files.open);
+    }
+
+    #[test]
+    fn zoom_after_clicking_the_sftp_toggle_stays_in_the_active_terminal() {
+        let ctx = egui::Context::default();
+        let id = Uuid::new_v4();
+        let mut tabs = SshTabs {
+            tabs: vec![Tab {
+                id,
+                session: Session {
+                    id,
+                    name: "SSH".into(),
+                    credential_id: None,
+                    target: SessionTarget::Ssh(SshSettings {
+                        connection: ConnectionSettings {
+                            host: "example.test".into(),
+                            port: 22,
+                            username: None,
+                        },
+                        auth: SshAuth::Password,
+                        keepalive_seconds: 30,
+                    }),
+                },
+                alias: None,
+                connection: None,
+                terminal: Terminal::default(),
+                files: FilePanel::default(),
+                status: Status::Connected,
+                prompt: None,
+                input_busy: None,
+                reconnect_error: None,
+            }],
+            active: Some(id),
+            focus: true,
+            ..Default::default()
+        };
+        let mut address = String::new();
+        let mut draw = |events, edit_address| {
+            let output = ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tabs.sftp_toggle(ui);
+                        let response = ui.text_edit_singleline(&mut address);
+                        if edit_address {
+                            response.request_focus();
+                        }
+                        tabs.workspace(
+                            ui,
+                            false,
+                            Preferences {
+                                terminal_custom_font: false,
+                                ..Preferences::default()
+                            },
+                        );
+                    });
+                },
+            );
+            let tab = &tabs.tabs[0];
+            (
+                tab.terminal.size.cols,
+                tab.terminal.has_focus,
+                tab.files.open,
+                output,
+            )
+        };
+        let (cols, focused, opened, output) = draw(vec![], false);
+        assert!(focused);
+        assert!(opened);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with("  SFTP") => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            })
+            .expect("SFTP button shown");
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos)], false);
+        draw(vec![click(true)], false);
+        let (_, focused, opened, _) = draw(vec![click(false)], false);
+        assert!(!opened);
+        assert!(!focused);
+        let zoom_key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        let (zoomed, focused, _, _) = draw(vec![zoom_key(egui::Key::Equals)], false);
+        draw(vec![], false);
+        assert_eq!(ctx.zoom_factor(), 1.0, "zoom leaked to the app");
+        assert!(zoomed < cols);
+        assert!(!focused);
+        draw(vec![], true);
+        let (editing, _, _, _) = draw(
+            vec![zoom_key(egui::Key::Num0), egui::Event::Text("/tmp".into())],
+            true,
+        );
+        assert_eq!(editing, zoomed);
+        assert_eq!(address, "/tmp");
     }
 
     #[test]
