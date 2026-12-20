@@ -6,8 +6,8 @@ use std::{
 use eframe::egui;
 use regulus_core::{Entry, RdpSettings, Session, SessionTarget, Uuid};
 use regulus_rdp::{
-    Command, Connection, Event, MouseButton, MousePosition, Operation, PasteModifiers, RdpClient,
-    Size, Trust, WheelRotations,
+    ClipboardShortcut, Command, Connection, Event, MouseButton, MousePosition, Operation,
+    PasteModifiers, RdpClient, Size, Trust, WheelRotations,
 };
 use regulus_vault::Vault;
 use zeroize::Zeroizing;
@@ -716,8 +716,22 @@ impl Tab {
                         following,
                         modifiers,
                     );
-                    self.keyboard
-                        .copy_or_cut(cut, modifiers, right_alt, &mut operations);
+                    let shortcut = if cut {
+                        ClipboardShortcut::Cut
+                    } else {
+                        ClipboardShortcut::Copy
+                    };
+                    let layout = self
+                        .client_keyboard
+                        .as_ref()
+                        .map_or(0, |keyboard| keyboard.layout);
+                    self.keyboard.copy_or_cut(
+                        shortcut,
+                        layout,
+                        modifiers,
+                        right_alt,
+                        &mut operations,
+                    );
                 }
                 egui::Event::PointerMoved(pos) if rect.contains(*pos) || response.dragged() => {
                     operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
