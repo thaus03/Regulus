@@ -657,7 +657,7 @@ impl Tab {
                 self.native_keyboard.disable();
                 false
             } else {
-                self.native_keyboard.enable(native_window, ui.ctx())
+                self.native_keyboard.enable(native_window)
             };
             if self.native_active != native {
                 self.release_remote_input();
@@ -698,14 +698,6 @@ impl Tab {
         #[cfg(windows)]
         if native {
             self.forward_native_keys();
-            events.retain(|event| {
-                matches!(
-                    event,
-                    egui::Event::PointerMoved(_)
-                        | egui::Event::PointerButton { .. }
-                        | egui::Event::MouseWheel { .. }
-                )
-            });
         }
         if toolbar_key_activation {
             remove_toolbar_keys(&mut events);
@@ -890,6 +882,9 @@ impl Tab {
                     }
                 }
                 Input::Reset => {
+                    if !operations.is_empty() {
+                        self.send(Command::Input(std::mem::take(&mut operations)));
+                    }
                     self.send(Command::ReleaseInput);
                     self.keyboard.reset();
                     self.sync_locks();

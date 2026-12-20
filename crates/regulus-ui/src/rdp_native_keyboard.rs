@@ -1,19 +1,30 @@
-use std::{cell::RefCell, ptr};
+use std::{
+    cell::RefCell,
+    ptr,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, SyncSender},
+    },
+    thread::{self, JoinHandle},
+};
 
-use eframe::egui;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use regulus_rdp::{Operation, PasteModifiers, Scancode};
 use windows_sys::Win32::{
     Foundation::{HWND, LPARAM, LRESULT, WPARAM},
-    System::LibraryLoader::GetModuleHandleW,
+    Graphics::Gdi::InvalidateRect,
+    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
     UI::{
         Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_DELETE, VK_ESCAPE, VK_F4, VK_INSERT,
-            VK_LWIN, VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_RWIN, VK_SCROLL, VK_TAB,
+            GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
+            VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET,
+            VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, GetForegroundWindow, HC_ACTION, HHOOK, IsIconic, KBDLLHOOKSTRUCT,
-            LLKHF_EXTENDED, LLKHF_UP, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+            CallNextHookEx, GetForegroundWindow, GetMessageW, HC_ACTION, IsIconic, KBDLLHOOKSTRUCT,
+            LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_QUIT,
         },
     },
 };
@@ -34,15 +45,21 @@ thread_local! {
 
 #[derive(Default)]
 pub struct Keyboard {
-    hook: Option<HHOOK>,
+    worker: Option<Worker>,
     keys: Keys,
+}
+
+struct Worker {
+    id: u32,
+    thread: JoinHandle<()>,
+    pending: Receiver<Packet>,
+    overflow: Arc<AtomicBool>,
 }
 
 struct Capture {
     window: HWND,
-    ctx: egui::Context,
-    pending: Vec<Packet>,
-    overflow: bool,
+    pending: SyncSender<Packet>,
+    overflow: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -67,62 +84,88 @@ pub enum Input {
 }
 
 impl Keyboard {
-    pub fn enable(&mut self, window: HWND, ctx: &egui::Context) -> bool {
+    pub fn enable(&mut self, window: HWND) -> bool {
         if !is_foreground(window) {
             self.disable();
             return false;
         }
-        if self.hook.is_none() {
-            let hook = unsafe {
-                SetWindowsHookExW(
-                    WH_KEYBOARD_LL,
-                    Some(on_key),
-                    GetModuleHandleW(ptr::null()),
-                    0,
-                )
-            };
-            if hook.is_null() {
-                return false;
-            }
-            ACTIVE.with(|state| {
-                *state.borrow_mut() = Some(Capture {
-                    window,
-                    ctx: ctx.clone(),
-                    pending: Vec::with_capacity(QUEUE_LIMIT),
-                    overflow: false,
-                });
-            });
-            self.hook = Some(hook);
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|worker| !worker.thread.is_finished())
+        {
+            return true;
         }
-        true
+        self.disable();
+        self.worker = Worker::start(window);
+        self.worker.is_some()
     }
 
     pub fn disable(&mut self) {
-        if let Some(hook) = self.hook.take() {
-            let _ = ACTIVE.try_with(|state| *state.borrow_mut() = None);
-            unsafe { UnhookWindowsHookEx(hook) };
+        if let Some(worker) = self.worker.take() {
+            unsafe { PostThreadMessageW(worker.id, WM_QUIT, 0, 0) };
+            let _ = worker.thread.join();
             self.keys = Keys::default();
         }
     }
 
     pub fn take_input(&mut self) -> Vec<Input> {
-        let (packets, overflow) = ACTIVE.with(|state| {
-            let mut state = state.borrow_mut();
-            let Some(state) = state.as_mut() else {
-                return (Vec::new(), false);
-            };
-            let packets = if state.pending.is_empty() {
-                Vec::new()
-            } else {
-                std::mem::replace(&mut state.pending, Vec::with_capacity(QUEUE_LIMIT))
-            };
-            (packets, std::mem::take(&mut state.overflow))
-        });
-        if overflow {
+        let Some(worker) = &self.worker else {
+            return Vec::new();
+        };
+        let packets: Vec<_> = worker.pending.try_iter().take(QUEUE_LIMIT).collect();
+        let mut input = self.keys.input(&packets);
+        if worker.overflow.swap(false, Ordering::Relaxed) {
             self.keys = Keys::default();
-            return vec![Input::Reset];
+            input.push(Input::Reset);
         }
-        self.keys.input(&packets)
+        input
+    }
+}
+
+impl Worker {
+    fn start(window: HWND) -> Option<Self> {
+        let (ready, started) = mpsc::channel();
+        let (send, pending) = mpsc::sync_channel(QUEUE_LIMIT);
+        let overflow = Arc::new(AtomicBool::new(false));
+        let worker_overflow = overflow.clone();
+        let window = window as usize;
+        let thread = thread::Builder::new()
+            .name("rdp-keyboard".into())
+            .spawn(move || {
+                let mut message = MSG::default();
+                unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+                ACTIVE.with(|state| {
+                    *state.borrow_mut() = Some(Capture {
+                        window: window as HWND,
+                        pending: send,
+                        overflow: worker_overflow,
+                    });
+                });
+                let hook = unsafe {
+                    SetWindowsHookExW(
+                        WH_KEYBOARD_LL,
+                        Some(on_key),
+                        GetModuleHandleW(ptr::null()),
+                        0,
+                    )
+                };
+                if hook.is_null() {
+                    return;
+                }
+                if ready.send(unsafe { GetCurrentThreadId() }).is_ok() {
+                    while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {}
+                }
+                unsafe { UnhookWindowsHookEx(hook) };
+            })
+            .ok()?;
+        let id = started.recv().ok()?;
+        Some(Self {
+            id,
+            thread,
+            pending,
+            overflow,
+        })
     }
 }
 
@@ -147,37 +190,23 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     if code == HC_ACTION as i32 && lparam != 0 {
         let consumed = ACTIVE
             .try_with(|state| {
-                let Ok(mut state) = state.try_borrow_mut() else {
-                    return false;
-                };
-                let Some(state) = state.as_mut().filter(|state| is_foreground(state.window)) else {
+                let state = state.borrow();
+                let Some(state) = state.as_ref().filter(|state| is_foreground(state.window)) else {
                     return false;
                 };
                 let keyboard = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
-                let Ok(vk) = VIRTUAL_KEY::try_from(keyboard.vkCode) else {
+                let Some(packet) = Packet::from_hook(keyboard) else {
                     return false;
                 };
-                let pressed = keyboard.flags & LLKHF_UP == 0;
-                if pressed && is_local_shortcut(vk) {
+                if packet.pressed && is_local_shortcut(packet.vk) {
                     return false;
                 }
-                let Some(scan) =
-                    scancode(vk, keyboard.scanCode, keyboard.flags & LLKHF_EXTENDED != 0)
-                else {
-                    return false;
-                };
-                if state.pending.len() < QUEUE_LIMIT {
-                    state.pending.push(Packet {
-                        vk,
-                        scan,
-                        pressed,
-                        time: keyboard.time,
-                    });
-                } else {
-                    state.overflow = true;
+                let queued = state.pending.try_send(packet).is_ok();
+                if !queued {
+                    state.overflow.store(true, Ordering::Relaxed);
                 }
-                state.ctx.request_repaint();
-                matches!(vk, VK_LWIN | VK_RWIN)
+                unsafe { InvalidateRect(state.window, ptr::null(), 0) };
+                queued && !updates_local_state(packet.vk)
             })
             .unwrap_or(false);
         if consumed {
@@ -187,8 +216,37 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
     unsafe { CallNextHookEx(ptr::null_mut(), code, wparam, lparam) }
 }
 
+impl Packet {
+    fn from_hook(keyboard: &KBDLLHOOKSTRUCT) -> Option<Self> {
+        let vk = VIRTUAL_KEY::try_from(keyboard.vkCode).ok()?;
+        Some(Self {
+            vk,
+            scan: scancode(vk, keyboard.scanCode, keyboard.flags & LLKHF_EXTENDED != 0)?,
+            pressed: keyboard.flags & LLKHF_UP == 0,
+            time: keyboard.time,
+        })
+    }
+}
+
+fn updates_local_state(vk: VIRTUAL_KEY) -> bool {
+    matches!(
+        vk,
+        VK_CAPITAL
+            | VK_NUMLOCK
+            | VK_SCROLL
+            | VK_SHIFT
+            | VK_LSHIFT
+            | VK_RSHIFT
+            | VK_CONTROL
+            | VK_LCONTROL
+            | VK_RCONTROL
+            | VK_MENU
+            | VK_LMENU
+            | VK_RMENU
+    )
+}
+
 fn is_local_shortcut(vk: VIRTUAL_KEY) -> bool {
-    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VK_CONTROL, VK_LMENU, VK_SHIFT};
     let down = |key| (unsafe { GetAsyncKeyState(i32::from(key)) }) < 0;
     (matches!(vk, VK_TAB | VK_ESCAPE | VK_F4) && down(VK_LMENU))
         || (vk == VK_ESCAPE && down(VK_CONTROL) && down(VK_SHIFT))
@@ -277,6 +335,32 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows_sys::Win32::UI::WindowsAndMessaging::LLKHF_INJECTED;
+
+    #[test]
+    fn missing_window_does_not_activate_native_capture() {
+        let mut keyboard = Keyboard::default();
+        assert!(!keyboard.enable(ptr::null_mut()));
+        assert!(keyboard.take_input().is_empty());
+    }
+
+    #[test]
+    fn accepts_injected_extended_key_press_and_release() {
+        let mut keys = Keys::default();
+        let mut event = KBDLLHOOKSTRUCT {
+            vkCode: u32::from(b'\r'),
+            scanCode: 0x1c,
+            flags: LLKHF_INJECTED | LLKHF_EXTENDED,
+            ..Default::default()
+        };
+        let press = Packet::from_hook(&event).unwrap();
+        event.flags |= LLKHF_UP;
+        let release = Packet::from_hook(&event).unwrap();
+        assert!(matches!(keys.input(&[press, release]).as_slice(),
+            [Input::Key(Operation::KeyPressed(a)), Input::Key(Operation::KeyReleased(b))]
+            if a.as_u16() == 0xe01c && b.as_u16() == 0xe01c
+        ));
+    }
 
     #[test]
     fn windows_make_codes_preserve_the_extended_bit_and_keypad_codes() {

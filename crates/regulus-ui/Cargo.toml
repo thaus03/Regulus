@@ -51,7 +51,7 @@ rustix = { version = "1", features = ["fs", "process"] }
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"
 wgpu = { version = "27.0.1", default-features = false, features = ["dx12"] }
-windows-sys = { version = "0.61", features = ["Win32_System_LibraryLoader", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Graphics_Gdi", "Win32_System_LibraryLoader", "Win32_System_Threading", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging"] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { version = "1", features = ["rt", "time"] }
