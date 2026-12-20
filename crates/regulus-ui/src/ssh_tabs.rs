@@ -253,12 +253,18 @@ impl Tab {
         preferences: Preferences,
     ) {
         let online = matches!(self.status, Status::Connected);
-        self.show_tunnels(ui);
         self.show_input_warning(ui);
+        let min_terminal_height = self.terminal.height_for_rows(ui, preferences, 4);
+        let monitor_height = match &self.session.target {
+            SessionTarget::Ssh(settings) if settings.remote_monitor => {
+                Monitor::collapsed_height(ui)
+            }
+            _ => 0.0,
+        };
+        self.show_tunnels(ui, min_terminal_height + monitor_height);
         if let SessionTarget::Ssh(settings) = &self.session.target
             && settings.remote_monitor
         {
-            let min_terminal_height = self.terminal.height_for_rows(ui, preferences, 4);
             self.monitor.show(
                 ui,
                 &settings.connection.host,
@@ -391,11 +397,15 @@ impl Tab {
             .inner
     }
 
-    fn show_tunnels(&self, ui: &mut egui::Ui) {
+    fn show_tunnels(&self, ui: &mut egui::Ui, reserved_height: f32) {
         let SessionTarget::Ssh(settings) = &self.session.target else {
             return;
         };
         if settings.tunnels.is_empty() {
+            return;
+        }
+        let header_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        if ui.available_height() < reserved_height + header_height {
             return;
         }
         let failed = self
@@ -412,9 +422,14 @@ impl Tab {
             .id_salt("ssh-tunnels")
             .default_open(true)
             .show(ui, |ui| {
+                let height = ui.available_height() - reserved_height - ui.spacing().item_spacing.y;
+                if height < 1.0 {
+                    return;
+                }
                 egui::ScrollArea::vertical()
                     .id_salt("tunnel-status")
-                    .max_height(84.0)
+                    .max_height(height.min(84.0))
+                    .min_scrolled_height(0.0)
                     .show(ui, |ui| {
                         for (index, tunnel) in settings.tunnels.iter().enumerate() {
                             let port = tunnel.listen_port;
@@ -1062,6 +1077,72 @@ mod tests {
             },
         );
         grid
+    }
+
+    #[test]
+    fn short_ssh_workspace_preserves_four_rows_with_many_tunnels_and_monitoring() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        tabs.multi_exec = None;
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected;
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        settings.tunnels = (4000..4010)
+            .map(|listen_port| regulus_core::SshTunnel {
+                listen_port,
+                kind: SshTunnelKind::Dynamic,
+            })
+            .collect();
+        let preferences = Preferences {
+            terminal_size: 22,
+            ..Preferences::default()
+        };
+        let mut frame = |height, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(568.0, height),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, false, true, preferences);
+                    });
+                },
+            );
+            let host = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with("localhost") => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            });
+            (tab.terminal.size.rows, host)
+        };
+        let (_, host) = frame(330.0, vec![]);
+        let pos = host.unwrap();
+        frame(330.0, vec![egui::Event::PointerMoved(pos)]);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(330.0, vec![click(true)]);
+        frame(330.0, vec![click(false)]);
+        for height in [266.0, 238.0, 192.0] {
+            let (rows, _) = frame(height, vec![]);
+            assert!(
+                rows >= 4,
+                "workspace height {height}: only {rows} terminal rows"
+            );
+        }
     }
 
     #[test]

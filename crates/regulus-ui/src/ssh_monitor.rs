@@ -8,6 +8,7 @@ use regulus_ssh::monitor::{Mount, Sample, User};
 
 const HISTORY: Duration = Duration::from_secs(300);
 const UNKNOWN: &str = "—";
+const HOST_BUTTON_HEIGHT: f32 = 22.0;
 
 #[derive(Default)]
 pub struct Monitor {
@@ -47,6 +48,23 @@ impl Monitor {
         }
     }
 
+    fn frame(ui: &Ui) -> egui::Frame {
+        egui::Frame::new()
+            .fill(ui.visuals().widgets.noninteractive.bg_fill)
+            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
+            .inner_margin(7)
+            .outer_margin(egui::Margin {
+                top: 6,
+                ..Default::default()
+            })
+            .corner_radius(8)
+    }
+
+    pub fn collapsed_height(ui: &Ui) -> f32 {
+        ui.spacing().interact_size.y.max(HOST_BUTTON_HEIGHT)
+            + Self::frame(ui).total_margin().sum().y
+    }
+
     pub fn show(
         &mut self,
         ui: &mut Ui,
@@ -56,19 +74,11 @@ impl Monitor {
         min_terminal_height: f32,
     ) {
         let id = ui.make_persistent_id("ssh-monitor");
-        let frame = egui::Frame::new()
-            .fill(ui.visuals().widgets.noninteractive.bg_fill)
-            .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
-            .inner_margin(7)
-            .outer_margin(egui::Margin {
-                top: 6,
-                ..Default::default()
-            })
-            .corner_radius(8);
-        let host_button_height = 22.0;
-        let header_height = ui.spacing().interact_size.y.max(host_button_height);
-        let collapsed_height = header_height + frame.total_margin().sum().y;
+        let collapsed_height = Self::collapsed_height(ui);
         let height = ui.available_height();
+        if height < min_terminal_height + collapsed_height {
+            return;
+        }
         let max_details = (height - collapsed_height - min_terminal_height)
             .clamp(0.0, (height * 0.48).clamp(0.0, 234.0));
         let details_overhead = 12.0;
@@ -79,8 +89,11 @@ impl Monitor {
         } else {
             0.0
         };
+        let frame = Self::frame(ui);
+        let panel_height =
+            collapsed_height + details - frame.outer_margin.sum().y - 2.0 * frame.stroke.width;
         egui::TopBottomPanel::bottom(id)
-            .exact_height(collapsed_height + details)
+            .exact_height(panel_height)
             .frame(frame)
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -91,7 +104,7 @@ impl Monitor {
                         .min_size(vec2(width, 0.0));
                     if ui
                         .add_enabled_ui(enabled, |ui| {
-                            ui.add_sized([width, host_button_height], button)
+                            ui.add_sized([width, HOST_BUTTON_HEIGHT], button)
                         })
                         .inner
                         .on_hover_text(host)
