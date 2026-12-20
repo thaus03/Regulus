@@ -12,7 +12,7 @@ use std::{
 
 use regulus_core::{ConnectionSettings, SshAuth, SshSettings};
 use regulus_ssh::files::{Command as FileCommand, Error as FileError, Protocol, Response};
-use regulus_ssh::{Connection, Event, KnownHosts, Size, SshClient, SshError, Trust};
+use regulus_ssh::{Connection, Endpoint, Event, KnownHosts, Size, SshClient, SshError, Trust};
 use zeroize::Zeroizing;
 
 const PASSPHRASE: &str = "regulus-integration-test-key";
@@ -46,18 +46,34 @@ fn username() -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
+fn start_server(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, u16) {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
+    let forwarding = next_hop.map_or_else(
+        || vec!["-o".to_owned(), "DisableForwarding=yes".into()],
+        |port| {
+            vec![
+                "-o".into(),
+                "AllowTcpForwarding=local".into(),
+                "-o".into(),
+                format!("PermitOpen=127.0.0.1:{port}"),
+            ]
+        },
+    );
     let mut server = Sshd(
         Command::new("sudo")
             .args(["-n", "--", "/usr/bin/timeout", "45s", "/usr/sbin/sshd"])
             .args(["-D", "-e", "-f", "/dev/null", "-p", &port.to_string()])
             .arg("-h")
             .arg(dir.join("host"))
-            .arg("-h")
-            .arg(dir.join("host_rsa"))
+            .args(
+                dir.join("host_rsa")
+                    .is_file()
+                    .then(|| ["-h".into(), dir.join("host_rsa").into_os_string()])
+                    .into_iter()
+                    .flatten(),
+            )
             .arg("-o")
             .arg("ListenAddress=127.0.0.1")
             .arg("-o")
@@ -81,12 +97,13 @@ fn start_server(dir: &Path, username: &str) -> (Sshd, u16) {
                 "-o",
                 "PermitRootLogin=no",
                 "-o",
-                "DisableForwarding=yes",
+                "AllowAgentForwarding=no",
                 "-o",
                 "LogLevel=VERBOSE",
                 "-o",
                 "Subsystem=sftp internal-sftp",
             ])
+            .args(forwarding)
             .stdin(Stdio::null())
             .spawn()
             .unwrap(),
@@ -344,7 +361,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
-    let (_server, port) = start_server(root, &user);
+    let (_server, port) = start_server(root, &user, None);
     let client = SshClient::new().unwrap();
     let paths = KnownHosts {
         openssh: None,
@@ -361,6 +378,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         },
         keepalive_seconds: 30,
         remote_monitor: true,
+        jump_hosts: Vec::new(),
     };
     let connect = || {
         client.connect(
@@ -386,7 +404,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         _ => panic!("expected unknown host verification"),
     }
     match next(&mut connection) {
-        Event::Passphrase(reply) => {
+        Event::Passphrase { reply, .. } => {
             assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok())
         }
         _ => panic!("expected encrypted key prompt"),
@@ -403,17 +421,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         !paths.regulus.exists(),
         "accept once must not persist the key"
     );
-    loop {
-        match next(&mut connection) {
-            Event::Monitor(Some(sample)) => {
-                assert!(sample.uptime.is_some());
-                assert!(sample.memory.is_some());
-                break;
-            }
-            Event::Output(_) => {}
-            _ => panic!("expected Linux metrics while the shell is open"),
-        }
-    }
+    wait_for_monitor(&mut connection);
     assert!(connection.input(b"printf '\\nregulus-%s\\n' sshd\r".to_vec()));
     wait_for_line(&mut connection, "regulus-sshd");
     connection.resize(Size {
@@ -432,17 +440,17 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Always).is_ok()),
         _ => panic!("accept once must not trust a new connection"),
     }
-    assert!(matches!(next(&mut reconnect), Event::Passphrase(_)));
+    assert!(matches!(next(&mut reconnect), Event::Passphrase { .. }));
     assert!(paths.regulus.is_file());
     drop(reconnect);
     let mut trusted = connect();
-    assert!(matches!(next(&mut trusted), Event::Passphrase(_)));
+    assert!(matches!(next(&mut trusted), Event::Passphrase { .. }));
     drop(trusted);
 
     let rsa_key = fs::read_to_string(root.join("host_rsa.pub")).unwrap();
     fs::write(&paths.regulus, format!("[127.0.0.1]:{port} {rsa_key}")).unwrap();
     assert!(
-        matches!(next(&mut connect()), Event::Passphrase(_)),
+        matches!(next(&mut connect()), Event::Passphrase { .. }),
         "a pinned RSA key must win over unpinned Ed25519"
     );
 
@@ -452,4 +460,167 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         next(&mut connect()),
         Event::Closed(Err(SshError::HostChanged(_)))
     ));
+}
+
+fn wait_for_monitor(connection: &mut Connection) {
+    loop {
+        match next(connection) {
+            Event::Monitor(Some(sample)) => {
+                assert!(sample.uptime.is_some());
+                assert!(sample.memory.is_some());
+                break;
+            }
+            Event::Output(_) => {}
+            _ => panic!("expected Linux metrics while the shell is open"),
+        }
+    }
+}
+
+fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, Endpoint) {
+    make_key(&dir.join("host"), "");
+    make_key(&dir.join("user"), PASSPHRASE);
+    let (server, port) = start_server(dir, username, next_hop);
+    let endpoint = Endpoint {
+        settings: SshSettings {
+            connection: ConnectionSettings {
+                host: "127.0.0.1".into(),
+                port,
+                username: Some(username.into()),
+            },
+            auth: SshAuth::Key {
+                key_path: dir.join("user"),
+            },
+            keepalive_seconds: 30,
+            jump_hosts: Vec::new(),
+            remote_monitor: false,
+        },
+        password: None,
+    };
+    (server, endpoint)
+}
+
+fn accept_jump(connection: &mut Connection, port: u16) {
+    let expected = format!("[127.0.0.1]:{port}");
+    match next(connection) {
+        Event::VerifyHost { host, reply, .. } => {
+            assert_eq!(host, expected);
+            assert!(reply.send(Trust::Always).is_ok());
+        }
+        Event::Closed(result) => {
+            panic!("connection closed before verifying {expected}: {result:?}")
+        }
+        _ => panic!("expected verification for {expected}"),
+    }
+    match next(connection) {
+        Event::Passphrase { host, reply } => {
+            assert_eq!(host, expected);
+            assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok());
+        }
+        Event::Closed(result) => {
+            panic!("connection closed before authenticating {expected}: {result:?}")
+        }
+        _ => panic!("expected passphrase for {expected}"),
+    }
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_connects_through_two_jump_hosts() {
+    let username = username();
+    let (first, middle, target, client_dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (_target, mut destination) = jump_fixture(target.path(), &username, None);
+    destination.settings.remote_monitor = true;
+    let target_port = destination.settings.connection.port;
+    let (_middle, second) = jump_fixture(middle.path(), &username, Some(target_port));
+    let middle_port = second.settings.connection.port;
+    let (_first, first) = jump_fixture(first.path(), &username, Some(middle_port));
+    let first_port = first.settings.connection.port;
+    let paths = KnownHosts {
+        openssh: None,
+        regulus: client_dir.path().join("known_hosts"),
+    };
+    let client = SshClient::new().unwrap();
+    let mut connection = client.connect_via(
+        destination,
+        vec![first, second],
+        paths.clone(),
+        Size::default(),
+        || {},
+    );
+    for port in [first_port, middle_port, target_port] {
+        accept_jump(&mut connection, port);
+    }
+    loop {
+        match next(&mut connection) {
+            Event::Connected => break,
+            Event::Output(_) => {}
+            Event::Closed(result) => panic!("failed opening shell: {result:?}"),
+            _ => panic!("unexpected event before shell opened"),
+        }
+    }
+    wait_for_monitor(&mut connection);
+    assert!(matches!(
+        file_result(
+            connection
+                .files
+                .request(FileCommand::List(".".into()))
+                .unwrap()
+        ),
+        Ok(Response::Directory(_))
+    ));
+    assert!(connection.input(b"printf '\\nregulus-%s\\n' jump-chain\r".to_vec()));
+    wait_for_line(&mut connection, "regulus-jump-chain");
+    assert_eq!(
+        fs::read_to_string(paths.regulus).unwrap().lines().count(),
+        3
+    );
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_rejects_changed_key_on_intermediate_jump() {
+    let username = username();
+    let (first, middle, target, client_dir) = (
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+        tempfile::tempdir().unwrap(),
+    );
+    let (_target, destination) = jump_fixture(target.path(), &username, None);
+    let (_middle, second) = jump_fixture(
+        middle.path(),
+        &username,
+        Some(destination.settings.connection.port),
+    );
+    let middle_port = second.settings.connection.port;
+    let (_first, first_hop) = jump_fixture(first.path(), &username, Some(middle_port));
+    let first_port = first_hop.settings.connection.port;
+    let paths = KnownHosts {
+        openssh: None,
+        regulus: client_dir.path().join("known_hosts"),
+    };
+    let wrong_key = fs::read_to_string(first.path().join("host.pub")).unwrap();
+    let token = format!("[127.0.0.1]:{middle_port}");
+    fs::write(&paths.regulus, format!("{token} {wrong_key}")).unwrap();
+    let client = SshClient::new().unwrap();
+    let mut connection = client.connect_via(
+        destination,
+        vec![first_hop, second],
+        paths,
+        Size::default(),
+        || {},
+    );
+    accept_jump(&mut connection, first_port);
+    match next(&mut connection) {
+        Event::Closed(Err(SshError::Jump { source, .. })) => {
+            assert!(matches!(*source, SshError::HostChanged(host) if host == token));
+        }
+        Event::Closed(result) => panic!("expected intermediate host key rejection, got {result:?}"),
+        _ => panic!("intermediate key mismatch must stop before authentication"),
+    }
 }

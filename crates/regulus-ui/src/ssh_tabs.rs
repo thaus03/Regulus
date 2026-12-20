@@ -5,8 +5,8 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Entry, Session, SessionTarget, SshAuth, Uuid};
-use regulus_ssh::{Connection, Event, KnownHosts, SshClient, Trust};
+use regulus_core::{Entry, Session, SessionTarget, SshAuth, Uuid, resolve_jump_hosts};
+use regulus_ssh::{Connection, Endpoint, Event, KnownHosts, SshClient, Trust};
 use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
@@ -57,6 +57,7 @@ enum Prompt {
         reply: oneshot::Sender<Trust>,
     },
     Passphrase {
+        host: String,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
         secret: Zeroizing<String>,
     },
@@ -110,8 +111,9 @@ impl Tab {
                         reply,
                     });
                 }
-                Ok(Event::Passphrase(reply)) => {
+                Ok(Event::Passphrase { host, reply }) => {
                     self.prompt = Some(Prompt::Passphrase {
+                        host,
                         reply,
                         secret: Zeroizing::default(),
                     });
@@ -146,28 +148,18 @@ impl Tab {
         &mut self,
         ctx: &egui::Context,
         client: &SshClient,
+        entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
     ) -> Result<(), String> {
-        let SessionTarget::Ssh(settings) = &self.session.target else {
-            return Err("A sessão não usa SSH.".into());
-        };
-        let password = if matches!(settings.auth, SshAuth::Password) {
-            let id = self
-                .session
-                .credential_id
-                .ok_or("Salve uma senha no cofre para esta sessão.")?;
-            let vault = vault
-                .filter(|vault| vault.is_unlocked())
-                .ok_or("Desbloqueie o cofre para usar a senha da sessão.")?;
-            let password = vault
-                .get_password(id)
-                .map_err(|error| error.to_string())?
-                .ok_or("A senha da sessão não foi encontrada no cofre.")?;
-            Some(Zeroizing::new(password.to_owned()))
-        } else {
-            None
-        };
+        let jumps = resolve_jump_hosts(entries, &self.session)
+            .map_err(|error| error.to_string())?
+            .into_iter()
+            .map(|hop| {
+                endpoint(hop, vault).map_err(|error| format!("Salto SSH «{}»: {error}", hop.name))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let destination = endpoint(&self.session, vault)?;
         let known_hosts = KnownHosts {
             openssh: env::home_dir().map(|path| path.join(".ssh").join("known_hosts")),
             regulus: dir.join("known_hosts"),
@@ -180,8 +172,8 @@ impl Tab {
         self.prompt = None;
         self.connection =
             Some(
-                client.connect(settings.clone(), password, known_hosts, size, move || {
-                    ctx.request_repaint()
+                client.connect_via(destination, jumps, known_hosts, size, move || {
+                    ctx.request_repaint();
                 }),
             );
         self.status = Status::Connecting;
@@ -261,11 +253,37 @@ impl Tab {
     }
 }
 
+fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, String> {
+    let SessionTarget::Ssh(settings) = &session.target else {
+        return Err("A sessão não usa SSH.".into());
+    };
+    let password = if matches!(settings.auth, SshAuth::Password) {
+        let id = session
+            .credential_id
+            .ok_or("Salve uma senha no cofre para esta sessão.")?;
+        let vault = vault
+            .filter(|vault| vault.is_unlocked())
+            .ok_or("Desbloqueie o cofre para usar a senha da sessão.")?;
+        let password = vault
+            .get_password(id)
+            .map_err(|error| error.to_string())?
+            .ok_or("A senha da sessão não foi encontrada no cofre.")?;
+        Some(Zeroizing::new(password.to_owned()))
+    } else {
+        None
+    };
+    Ok(Endpoint {
+        settings: settings.clone(),
+        password,
+    })
+}
+
 impl SshTabs {
     fn start_tab(
         &mut self,
         ctx: &egui::Context,
         id: Uuid,
+        entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
     ) -> bool {
@@ -276,7 +294,7 @@ impl SshTabs {
             if self.client.is_none() {
                 self.client = Some(SshClient::new().map_err(|error| error.to_string())?);
             }
-            tab.start(ctx, self.client.as_ref().unwrap(), vault, dir)
+            tab.start(ctx, self.client.as_ref().unwrap(), entries, vault, dir)
         })();
         self.focus = true;
         match result {
@@ -296,6 +314,7 @@ impl SshTabs {
         &mut self,
         ctx: &egui::Context,
         session: Session,
+        entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
     ) {
@@ -314,7 +333,7 @@ impl SshTabs {
             reconnect_error: None,
         });
         self.active = Some(id);
-        self.start_tab(ctx, id, vault, dir);
+        self.start_tab(ctx, id, entries, vault, dir);
     }
 
     pub fn poll(&mut self, ctx: &egui::Context, preferences: Preferences) {
@@ -408,7 +427,7 @@ impl SshTabs {
                 TabAction::Duplicate => {
                     if let Some(dir) = dir {
                         let session = tab.session.clone();
-                        self.open(ui.ctx(), session, vault, dir);
+                        self.open(ui.ctx(), session, entries, vault, dir);
                         selected = true;
                     }
                 }
@@ -417,7 +436,7 @@ impl SshTabs {
                         let previous = tab.session.clone();
                         match tab.refresh_session(entries) {
                             Ok(()) => {
-                                if !self.start_tab(ui.ctx(), id, vault, dir)
+                                if !self.start_tab(ui.ctx(), id, entries, vault, dir)
                                     && let Some(tab) = self
                                         .tabs
                                         .iter_mut()
@@ -514,9 +533,9 @@ impl SshTabs {
                     });
                     decision
                 }
-                Prompt::Passphrase { secret, .. } => {
+                Prompt::Passphrase { host, secret, .. } => {
                     ui.heading("Frase secreta da chave SSH");
-                    ui.label(&tab.session.name);
+                    ui.label(format!("Sessão: {} • {host}", tab.session.name));
                     password_field(ui, secret, "Não será gravada");
                     let mut decision = None;
                     ui.horizontal(|ui| {
@@ -539,7 +558,7 @@ impl SshTabs {
                 Prompt::Host { reply, .. } => {
                     let _ = reply.send(decision);
                 }
-                Prompt::Passphrase { reply, secret } => {
+                Prompt::Passphrase { reply, secret, .. } => {
                     let _ = reply.send((!matches!(decision, Trust::Reject)).then_some(secret));
                 }
             }
@@ -573,9 +592,10 @@ mod tests {
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
                 remote_monitor: false,
+                jump_hosts: Vec::new(),
             }),
         };
-        tabs.open(&ctx, session.clone(), None, dir.path());
+        tabs.open(&ctx, session.clone(), &[], None, dir.path());
         tabs.tabs[0].status = Status::Connected;
         let SessionTarget::Ssh(settings) = &mut session.target else {
             unreachable!()
@@ -584,7 +604,7 @@ mod tests {
         tabs.tabs[0].session = session;
         let vault = Vault::new(dir.path().join("vault.bin"));
         assert!(!vault.is_unlocked());
-        tabs.start_tab(&ctx, tabs.active().unwrap(), Some(&vault), dir.path());
+        tabs.start_tab(&ctx, tabs.active().unwrap(), &[], Some(&vault), dir.path());
         assert!(tabs.tabs[0].connection.is_some());
         assert!(matches!(tabs.tabs[0].status, Status::Connected));
         assert!(
@@ -614,6 +634,7 @@ mod tests {
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
                 remote_monitor: false,
+                jump_hosts: Vec::new(),
             }),
         };
         let mut tab = Tab {
@@ -629,7 +650,7 @@ mod tests {
             input_busy: None,
             reconnect_error: None,
         };
-        tab.start(&ui, &client, None, dir.path()).unwrap();
+        tab.start(&ui, &client, &[], None, dir.path()).unwrap();
         tab.status = Status::Connected;
         tab.files = FilePanel::with_pending_overwrite();
         assert!(tab.files.has_dialog());
@@ -637,7 +658,7 @@ mod tests {
             settings.connection.host = "127.0.0.2".into();
         }
         tab.refresh_session(&[Entry::Session(saved)]).unwrap();
-        tab.start(&ui, &client, None, dir.path()).unwrap();
+        tab.start(&ui, &client, &[], None, dir.path()).unwrap();
         assert!(!tab.files.has_dialog());
         assert!(tab.files.open);
     }
@@ -662,6 +683,7 @@ mod tests {
                         auth: SshAuth::Password,
                         keepalive_seconds: 30,
                         remote_monitor: false,
+                        jump_hosts: Vec::new(),
                     }),
                 },
                 alias: None,
@@ -775,6 +797,7 @@ mod tests {
                 auth: SshAuth::Password,
                 keepalive_seconds: 30,
                 remote_monitor: false,
+                jump_hosts: Vec::new(),
             }),
         };
         let mut tab = Tab {
