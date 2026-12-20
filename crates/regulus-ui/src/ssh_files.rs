@@ -17,6 +17,7 @@ pub struct FilePanel {
     directory: Option<Directory>,
     address: String,
     editing_address: bool,
+    address_field: Option<egui::Id>,
     selected_file: Option<String>,
     loaded: bool,
     pending: Option<Request>,
@@ -34,6 +35,7 @@ impl Default for FilePanel {
             directory: None,
             address: ".".into(),
             editing_address: false,
+            address_field: None,
             selected_file: None,
             loaded: false,
             pending: None,
@@ -285,6 +287,7 @@ impl FilePanel {
         enabled: bool,
         confirm_overwrite: bool,
     ) {
+        self.address_field = None;
         self.confirm_overwrite = confirm_overwrite;
         let id = ui.make_persistent_id("ssh-files");
         if enabled && self.show_overwrite(ui.ctx(), id) {
@@ -466,6 +469,9 @@ impl FilePanel {
                         .desired_width((width - 8.0).max(0.0))
                         .min_size(egui::vec2(0.0, 26.0)),
                 );
+                if available {
+                    self.address_field = Some(field.id);
+                }
                 if field.lost_focus() {
                     self.editing_address = false;
                     if ui.input(|input| input.key_pressed(egui::Key::Enter)) {
@@ -617,6 +623,11 @@ impl FilePanel {
             ui.data_mut(|data| data.insert_temp(queue_height_id, height));
             ui.ctx().request_repaint();
         }
+    }
+
+    pub fn path_has_focus(&self, ctx: &egui::Context) -> bool {
+        self.address_field
+            .is_some_and(|id| ctx.memory(|memory| memory.has_focus(id)))
     }
 
     fn show_queue(&mut self, ui: &mut egui::Ui) {
@@ -1241,6 +1252,60 @@ mod tests {
             || {},
         );
         (client, connection)
+    }
+
+    #[test]
+    fn editing_the_sftp_path_keeps_keyboard_zoom_in_the_terminal() {
+        let (_client, connection) = test_connection();
+        let mut panel = FilePanel {
+            editing_address: true,
+            ..FilePanel::default()
+        };
+        let mut terminal = crate::terminal::Terminal::default();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        };
+        let mut draw = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 600.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel.show(ui, Some(&connection.files), true, true);
+                        terminal.show(
+                            ui,
+                            false,
+                            true,
+                            true,
+                            panel.path_has_focus(ui.ctx()),
+                            crate::preferences::Preferences::default(),
+                        );
+                    });
+                },
+            );
+            terminal.size.cols
+        };
+        draw(vec![]);
+        let before = draw(vec![]);
+        let zoomed = draw(vec![key(egui::Key::Equals)]);
+        draw(vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.0, "zoom leaked out of the SSH tab");
+        assert!(zoomed < before);
+        assert_eq!(draw(vec![key(egui::Key::Minus)]), before);
+        draw(vec![egui::Event::Text("teste".into())]);
+        assert!(panel.address.contains("teste"));
     }
 
     #[test]

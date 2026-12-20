@@ -463,7 +463,7 @@ mod tests {
                         } else {
                             assert_eq!(used, collapsed_height);
                         }
-                        terminal.show(ui, false, false, preferences);
+                        terminal.show(ui, false, false, false, false, preferences);
                         assert!(terminal.size.rows >= 4, "only {} rows", terminal.size.rows);
                     });
                 },
