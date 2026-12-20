@@ -45,11 +45,26 @@ impl EventListener for Listener {
 pub struct Terminal {
     pub size: Size,
     pub has_focus: bool,
+    pub focus_id: Option<egui::Id>,
     zoom_size: Option<f32>,
     term: Term<Listener>,
     parser: Processor,
     replies: mpsc::Receiver<Event>,
     window_size: WindowSize,
+}
+
+pub enum TerminalInput {
+    Bytes(Vec<u8>),
+    Key(Key, Modifiers),
+    Paste(String),
+}
+
+enum ZoomInput {
+    ActiveTab {
+        allowed: bool,
+        sftp_path_focused: bool,
+    },
+    FocusedTerminal,
 }
 
 impl Default for Terminal {
@@ -59,6 +74,7 @@ impl Default for Terminal {
         Self {
             size,
             has_focus: false,
+            focus_id: None,
             zoom_size: None,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
@@ -105,18 +121,69 @@ impl Terminal {
         sftp_path_focused: bool,
         preferences: Preferences,
     ) -> Vec<Vec<u8>> {
-        let enabled = online && allow_input;
+        let input = self.show_with_zoom(
+            ui,
+            focus,
+            online && allow_input,
+            preferences,
+            ZoomInput::ActiveTab {
+                allowed: allow_input,
+                sftp_path_focused,
+            },
+        );
+        self.encode_input(&input).collect()
+    }
+
+    pub fn encode_input<'a>(
+        &'a self,
+        inputs: &'a [TerminalInput],
+    ) -> impl Iterator<Item = Vec<u8>> + 'a {
+        let mode = *self.term.mode();
+        inputs.iter().filter_map(move |input| match input {
+            TerminalInput::Bytes(data) => Some(data.clone()),
+            TerminalInput::Key(key, modifiers) => key_bytes(*key, *modifiers, mode),
+            TerminalInput::Paste(text) => Some(paste_bytes(text, mode)),
+        })
+    }
+
+    pub fn show_input(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        enabled: bool,
+        preferences: Preferences,
+    ) -> Vec<TerminalInput> {
+        self.show_with_zoom(ui, focus, enabled, preferences, ZoomInput::FocusedTerminal)
+    }
+
+    fn show_with_zoom(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        enabled: bool,
+        preferences: Preferences,
+        zoom: ZoomInput,
+    ) -> Vec<TerminalInput> {
         let (outer, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        self.focus_id = Some(response.id);
         if focus || response.clicked() || response.drag_started() {
             response.request_focus();
         }
         let default_size = f32::from(preferences.terminal_size);
-        if allow_input {
-            let editing_text = ui
-                .memory(|memory| memory.focused())
-                .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-            let keyboard_zoom = sftp_path_focused || !editing_text;
+        let (zoom_allowed, keyboard_zoom) = match zoom {
+            ZoomInput::ActiveTab {
+                allowed,
+                sftp_path_focused,
+            } => {
+                let editing_text = ui
+                    .memory(|memory| memory.focused())
+                    .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+                (allowed, allowed && (sftp_path_focused || !editing_text))
+            }
+            ZoomInput::FocusedTerminal => (enabled, enabled && response.has_focus()),
+        };
+        if zoom_allowed && (keyboard_zoom || response.hovered()) {
             ui.input_mut(|input| {
                 input.events.retain(|event| {
                     let change = match event {
@@ -126,7 +193,7 @@ impl Terminal {
                             modifiers,
                             ..
                         } if keyboard_zoom && zoom_modifier(*modifiers) => match key {
-                            Key::Equals | Key::Plus => 1.0,
+                            Key::Plus | Key::Equals => 1.0,
                             Key::Minus => -1.0,
                             Key::Num0 => {
                                 self.zoom_size = None;
@@ -150,7 +217,7 @@ impl Terminal {
                     self.zoom_size =
                         Some((self.zoom_size.unwrap_or(default_size) + change).clamp(8.0, 32.0));
                     false
-                });
+                })
             });
         }
         let size = self.zoom_size.unwrap_or(default_size);
@@ -183,7 +250,13 @@ impl Terminal {
         }
         self.size = size;
         if response.hovered() {
-            let scroll = ui.input(|input| input.smooth_scroll_delta.y);
+            let scroll = ui.input_mut(|input| {
+                let scroll = input.smooth_scroll_delta.y;
+                if scroll.abs() >= 1.0 {
+                    input.smooth_scroll_delta.y = 0.0;
+                }
+                scroll
+            });
             if scroll.abs() >= 1.0 {
                 self.term.scroll_display(Scroll::Delta(
                     (scroll / cell.y).round().abs().max(1.0) as i32 * scroll.signum() as i32,
@@ -264,7 +337,7 @@ impl Terminal {
             if let Ok(text) =
                 arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text())
             {
-                output.push(paste_bytes(&text, *self.term.mode()));
+                output.push(TerminalInput::Paste(text));
             }
         }
         self.has_focus = response.has_focus();
@@ -311,17 +384,17 @@ impl Terminal {
                         if let Some(text) = self.term.selection_to_string() {
                             ui.ctx().copy_text(text);
                         } else if enabled {
-                            output.push(vec![3]);
+                            output.push(TerminalInput::Bytes(vec![3]));
                         }
                     }
                     egui::Event::Paste(text) if enabled => {
-                        output.push(paste_bytes(&text, *self.term.mode()));
+                        output.push(TerminalInput::Paste(text));
                     }
-                    egui::Event::Cut if enabled => output.push(vec![24]),
+                    egui::Event::Cut if enabled => output.push(TerminalInput::Bytes(vec![24])),
                     egui::Event::Text(text) | egui::Event::Ime(egui::ImeEvent::Commit(text))
                         if enabled && !text.is_empty() =>
                     {
-                        output.push(text.into_bytes())
+                        output.push(TerminalInput::Bytes(text.into_bytes()))
                     }
                     egui::Event::Key {
                         key,
@@ -332,9 +405,7 @@ impl Terminal {
                         if has_copy && key == Key::C && modifiers.command {
                             continue;
                         }
-                        if let Some(data) = key_bytes(key, modifiers, *self.term.mode()) {
-                            output.push(data);
-                        }
+                        output.push(TerminalInput::Key(key, modifiers));
                     }
                     _ => {}
                 }
@@ -633,6 +704,121 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn terminal_scroll_consumes_the_grid_scroll_delta() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let mut frame = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        terminal.show_input(
+                            ui,
+                            false,
+                            true,
+                            Preferences {
+                                terminal_custom_font: false,
+                                ..Preferences::default()
+                            },
+                        );
+                    });
+                },
+            );
+        };
+        let pointer = egui::Event::PointerMoved(egui::pos2(60.0, 60.0));
+        frame(vec![pointer.clone()]);
+        frame(vec![
+            pointer,
+            egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Line,
+                delta: egui::vec2(0.0, -4.0),
+                modifiers: Modifiers::NONE,
+            },
+        ]);
+        assert_eq!(ctx.input(|input| input.smooth_scroll_delta.y), 0.0);
+    }
+
+    #[test]
+    fn multi_exec_zoom_resizes_only_the_focused_terminal() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let mut terminals = [Terminal::default(), Terminal::default()];
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        let mut draw = |events, focus| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.horizontal(|ui| {
+                            for (index, terminal) in terminals.iter_mut().enumerate() {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(350.0, 230.0),
+                                    egui::Layout::top_down(egui::Align::Min),
+                                    |ui| {
+                                        let input = terminal.show_input(
+                                            ui,
+                                            focus == Some(index),
+                                            true,
+                                            preferences,
+                                        );
+                                        assert!(input.is_empty());
+                                    },
+                                );
+                            }
+                        });
+                    });
+                },
+            );
+            terminals.each_ref().map(|terminal| terminal.size.cols)
+        };
+        let before = draw(vec![], Some(1));
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+        };
+        let zoomed = draw(vec![key(Key::Equals)], None);
+        assert_eq!(zoomed[0], before[0]);
+        assert!(zoomed[1] < before[1]);
+        assert_eq!(draw(vec![key(Key::Num0)], None), before);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn multi_exec_encodes_input_for_each_pty_without_broadcasting_its_replies() {
+        let plain = Terminal::default();
+        let mut app = Terminal::default();
+        let scheme = Preferences::default().terminal_colors;
+        assert_eq!(
+            app.advance(b"\x1b[?1h\x1b[?2004h\x1b[5n", scheme),
+            [b"\x1b[0n"]
+        );
+        let input = [
+            TerminalInput::Bytes("á".as_bytes().to_vec()),
+            TerminalInput::Key(Key::ArrowUp, Modifiers::NONE),
+            TerminalInput::Paste("one\ntwo".into()),
+        ];
+        let plain: Vec<_> = plain.encode_input(&input).collect();
+        let app: Vec<_> = app.encode_input(&input).collect();
+        assert_eq!(plain, ["á".as_bytes(), b"\x1b[A", b"one\rtwo"]);
+        assert_eq!(
+            app,
+            ["á".as_bytes(), b"\x1bOA", b"\x1b[200~one\ntwo\x1b[201~"]
+        );
+    }
 
     #[test]
     fn light_terminal_changes_defaults_not_remote_colors() {
