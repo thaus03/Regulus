@@ -60,8 +60,11 @@ impl Monitor {
                 ..Default::default()
             })
             .corner_radius(8);
+        let host_button_height = 22.0;
+        let header_height = ui.spacing().interact_size.y.max(host_button_height);
+        let collapsed_height = header_height + frame.total_margin().sum().y;
         egui::TopBottomPanel::bottom(id)
-            .exact_height(40.0 + details)
+            .exact_height(collapsed_height + details)
             .frame(frame)
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -71,7 +74,9 @@ impl Monitor {
                         .truncate()
                         .min_size(vec2(width, 0.0));
                     if ui
-                        .add_enabled_ui(enabled, |ui| ui.add_sized([width, 22.0], button))
+                        .add_enabled_ui(enabled, |ui| {
+                            ui.add_sized([width, host_button_height], button)
+                        })
                         .inner
                         .on_hover_text(host)
                         .clicked()
@@ -334,6 +339,68 @@ fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn collapsed_monitor_keeps_the_host_and_metrics_inside_the_clip() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let mut monitor = Monitor::default();
+        monitor.record(Some(Sample {
+            cpu_percent: Some(46.0),
+            memory: None,
+            network: None,
+            uptime: None,
+            load: None,
+            mounts: Vec::new(),
+            users: None,
+        }));
+        for (time, expanded) in [
+            (0.0, false),
+            (0.01, true),
+            (1.0, true),
+            (1.01, false),
+            (2.0, false),
+        ] {
+            monitor.expanded = expanded;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(1200.0, 760.0))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        monitor.show(ui, "linux.example", true, true);
+                        egui::SidePanel::right("sftp").show_inside(ui, |ui| {
+                            ui.label("SFTP");
+                        });
+                        ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+                    });
+                },
+            );
+            if time == 0.0 || time == 2.0 {
+                for label in ["linux.example", "CPU 46%"] {
+                    let (bounds, clip) = output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| {
+                            let egui::Shape::Text(text) = &shape.shape else {
+                                return None;
+                            };
+                            text.galley
+                                .text()
+                                .ends_with(label)
+                                .then(|| (text.visual_bounding_rect(), shape.clip_rect))
+                        })
+                        .unwrap_or_else(|| panic!("missing footer label: {label}"));
+                    assert!(
+                        clip.contains_rect(bounds),
+                        "{label}: bounds {bounds:?}, clip {clip:?}"
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn expanded_monitor_animates_and_preserves_room_for_the_terminal() {
