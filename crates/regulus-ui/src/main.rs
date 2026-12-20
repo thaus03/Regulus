@@ -10,6 +10,8 @@ mod instance;
 mod preferences;
 mod rdp_input;
 mod rdp_layout;
+#[cfg(windows)]
+mod rdp_native_keyboard;
 mod rdp_tabs;
 mod secret_input;
 mod sessions;
