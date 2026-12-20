@@ -31,6 +31,7 @@ pub struct RegulusApp {
     vault_dialog: Option<VaultDialog>,
     dialog: Option<Dialog>,
     dialog_error: Option<String>,
+    import_picker: Option<mpsc::Receiver<Option<PathBuf>>>,
     error: Option<String>,
     selected: Option<Uuid>,
     search: String,
@@ -566,13 +567,22 @@ impl RegulusApp {
             .is_some_and(|vault| !vault.is_unlocked())
             && !matches!(dialog, Dialog::Folder { .. } | Dialog::Import(_));
         let id = egui::Id::new("session_action");
+        let importing = matches!(dialog, Dialog::Import(_));
         let modal = if matches!(dialog, Dialog::Session(_)) {
             design::modal_with_popups(ctx, id)
+        } else if importing {
+            design::modal(ctx, id)
+                .frame(egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::same(12)))
         } else {
             design::modal(ctx, id)
         };
         let modal = modal.show(ctx, |ui| {
-            ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
+            if importing {
+                ui.set_width(ctx.content_rect().width().min(540.0) - 24.0);
+                ui.spacing_mut().item_spacing.y = 6.0;
+            } else {
+                ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
+            }
             let mut dismissed = false;
             let mut can_submit = true;
             let mut show_cancel = true;
@@ -613,6 +623,22 @@ impl RegulusApp {
                     ui.separator();
                     match step {
                         ImportStep::File(path) => {
+                            if let Some(picker) = &self.import_picker {
+                                match picker.try_recv() {
+                                    Ok(file) => {
+                                        self.import_picker = None;
+                                        if let Some(file) = file {
+                                            *path = file.to_string_lossy().into_owned();
+                                            self.dialog_error = None;
+                                        }
+                                    }
+                                    Err(mpsc::TryRecvError::Disconnected) => {
+                                        self.import_picker = None;
+                                        self.dialog_error = Some("Não foi possível abrir o seletor de arquivos.".into());
+                                    }
+                                    Err(mpsc::TryRecvError::Empty) => {}
+                                }
+                            }
                             if let Some(file) = ui.input(|input| {
                                 input
                                     .raw
@@ -621,15 +647,27 @@ impl RegulusApp {
                                     .and_then(|file| file.path.clone())
                             }) {
                                 *path = file.to_string_lossy().into_owned();
+                                self.dialog_error = None;
                             }
-                            ui.label("Arraste um arquivo .mxtsessions ou informe o caminho:");
-                            ui.add(design::input(
-                                egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
-                            ));
+                            ui.label("Selecione ou arraste um arquivo .mxtsessions, ou informe o caminho:");
+                            let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                            ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.add_enabled(self.import_picker.is_none(), egui::Button::new("Procurar…")).clicked() {
+                                    match pick_mobaxterm_file(ctx.clone()) {
+                                        Ok(picker) => self.import_picker = Some(picker),
+                                        Err(_) => self.dialog_error = Some("Não foi possível abrir o seletor de arquivos.".into()),
+                                    }
+                                }
+                                if ui.add(design::input(
+                                    egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
+                                )).changed() {
+                                    self.dialog_error = None;
+                                }
+                            });
                             ui.weak(
                                 "As sessões vão para uma nova pasta. Senhas não são importadas.",
                             );
-                            can_submit = !path.trim().is_empty();
+                            can_submit = self.import_picker.is_none() && !path.trim().is_empty();
                             "Prévia"
                         }
                         ImportStep::Preview(report) => {
@@ -664,18 +702,25 @@ impl RegulusApp {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let actions = |ui: &mut egui::Ui| {
                 let save = ui
                     .add_enabled(can_submit, design::primary(ui, button))
                     .clicked();
                 let cancel = (show_cancel && ui.button("Cancelar").clicked()) || dismissed;
                 let vault = needs_vault && ui.button("Abrir cofre").clicked();
                 (save, cancel, vault)
-            })
-            .inner
+            };
+            let layout = egui::Layout::right_to_left(egui::Align::Center);
+            if importing {
+                let row = egui::vec2(ui.available_width(), 40.0);
+                ui.allocate_ui_with_layout(row, layout, actions).inner
+            } else {
+                ui.with_layout(layout, actions).inner
+            }
         });
         if modal.inner.1 || modal.should_close() {
             self.dialog_error = None;
+            self.import_picker = None;
             return;
         }
         if modal.inner.2 {
@@ -1455,6 +1500,22 @@ fn count_label(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
 }
 
+fn pick_mobaxterm_file(ctx: egui::Context) -> std::io::Result<mpsc::Receiver<Option<PathBuf>>> {
+    let (send, recv) = mpsc::channel();
+    thread::Builder::new()
+        .name("mobaxterm-file-picker".into())
+        .spawn(move || {
+            let file = rfd::FileDialog::new()
+                .set_title("Selecionar arquivo do MobaXterm")
+                .add_filter("Sessões do MobaXterm", &["mxtsessions"])
+                .add_filter("Todos os arquivos", &["*"])
+                .pick_file();
+            let _ = send.send(file);
+            ctx.request_repaint();
+        })?;
+    Ok(recv)
+}
+
 fn show_import_report(ui: &mut egui::Ui, report: &mobaxterm::Import, folder: Option<&str>) {
     if let Some(folder) = folder {
         ui.label(format!("Sessões salvas na pasta «{folder}»."));
@@ -1856,6 +1917,53 @@ mod tests {
         assert!(app.rdp.active().is_none() && app.rdp.blocks_shortcuts());
         workspace_frame(&ctx, &mut app, vec![]);
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn mobaxterm_file_step_fits_its_contents_and_preview_can_grow() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let (send, picker) = mpsc::channel();
+        let mut app = RegulusApp {
+            dialog: Some(Dialog::Import(ImportStep::File(String::new()))),
+            import_picker: Some(picker),
+            ..Default::default()
+        };
+        let draw = |app: &mut RegulusApp| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 720.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.show_dialog(ctx),
+            );
+            let height = ctx
+                .memory(|memory| memory.area_rect(egui::Id::new("session_action")))
+                .unwrap()
+                .height();
+            (height, output)
+        };
+        draw(&mut app);
+        let (height, output) = draw(&mut app);
+        assert!(height < 240.0, "empty import dialog height: {height}");
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Procurar…"
+        )));
+
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../regulus-core/src/mobaxterm_fixture.mxtsessions");
+        send.send(Some(fixture.clone())).unwrap();
+        draw(&mut app);
+        let mut dialog = app.dialog.take().unwrap();
+        assert!(matches!(&dialog, Dialog::Import(ImportStep::File(path))
+            if Path::new(path) == fixture));
+        assert!(!app.submit_dialog(&mut dialog).unwrap());
+        app.dialog = Some(dialog);
+        draw(&mut app);
+        assert!(draw(&mut app).0 > height);
     }
 
     #[test]

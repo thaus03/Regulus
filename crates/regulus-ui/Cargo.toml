@@ -13,7 +13,7 @@ copyright = "Regulus contributors"
 license-file = ["../../LICENSE", "0"]
 section = "net"
 depends = "$auto, libegl1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0"
-recommends = "libgl1-mesa-dri, libvulkan1"
+recommends = "libgl1-mesa-dri, libvulkan1, xdg-desktop-portal | zenity"
 assets = [
     ["target/release/regulus", "usr/bin/", "755"],
     ["../../packaging/linux/regulus.desktop", "usr/share/applications/", "644"],
@@ -34,6 +34,7 @@ egui-phosphor = { version = "0.11.0", default-features = false, features = ["reg
 wgpu = { version = "27.0.1", default-features = false, features = ["gles", "vulkan", "wgsl"] }
 alacritty_terminal = { version = "0.26", default-features = false }
 arboard = { version = "3.7", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 regulus-core.workspace = true
 regulus-rdp = { path = "../regulus-rdp" }
 regulus-ssh = { path = "../regulus-ssh" }
