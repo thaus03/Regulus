@@ -68,6 +68,8 @@ pub struct SshSettings {
     pub keepalive_seconds: u16,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jump_hosts: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<SshTunnel>,
 }
 
 #[derive(Debug, PartialEq, Eq, thiserror::Error)]
@@ -164,6 +166,38 @@ pub fn resolve_jump_hosts<'a>(
         }
     }
     Ok(route)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnel {
+    pub listen_port: u16,
+    #[serde(flatten)]
+    pub kind: SshTunnelKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum SshTunnelKind {
+    Local { host: String, port: u16 },
+    Remote { host: String, port: u16 },
+    Dynamic,
+}
+
+impl SshTunnel {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.listen_port == 0 {
+            return Err("Informe uma porta de escuta entre 1 e 65535.");
+        }
+        if let SshTunnelKind::Local { host, port } | SshTunnelKind::Remote { host, port } =
+            &self.kind
+            && (*port == 0
+                || host.is_empty()
+                || host.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err("Informe um host e uma porta de destino válidos.");
+        }
+        Ok(())
+    }
 }
 
 pub const fn default_ssh_keepalive() -> u16 {

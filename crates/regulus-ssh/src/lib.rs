@@ -1,5 +1,6 @@
 pub mod files;
 mod known_hosts;
+mod tunnels;
 
 use std::{
     io,
@@ -95,6 +96,10 @@ pub enum Event {
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
     },
     Connected,
+    Tunnel {
+        index: usize,
+        error: Option<String>,
+    },
     Output(Vec<u8>),
     Closed(Result<Option<u32>, SshError>),
 }
@@ -222,10 +227,40 @@ struct Handler {
     paths: KnownHosts,
     events: Events,
     awaiting_trust: watch::Sender<bool>,
+    routes: tunnels::RemoteRoutes,
 }
 
 impl client::Handler for Handler {
     type Error = SshError;
+
+    async fn server_channel_open_forwarded_tcpip(
+        &mut self,
+        channel: Channel<client::Msg>,
+        connected_address: &str,
+        connected_port: u32,
+        _originator_address: &str,
+        _originator_port: u32,
+        reply: client::ChannelOpenHandle,
+        _session: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        if connected_address == tunnels::REMOTE_BIND {
+            match self.routes.admit(connected_port) {
+                Some(Ok((destination, permit))) => {
+                    if let Ok(slot) = self.routes.incoming.try_reserve() {
+                        reply.accept().await;
+                        slot.send((channel, destination, permit));
+                    }
+                }
+                Some(Err(())) => {
+                    reply
+                        .reject(russh::ChannelOpenFailure::ResourceShortage)
+                        .await
+                }
+                None => {}
+            }
+        }
+        Ok(())
+    }
 
     async fn check_server_key(
         &mut self,
@@ -439,6 +474,7 @@ async fn await_terminal_request(
 async fn open_endpoint(
     Endpoint { settings, password }: Endpoint,
     upstream: Option<&client::Handle<Handler>>,
+    routes: tunnels::RemoteRoutes,
     paths: &KnownHosts,
     events: &Events,
 ) -> Result<(client::Handle<Handler>, Option<RootTransport>), SshError> {
@@ -458,6 +494,7 @@ async fn open_endpoint(
         paths: paths.clone(),
         events: events.clone(),
         awaiting_trust,
+        routes,
     };
     let (mut session, root) = if let Some(upstream) = upstream {
         let channel = tokio::time::timeout(
@@ -503,7 +540,7 @@ async fn open_endpoint(
 }
 
 async fn run(
-    destination: Endpoint,
+    mut destination: Endpoint,
     jumps: Vec<Endpoint>,
     paths: KnownHosts,
     events: &Events,
@@ -511,24 +548,32 @@ async fn run(
     mut sizes: watch::Receiver<Size>,
     files: files::Commands,
 ) -> Result<Option<u32>, SshError> {
+    let (routes, incoming) = tunnels::remote_routes();
+    let tunnel_rules = std::mem::take(&mut destination.settings.tunnels);
     let mut chain = Vec::with_capacity(jumps.len());
     let mut root = None;
     for hop in jumps {
         let address = &hop.settings.connection;
         let host = format!("{}:{}", address.host, address.port);
-        let (session, transport) = open_endpoint(hop, chain.last(), &paths, events)
-            .await
-            .map_err(|source| SshError::Jump {
-                host,
-                source: Box::new(source),
-            })?;
+        let (session, transport) = open_endpoint(
+            hop,
+            chain.last(),
+            tunnels::remote_routes().0,
+            &paths,
+            events,
+        )
+        .await
+        .map_err(|source| SshError::Jump {
+            host,
+            source: Box::new(source),
+        })?;
         chain.push(session);
         if let Some(transport) = transport {
             root = Some(transport);
         }
     }
     let (session, destination_transport) =
-        open_endpoint(destination, chain.last(), &paths, events).await?;
+        open_endpoint(destination, chain.last(), routes.clone(), &paths, events).await?;
     let _transport = root.or(destination_transport);
 
     let mut channel = session.channel_open_session().await?;
@@ -548,6 +593,7 @@ async fn run(
     channel.request_shell(true).await?;
     await_terminal_request(&mut channel, "shell", events).await?;
     events.send(Event::Connected).await?;
+    let session = Arc::new(session);
     let mut exit = None;
     let (mut read, write) = channel.split();
     let receiver = async {
@@ -583,6 +629,7 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
+        () = tunnels::serve(Arc::clone(&session), tunnel_rules, routes, incoming, events) => Ok(None),
     };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
@@ -616,6 +663,7 @@ mod tests {
             let (sender, _events) = mpsc::channel(1);
             let (awaiting_trust, trust_state) = watch::channel(false);
             let handler = Handler {
+                routes: tunnels::remote_routes().0,
                 host: "localhost".into(),
                 paths: KnownHosts {
                     openssh: None,
@@ -672,6 +720,7 @@ mod tests {
             let (sender, _events) = mpsc::channel(1);
             let (awaiting_trust, trust_state) = watch::channel(false);
             let handler = Handler {
+                routes: tunnels::remote_routes().0,
                 host: "localhost".into(),
                 paths: KnownHosts {
                     openssh: None,
@@ -706,6 +755,7 @@ mod tests {
             auth: SshAuth::Password,
             keepalive_seconds: 30,
             jump_hosts: Vec::new(),
+            tunnels: Vec::new(),
         };
         assert!(matches!(
             credentials(&settings, None),
