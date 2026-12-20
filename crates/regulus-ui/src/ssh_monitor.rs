@@ -47,10 +47,15 @@ impl Monitor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut Ui, host: &str, online: bool, enabled: bool) {
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        host: &str,
+        online: bool,
+        enabled: bool,
+        min_terminal_height: f32,
+    ) {
         let id = ui.make_persistent_id("ssh-monitor");
-        let fraction = ui.ctx().animate_bool(id, self.expanded);
-        let details = fraction * (ui.available_height() * 0.48).clamp(0.0, 234.0);
         let frame = egui::Frame::new()
             .fill(ui.visuals().widgets.noninteractive.bg_fill)
             .stroke(ui.visuals().widgets.noninteractive.bg_stroke)
@@ -63,13 +68,24 @@ impl Monitor {
         let host_button_height = 22.0;
         let header_height = ui.spacing().interact_size.y.max(host_button_height);
         let collapsed_height = header_height + frame.total_margin().sum().y;
+        let height = ui.available_height();
+        let max_details = (height - collapsed_height - min_terminal_height)
+            .clamp(0.0, (height * 0.48).clamp(0.0, 234.0));
+        let details_overhead = 12.0;
+        let expanded = self.expanded && max_details > details_overhead;
+        let fraction = ui.ctx().animate_bool(id, expanded);
+        let details = if max_details > details_overhead {
+            fraction * max_details
+        } else {
+            0.0
+        };
         egui::TopBottomPanel::bottom(id)
             .exact_height(collapsed_height + details)
             .frame(frame)
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() * 0.27).clamp(70.0, 175.0);
-                    let arrow = if self.expanded { "▾" } else { "▴" };
+                    let arrow = if expanded { "▾" } else { "▴" };
                     let button = egui::Button::new(format!("{arrow}  {host}"))
                         .truncate()
                         .min_size(vec2(width, 0.0));
@@ -100,7 +116,7 @@ impl Monitor {
                 });
                 if details >= 1.0 {
                     ui.separator();
-                    self.details(ui, (details - 12.0).max(0.0));
+                    self.details(ui, (details - details_overhead).max(0.0));
                 }
             });
     }
@@ -370,7 +386,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        monitor.show(ui, "linux.example", true, true);
+                        monitor.show(ui, "linux.example", true, true, 100.0);
                         egui::SidePanel::right("sftp").show_inside(ui, |ui| {
                             ui.label("SFTP");
                         });
@@ -403,6 +419,52 @@ mod tests {
     }
 
     #[test]
+    fn short_window_preserves_terminal_rows_and_hides_details_if_necessary() {
+        use crate::{preferences::Preferences, terminal::Terminal};
+
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let mut monitor = Monitor::default();
+        let mut terminal = Terminal::default();
+        let preferences = Preferences::default();
+        let mut short_height = 0.0;
+        let mut collapsed_height = 0.0;
+        for (time, expanded, spare) in [(0.0, false, 0.0), (1.0, true, 32.0), (2.0, true, 8.0)] {
+            monitor.expanded = expanded;
+            let height = if expanded {
+                short_height + spare
+            } else {
+                320.0
+            };
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(480.0, height))),
+                    time: Some(time),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let before = ui.available_height();
+                        let min_height = terminal.height_for_rows(ui, preferences, 4);
+                        monitor.show(ui, "linux.example", true, true, min_height);
+                        let used = before - ui.available_height();
+                        if !expanded {
+                            collapsed_height = used;
+                            short_height = height - before + used + min_height;
+                        } else if spare > 12.0 {
+                            assert!(used > collapsed_height, "details did not open: {used}");
+                        } else {
+                            assert_eq!(used, collapsed_height);
+                        }
+                        terminal.show(ui, false, false, preferences);
+                        assert!(terminal.size.rows >= 4, "only {} rows", terminal.size.rows);
+                    });
+                },
+            );
+        }
+    }
+
+    #[test]
     fn expanded_monitor_animates_and_preserves_room_for_the_terminal() {
         let ctx = egui::Context::default();
         let mut monitor = Monitor::default();
@@ -416,7 +478,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        monitor.show(ui, "linux.example", true, true);
+                        monitor.show(ui, "linux.example", true, true, 90.0);
                         height = ui.available_height();
                     });
                 },

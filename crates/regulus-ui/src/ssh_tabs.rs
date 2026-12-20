@@ -223,8 +223,14 @@ impl Tab {
         if let SessionTarget::Ssh(settings) = &self.session.target
             && settings.remote_monitor
         {
-            self.monitor
-                .show(ui, &settings.connection.host, online, allow_input);
+            let min_terminal_height = self.terminal.height_for_rows(ui, preferences, 4);
+            self.monitor.show(
+                ui,
+                &settings.connection.host,
+                online,
+                allow_input,
+                min_terminal_height,
+            );
         }
         let client = self
             .connection
