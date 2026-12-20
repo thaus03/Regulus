@@ -337,6 +337,8 @@ mod tests {
                     },
                     auth: SshAuth::Agent,
                     keepalive_seconds: regulus_core::default_ssh_keepalive(),
+                    jump_hosts: Vec::new(),
+                    tunnels: Vec::new(),
                 }),
             })],
         });

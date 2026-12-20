@@ -1,0 +1,17 @@
+changelog:
+  categories:
+    - title: Segurança
+      labels:
+        - segurança
+    - title: Correções
+      labels:
+        - bug
+    - title: Novidades
+      labels:
+        - novidade
+    - title: Melhorias
+      labels:
+        - melhoria
+    - title: Outros
+      labels:
+        - '*'

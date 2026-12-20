@@ -1,3 +1,5 @@
+use std::collections::{HashMap, HashSet};
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -64,6 +66,138 @@ pub struct SshSettings {
     pub auth: SshAuth,
     #[serde(default = "default_ssh_keepalive")]
     pub keepalive_seconds: u16,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub jump_hosts: Vec<Uuid>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tunnels: Vec<SshTunnel>,
+}
+
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
+pub enum JumpError {
+    #[error("O salto {0} não referencia um host SSH salvo.")]
+    Invalid(Uuid),
+    #[error("Há um ciclo de saltos SSH em «{name}».")]
+    Cycle { id: Uuid, name: String },
+    #[error("O salto SSH «{name}» aparece mais de uma vez na rota.")]
+    Repeated { id: Uuid, name: String },
+}
+
+impl JumpError {
+    pub fn same_issue(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Invalid(a), Self::Invalid(b))
+            | (Self::Cycle { id: a, .. }, Self::Cycle { id: b, .. })
+            | (Self::Repeated { id: a, .. }, Self::Repeated { id: b, .. }) => a == b,
+            _ => false,
+        }
+    }
+}
+
+pub fn resolve_jump_hosts<'a>(
+    entries: &'a [Entry],
+    destination: &Session,
+) -> Result<Vec<&'a Session>, JumpError> {
+    let SessionTarget::Ssh(settings) = &destination.target else {
+        return Ok(Vec::new());
+    };
+    if settings.jump_hosts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut saved = HashMap::new();
+    let mut pending = vec![entries.iter()];
+    while let Some(iter) = pending.last_mut() {
+        match iter.next() {
+            Some(Entry::Session(session)) => {
+                saved.insert(session.id, session);
+            }
+            Some(Entry::Folder(folder)) => pending.push(folder.entries.iter()),
+            None => {
+                pending.pop();
+            }
+        }
+    }
+
+    enum Visit<'a> {
+        Enter(Uuid),
+        Leave(&'a Session),
+    }
+    let mut pending: Vec<_> = settings
+        .jump_hosts
+        .iter()
+        .rev()
+        .copied()
+        .map(Visit::Enter)
+        .collect();
+    let mut visiting = HashSet::from([destination.id]);
+    let mut seen = HashSet::new();
+    let mut route = Vec::new();
+    while let Some(visit) = pending.pop() {
+        match visit {
+            Visit::Enter(id) => {
+                if id == destination.id {
+                    return Err(JumpError::Cycle {
+                        id,
+                        name: destination.name.clone(),
+                    });
+                }
+                let session = saved.get(&id).copied().ok_or(JumpError::Invalid(id))?;
+                let SessionTarget::Ssh(settings) = &session.target else {
+                    return Err(JumpError::Invalid(id));
+                };
+                if !visiting.insert(id) {
+                    return Err(JumpError::Cycle {
+                        id,
+                        name: session.name.clone(),
+                    });
+                }
+                if !seen.insert(id) {
+                    return Err(JumpError::Repeated {
+                        id,
+                        name: session.name.clone(),
+                    });
+                }
+                pending.push(Visit::Leave(session));
+                pending.extend(settings.jump_hosts.iter().rev().copied().map(Visit::Enter));
+            }
+            Visit::Leave(session) => {
+                visiting.remove(&session.id);
+                route.push(session);
+            }
+        }
+    }
+    Ok(route)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SshTunnel {
+    pub listen_port: u16,
+    #[serde(flatten)]
+    pub kind: SshTunnelKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "mode", rename_all = "lowercase")]
+pub enum SshTunnelKind {
+    Local { host: String, port: u16 },
+    Remote { host: String, port: u16 },
+    Dynamic,
+}
+
+impl SshTunnel {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.listen_port == 0 {
+            return Err("Informe uma porta de escuta entre 1 e 65535.");
+        }
+        if let SshTunnelKind::Local { host, port } | SshTunnelKind::Remote { host, port } =
+            &self.kind
+            && (*port == 0
+                || host.is_empty()
+                || host.chars().any(|c| c.is_whitespace() || c.is_control()))
+        {
+            return Err("Informe um host e uma porta de destino válidos.");
+        }
+        Ok(())
+    }
 }
 
 pub const fn default_ssh_keepalive() -> u16 {

@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap, HashSet},
     path::{Path, PathBuf},
     sync::mpsc,
     thread,
@@ -7,7 +7,9 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Config, Entry, Folder, SessionTarget, Uuid};
+use regulus_core::{
+    Config, Entry, Folder, Session, SessionTarget, Uuid, mobaxterm, resolve_jump_hosts,
+};
 use regulus_vault::Vault;
 
 use crate::{
@@ -57,6 +59,7 @@ enum Help {
 
 enum Dialog {
     Session(Box<SessionEditor>),
+    Import(ImportStep),
     Folder {
         parent: Option<Uuid>,
         existing: Option<Uuid>,
@@ -66,6 +69,12 @@ enum Dialog {
         id: Uuid,
         name: String,
     },
+}
+
+enum ImportStep {
+    File(String),
+    Preview(mobaxterm::Import),
+    Done(String, mobaxterm::Import),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -313,6 +322,10 @@ impl RegulusApp {
                             {
                                 action = Some(TreeAction::AddFolder(self.folder));
                             }
+                            if ui.button("Importar do MobaXterm…").clicked() {
+                                self.dialog_error = None;
+                                self.dialog = Some(Dialog::Import(ImportStep::File(String::new())));
+                            }
                         });
                         for (list, icon, label) in [
                             (false, icons::SQUARES_FOUR, "Grade"),
@@ -548,10 +561,18 @@ impl RegulusApp {
             .vault
             .as_ref()
             .is_some_and(|vault| !vault.is_unlocked())
-            && !matches!(dialog, Dialog::Folder { .. });
-        let modal = design::modal(ctx, egui::Id::new("session_action")).show(ctx, |ui| {
+            && !matches!(dialog, Dialog::Folder { .. } | Dialog::Import(_));
+        let id = egui::Id::new("session_action");
+        let modal = if matches!(dialog, Dialog::Session(_)) {
+            design::modal_with_popups(ctx, id)
+        } else {
+            design::modal(ctx, id)
+        };
+        let modal = modal.show(ctx, |ui| {
             ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
             let mut dismissed = false;
+            let mut can_submit = true;
+            let mut show_cancel = true;
             let button = match &mut dialog {
                 Dialog::Session(editor) => {
                     dismissed = design::dialog_heading(
@@ -574,10 +595,51 @@ impl RegulusApp {
                         .max_height(height)
                         .min_scrolled_height(height)
                         .show(ui, |ui| {
-                            editor.show(ui, folder);
+                            editor.show(ui, folder, &self.config.entries);
                             ui.add_space(8.0);
                         });
                     "Salvar host"
+                }
+                Dialog::Import(step) => {
+                    dismissed = design::dialog_heading(
+                        ui,
+                        icons::FOLDER_SIMPLE,
+                        "Importar do MobaXterm",
+                        "SESSÕES SSH E RDP",
+                    );
+                    ui.separator();
+                    match step {
+                        ImportStep::File(path) => {
+                            if let Some(file) = ui.input(|input| {
+                                input
+                                    .raw
+                                    .dropped_files
+                                    .first()
+                                    .and_then(|file| file.path.clone())
+                            }) {
+                                *path = file.to_string_lossy().into_owned();
+                            }
+                            ui.label("Arraste um arquivo .mxtsessions ou informe o caminho:");
+                            ui.add(design::input(
+                                egui::TextEdit::singleline(path).desired_width(f32::INFINITY),
+                            ));
+                            ui.weak(
+                                "As sessões vão para uma nova pasta. Senhas não são importadas.",
+                            );
+                            can_submit = !path.trim().is_empty();
+                            "Prévia"
+                        }
+                        ImportStep::Preview(report) => {
+                            can_submit = report.sessions > 0;
+                            show_import_report(ui, report, None);
+                            "Importar"
+                        }
+                        ImportStep::Done(folder, report) => {
+                            show_import_report(ui, report, Some(folder));
+                            show_cancel = false;
+                            "Fechar"
+                        }
+                    }
                 }
                 Dialog::Folder { name, existing, .. } => {
                     ui.heading(if existing.is_some() {
@@ -600,8 +662,10 @@ impl RegulusApp {
             }
             ui.separator();
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let save = ui.add(design::primary(ui, button)).clicked();
-                let cancel = ui.button("Cancelar").clicked() || dismissed;
+                let save = ui
+                    .add_enabled(can_submit, design::primary(ui, button))
+                    .clicked();
+                let cancel = (show_cancel && ui.button("Cancelar").clicked()) || dismissed;
                 let vault = needs_vault && ui.button("Abrir cofre").clicked();
                 (save, cancel, vault)
             })
@@ -616,32 +680,54 @@ impl RegulusApp {
         }
         if modal.inner.0 {
             self.dialog_error = None;
-            match self.submit_dialog(&dialog) {
-                Ok(()) => return,
+            match self.submit_dialog(&mut dialog) {
+                Ok(true) => return,
+                Ok(false) => {}
                 Err(error) => self.dialog_error = Some(error),
             }
         }
         self.dialog = Some(dialog);
     }
 
-    fn submit_dialog(&mut self, dialog: &Dialog) -> Result<(), String> {
+    fn submit_dialog(&mut self, dialog: &mut Dialog) -> Result<bool, String> {
+        if let Dialog::Import(step) = dialog {
+            return self.submit_import(step);
+        }
         let mut config = self.config.clone();
         let mut new_credential = None;
         let mut selected = self.selected;
-        match dialog {
+        match &*dialog {
+            Dialog::Import(_) => unreachable!(),
             Dialog::Session(editor) => {
                 let mut session = editor.session()?;
+                let credential = editor.password().map(|password| (Uuid::new_v4(), password));
+                if let Some((id, _)) = credential {
+                    session.credential_id = Some(id);
+                }
+                selected = Some(session.id);
                 let siblings = session_children(&mut config, editor.parent)?;
-                if let Some(password) = editor.password() {
-                    let id = Uuid::new_v4();
+                update_entry(siblings, editor.existing, Entry::Session(session));
+                for session in saved_sessions(&config.entries) {
+                    let Err(error) = resolve_jump_hosts(&config.entries, session) else {
+                        continue;
+                    };
+                    let previous = sessions::locate(&self.config.entries, session.id, None)
+                        .and_then(|(_, entry)| match entry {
+                            Entry::Session(previous) => {
+                                resolve_jump_hosts(&self.config.entries, previous).err()
+                            }
+                            Entry::Folder(_) => None,
+                        });
+                    if !previous.is_some_and(|previous| error.same_issue(&previous)) {
+                        return Err(format!("Rota SSH de «{}» inválida: {error}", session.name));
+                    }
+                }
+                if let Some((id, password)) = credential {
                     self.unlocked_vault()?
                         .set_password(id, password.clone())
                         .map_err(|error| error.to_string())?;
-                    session.credential_id = Some(id);
                     new_credential = Some(id);
                 }
-                selected = Some(session.id);
-                update_entry(siblings, editor.existing, Entry::Session(session));
             }
             Dialog::Folder {
                 parent,
@@ -668,7 +754,14 @@ impl RegulusApp {
                 }
             }
             Dialog::Delete { id, .. } => {
-                if let Some((parent, _)) = sessions::locate(&config.entries, *id, None) {
+                if let Some((parent, entry)) = sessions::locate(&config.entries, *id, None) {
+                    let dependents = jump_dependents(&config.entries, entry);
+                    if !dependents.is_empty() {
+                        return Err(format!(
+                            "Não é possível excluir: estes hosts dependem dos saltos selecionados: {}.",
+                            dependents.join(", ")
+                        ));
+                    }
                     session_children(&mut config, parent)?.retain(|entry| entry.id() != *id);
                     selected = selected
                         .filter(|id| sessions::locate(&config.entries, *id, None).is_some());
@@ -688,7 +781,60 @@ impl RegulusApp {
             return Err(error);
         }
         self.selected = selected;
-        Ok(())
+        Ok(true)
+    }
+
+    fn submit_import(&mut self, step: &mut ImportStep) -> Result<bool, String> {
+        match step {
+            ImportStep::File(path) => {
+                let path = Path::new(path.trim());
+                if !path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("mxtsessions"))
+                {
+                    return Err("Selecione um arquivo .mxtsessions.".into());
+                }
+                *step = ImportStep::Preview(
+                    mobaxterm::Import::load(path).map_err(|error| error.to_string())?,
+                );
+            }
+            ImportStep::Preview(report) => {
+                if report.sessions == 0 {
+                    return Err("Não há sessões SSH ou RDP para importar.".into());
+                }
+                let mut config = self.config.clone();
+                let base = "Importado do MobaXterm";
+                let names = config
+                    .entries
+                    .iter()
+                    .map(|entry| match entry {
+                        Entry::Folder(folder) => folder.name.as_str(),
+                        Entry::Session(session) => session.name.as_str(),
+                    })
+                    .collect::<BTreeSet<_>>();
+                let mut name = base.to_owned();
+                let mut suffix = 2;
+                while names.contains(name.as_str()) {
+                    name = format!("{base} ({suffix})");
+                    suffix += 1;
+                }
+                let id = Uuid::new_v4();
+                config.entries.push(Entry::Folder(Folder {
+                    id,
+                    name: name.clone(),
+                    entries: report.entries.clone(),
+                }));
+                self.store(config)?;
+                self.folder = Some(id);
+                self.selected = None;
+                self.search.clear();
+                self.protocol_filter = ProtocolFilter::default();
+                *step = ImportStep::Done(name, std::mem::take(report));
+            }
+            ImportStep::Done(..) => return Ok(true),
+        }
+        Ok(false)
     }
 
     fn unlocked_vault(&mut self) -> Result<&mut Vault, String> {
@@ -735,8 +881,13 @@ impl RegulusApp {
             match session.target {
                 SessionTarget::Ssh(_) => {
                     self.rdp.hide();
-                    self.ssh
-                        .open(ctx, session.clone(), self.vault.as_ref(), dir);
+                    self.ssh.open(
+                        ctx,
+                        session.clone(),
+                        &self.config.entries,
+                        self.vault.as_ref(),
+                        dir,
+                    );
                 }
                 SessionTarget::Rdp(_) => {
                     self.ssh.hide();
@@ -1247,8 +1398,111 @@ fn session_children(config: &mut Config, parent: Option<Uuid>) -> Result<&mut Ve
         .ok_or_else(|| "A pasta não está mais disponível.".into())
 }
 
+fn saved_sessions(entries: &[Entry]) -> Vec<&Session> {
+    let mut pending = vec![entries.iter()];
+    let mut sessions = Vec::new();
+    while let Some(entries) = pending.last_mut() {
+        match entries.next() {
+            Some(Entry::Session(session)) => sessions.push(session),
+            Some(Entry::Folder(folder)) => pending.push(folder.entries.iter()),
+            None => {
+                pending.pop();
+            }
+        }
+    }
+    sessions
+}
+
+fn jump_dependents<'a>(entries: &'a [Entry], removed: &Entry) -> Vec<&'a str> {
+    let sessions = saved_sessions(entries);
+    let mut reverse = HashMap::<Uuid, Vec<Uuid>>::new();
+    for session in &sessions {
+        if let SessionTarget::Ssh(settings) = &session.target {
+            for &jump in &settings.jump_hosts {
+                reverse.entry(jump).or_default().push(session.id);
+            }
+        }
+    }
+    let mut pending: Vec<_> = saved_sessions(std::slice::from_ref(removed))
+        .into_iter()
+        .map(|session| session.id)
+        .collect();
+    let removed: HashSet<_> = pending.iter().copied().collect();
+    let mut affected = removed.clone();
+    while let Some(id) = pending.pop() {
+        for dependent in reverse.remove(&id).into_iter().flatten() {
+            if affected.insert(dependent) {
+                pending.push(dependent);
+            }
+        }
+    }
+    sessions
+        .into_iter()
+        .filter_map(|session| {
+            (affected.contains(&session.id) && !removed.contains(&session.id))
+                .then_some(session.name.as_str())
+        })
+        .collect()
+}
+
 fn count_label(count: usize, singular: &str, plural: &str) -> String {
     format!("{count} {}", if count == 1 { singular } else { plural })
+}
+
+fn show_import_report(ui: &mut egui::Ui, report: &mobaxterm::Import, folder: Option<&str>) {
+    if let Some(folder) = folder {
+        ui.label(format!("Sessões salvas na pasta «{folder}»."));
+        ui.weak("Configure a autenticação dos hosts antes de conectar.");
+    } else if report.sessions == 0 {
+        ui.label("Nenhuma sessão SSH ou RDP pôde ser importada.");
+    }
+    ui.strong(format!(
+        "{} · {}",
+        if folder.is_some() {
+            count_label(report.sessions, "sessão importada", "sessões importadas")
+        } else {
+            count_label(report.sessions, "sessão encontrada", "sessões encontradas")
+        },
+        count_label(report.ignored.len(), "item ignorado", "itens ignorados"),
+    ));
+    egui::ScrollArea::vertical()
+        .id_salt("mobaxterm-preview")
+        .max_height((ui.ctx().content_rect().height() - 220.0).max(56.0))
+        .show(ui, |ui| {
+            if folder.is_none() {
+                show_import_entries(ui, &report.entries);
+            }
+            for entry in &report.ignored {
+                ui.weak(format!("Linha {}: {}.", entry.line, entry.reason));
+            }
+        });
+}
+
+fn show_import_entries(ui: &mut egui::Ui, entries: &[Entry]) {
+    for entry in entries {
+        match entry {
+            Entry::Folder(folder) => {
+                egui::CollapsingHeader::new(&folder.name)
+                    .id_salt(folder.id)
+                    .default_open(true)
+                    .show(ui, |ui| show_import_entries(ui, &folder.entries));
+            }
+            Entry::Session(session) => {
+                let protocol = match session.target {
+                    SessionTarget::Ssh(_) => "SSH",
+                    SessionTarget::Rdp(_) => "RDP",
+                };
+                let connection = session.target.connection();
+                let host = &connection.host;
+                let destination = if host.contains(':') && !host.starts_with('[') {
+                    format!("[{host}]:{}", connection.port)
+                } else {
+                    format!("{host}:{}", connection.port)
+                };
+                ui.label(format!("{protocol} · {} ({destination})", session.name));
+            }
+        }
+    }
 }
 
 fn toolbar_menu(ui: &mut egui::Ui, icon: &str, label: &str, content: impl FnOnce(&mut egui::Ui)) {
@@ -1272,6 +1526,170 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+    use regulus_core::{ConnectionSettings, RdpSettings, SshAuth, SshSettings};
+
+    fn jump_session(name: &str, jump_hosts: Vec<Uuid>) -> Session {
+        Session {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            credential_id: None,
+            target: SessionTarget::Ssh(SshSettings {
+                connection: ConnectionSettings {
+                    host: "example.test".into(),
+                    port: 22,
+                    username: None,
+                },
+                auth: SshAuth::Agent,
+                keepalive_seconds: 30,
+                jump_hosts,
+                tunnels: Vec::new(),
+            }),
+        }
+    }
+
+    #[test]
+    fn cannot_edit_a_jump_into_rdp_when_other_hosts_depend_on_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut jump = jump_session("Salto", vec![]);
+        let dependent = jump_session("Aplicação", vec![jump.id]);
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![Entry::Session(jump.clone()), Entry::Session(dependent)],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        let original = app.config.clone();
+        jump.target = SessionTarget::Rdp(RdpSettings {
+            connection: jump.target.connection().clone(),
+            domain: None,
+        });
+        let editor = SessionEditor::new(None, Some(&jump));
+        let error = app
+            .submit_dialog(&mut Dialog::Session(Box::new(editor)))
+            .unwrap_err();
+        assert!(
+            error.contains("Aplicação") && error.contains("host SSH salvo"),
+            "{error}"
+        );
+        assert_eq!(app.config, original);
+        assert!(!app.config_path.as_ref().unwrap().exists());
+    }
+
+    #[test]
+    fn existing_jump_errors_do_not_block_unrelated_edits_or_repairs() {
+        let dir = tempfile::tempdir().unwrap();
+        let missing = Uuid::new_v4();
+        let mut first = jump_session("Primeiro", vec![missing]);
+        let second = jump_session("Segundo", vec![Uuid::new_v4()]);
+        let mut unrelated = jump_session("Outro", vec![]);
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![
+                    Entry::Session(first.clone()),
+                    Entry::Session(second.clone()),
+                    Entry::Session(unrelated.clone()),
+                ],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        unrelated.name = "Outro renomeado".into();
+        app.submit_dialog(&mut Dialog::Session(Box::new(SessionEditor::new(
+            None,
+            Some(&unrelated),
+        ))))
+        .unwrap();
+        let SessionTarget::Ssh(settings) = &mut first.target else {
+            unreachable!()
+        };
+        settings.jump_hosts.clear();
+        app.submit_dialog(&mut Dialog::Session(Box::new(SessionEditor::new(
+            None,
+            Some(&first),
+        ))))
+        .unwrap();
+        assert_eq!(
+            Config::load(app.config_path.as_ref().unwrap())
+                .unwrap()
+                .entries,
+            [
+                Entry::Session(first),
+                Entry::Session(second),
+                Entry::Session(unrelated),
+            ]
+        );
+    }
+
+    #[test]
+    fn renaming_a_jump_does_not_change_the_identity_of_an_existing_cycle() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut first = jump_session("Primeiro", vec![]);
+        let second = jump_session("Segundo", vec![first.id]);
+        let SessionTarget::Ssh(settings) = &mut first.target else {
+            unreachable!()
+        };
+        settings.jump_hosts.push(second.id);
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![Entry::Session(first.clone()), Entry::Session(second)],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        first.name = "Primeiro renomeado".into();
+        app.submit_dialog(&mut Dialog::Session(Box::new(SessionEditor::new(
+            None,
+            Some(&first),
+        ))))
+        .unwrap();
+        assert_eq!(app.config.entries[0], Entry::Session(first));
+    }
+
+    #[test]
+    fn deleting_a_jump_or_its_folder_lists_external_dependents() {
+        let dir = tempfile::tempdir().unwrap();
+        let jump = jump_session("Salto", vec![]);
+        let inside = jump_session("Interno", vec![jump.id]);
+        let outside = jump_session("Aplicação", vec![inside.id]);
+        let indirect = jump_session("Relatórios", vec![outside.id]);
+        let folder = Folder {
+            id: Uuid::new_v4(),
+            name: "Infraestrutura".into(),
+            entries: vec![Entry::Session(jump.clone()), Entry::Session(inside)],
+        };
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![
+                    Entry::Folder(folder.clone()),
+                    Entry::Session(outside),
+                    Entry::Session(indirect),
+                ],
+            },
+            config_path: Some(dir.path().join("config.toml")),
+            ..Default::default()
+        };
+        let original = app.config.clone();
+        for (id, name) in [(jump.id, jump.name), (folder.id, folder.name.clone())] {
+            let error = app
+                .submit_dialog(&mut Dialog::Delete { id, name })
+                .unwrap_err();
+            assert!(
+                error.contains("Aplicação") && error.contains("Relatórios"),
+                "{error}"
+            );
+            assert_eq!(error.contains("Interno"), id == jump.id);
+            assert_eq!(app.config, original);
+        }
+        assert!(!app.config_path.as_ref().unwrap().exists());
+        app.config.entries.truncate(1);
+        app.submit_dialog(&mut Dialog::Delete {
+            id: folder.id,
+            name: folder.name,
+        })
+        .unwrap();
+        assert!(app.config.entries.is_empty());
+    }
 
     fn zoom_workspace() -> (egui::Context, RegulusApp, tempfile::TempDir) {
         let ctx = egui::Context::default();
@@ -1407,6 +1825,51 @@ mod tests {
         assert!(app.rdp.active().is_none() && app.rdp.blocks_shortcuts());
         workspace_frame(&ctx, &mut app, vec![]);
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn mobaxterm_import_previews_before_saving_and_does_not_replace_existing_entries() {
+        let directory = tempfile::tempdir().unwrap();
+        let config_path = directory.path().join("sessions.toml");
+        let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../regulus-core/src/mobaxterm_fixture.mxtsessions");
+        let existing = Entry::Folder(Folder {
+            id: Uuid::new_v4(),
+            name: "Importado do MobaXterm".into(),
+            entries: Vec::new(),
+        });
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![existing.clone()],
+            },
+            config_path: Some(config_path.clone()),
+            vault: Some(Vault::new(directory.path().join("vault.bin"))),
+            ..Default::default()
+        };
+        let mut dialog = Dialog::Import(ImportStep::File(fixture.to_string_lossy().into_owned()));
+        assert!(!app.submit_dialog(&mut dialog).unwrap());
+        let Dialog::Import(ImportStep::Preview(report)) = &dialog else {
+            panic!("expected preview")
+        };
+        assert_eq!((report.sessions, report.ignored.len()), (3, 5));
+        assert!(!config_path.exists());
+        assert_eq!(app.config.entries, std::slice::from_ref(&existing));
+
+        assert!(!app.submit_dialog(&mut dialog).unwrap());
+        let Dialog::Import(ImportStep::Done(name, report)) = &dialog else {
+            panic!("expected receipt")
+        };
+        assert_eq!(name, "Importado do MobaXterm (2)");
+        assert_eq!(report.ignored.len(), 5);
+        assert_eq!(Config::load(&config_path).unwrap(), app.config);
+        let [original, Entry::Folder(folder)] = app.config.entries.as_slice() else {
+            panic!("expected new folder")
+        };
+        assert_eq!(original, &existing);
+        assert_eq!(folder.name, *name);
+        assert_eq!(folder.entries, report.entries);
+        assert_eq!(app.folder, Some(folder.id));
+        assert!(app.submit_dialog(&mut dialog).unwrap());
     }
 
     #[test]
