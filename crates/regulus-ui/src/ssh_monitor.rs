@@ -114,18 +114,22 @@ impl Monitor {
                             });
                         });
                 });
-                if details >= 1.0 {
+                if details > details_overhead {
                     ui.separator();
-                    self.details(ui, (details - details_overhead).max(0.0));
+                    let height = (details - details_overhead).min(ui.available_height());
+                    if height >= 1.0 {
+                        self.details(ui, height);
+                    }
                 }
             });
     }
 
     fn details(&self, ui: &mut Ui, height: f32) {
-        let wide = ui.available_width() >= 1060.0;
+        let wide = ui.available_width() >= 1060.0 && height >= 100.0;
         egui::ScrollArea::vertical()
             .id_salt("monitor-details")
             .max_height(height)
+            .min_scrolled_height(0.0)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 if wide {
@@ -311,6 +315,7 @@ fn list<T, const N: usize>(
     egui::ScrollArea::both()
         .id_salt(id)
         .max_height((height - 50.0).max(0.0))
+        .min_scrolled_height(0.0)
         .show(ui, |ui| {
             egui::Grid::new(id).striped(true).show(ui, |ui| {
                 for header in headers {
@@ -462,6 +467,20 @@ mod tests {
                 },
             );
         }
+    }
+
+    #[test]
+    fn details_scroll_viewport_fits_below_eguis_default_minimum() {
+        let ctx = egui::Context::default();
+        let monitor = Monitor::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let top = ui.cursor().top();
+                monitor.details(ui, 30.0);
+                let used = ui.cursor().top() - top - ui.spacing().item_spacing.y;
+                assert!((29.0..=31.0).contains(&used), "viewport used {used} pt");
+            });
+        });
     }
 
     #[test]
