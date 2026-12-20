@@ -1281,7 +1281,6 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    ctx.options_mut(|options| options.zoom_with_keyboard = true);
                     egui::CentralPanel::default().show(ctx, |ui| {
                         panel.show(ui, Some(&connection.files), true, true);
                         terminal.show(

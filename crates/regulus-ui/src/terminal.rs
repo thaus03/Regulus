@@ -117,10 +117,6 @@ impl Terminal {
                 .memory(|memory| memory.focused())
                 .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
             let keyboard_zoom = sftp_path_focused || !editing_text;
-            if keyboard_zoom {
-                ui.ctx()
-                    .options_mut(|options| options.zoom_with_keyboard = false);
-            }
             ui.input_mut(|input| {
                 input.events.retain(|event| {
                     let change = match event {

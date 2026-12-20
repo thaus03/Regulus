@@ -1022,8 +1022,6 @@ impl RegulusApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        ui.ctx()
-            .options_mut(|options| options.zoom_with_keyboard = true);
         let dir = self.config_path.as_deref().and_then(Path::parent);
         let new_host = ui
             .horizontal(|ui| {
@@ -1338,7 +1336,7 @@ mod tests {
     }
 
     #[test]
-    fn app_zoom_works_with_a_modal_over_the_selected_ssh_tab() {
+    fn shortcuts_do_not_zoom_the_app_with_a_modal_over_the_selected_ssh_tab() {
         for settings in [false, true] {
             let (ctx, mut app, _directory) = zoom_workspace();
             if settings {
@@ -1347,9 +1345,11 @@ mod tests {
                 app.help = Some(Help::Shortcuts);
             }
             workspace_frame(&ctx, &mut app, vec![]);
-            workspace_frame(&ctx, &mut app, vec![workspace_zoom_key()]);
+            for _ in 0..3 {
+                workspace_frame(&ctx, &mut app, vec![workspace_zoom_key()]);
+            }
             workspace_frame(&ctx, &mut app, vec![]);
-            assert_eq!(ctx.zoom_factor(), 1.1);
+            assert_eq!(ctx.zoom_factor(), 1.0);
         }
     }
 
@@ -1399,7 +1399,7 @@ mod tests {
         assert_eq!(app.ssh.active(), Some(ssh));
         assert!(app.rdp.active().is_none() && app.rdp.blocks_shortcuts());
         workspace_frame(&ctx, &mut app, vec![]);
-        assert_eq!(ctx.zoom_factor(), 1.1);
+        assert_eq!(ctx.zoom_factor(), 1.0);
     }
 
     #[test]
