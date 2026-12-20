@@ -141,8 +141,8 @@ impl Monitor {
                             |p| p.memory,
                             Color32::from_rgb(157, 112, 198),
                         );
-                        mounts_panel(mounts, self.sample.as_ref(), height);
-                        users_panel(users, self.sample.as_ref(), height);
+                        mounts_panel(mounts, self.sample.as_ref(), Some(height));
+                        users_panel(users, self.sample.as_ref(), Some(height));
                     });
                 } else {
                     ui.columns_const(|[cpu, memory]| {
@@ -155,9 +155,9 @@ impl Monitor {
                         );
                     });
                     ui.separator();
-                    mounts_panel(ui, self.sample.as_ref(), 180.0);
+                    mounts_panel(ui, self.sample.as_ref(), None);
                     ui.separator();
-                    users_panel(ui, self.sample.as_ref(), 180.0);
+                    users_panel(ui, self.sample.as_ref(), None);
                 }
             });
     }
@@ -240,7 +240,7 @@ fn summary(ui: &mut Ui, sample: &Sample) {
     }
 }
 
-fn mounts_panel(ui: &mut Ui, sample: Option<&Sample>, height: f32) {
+fn mounts_panel(ui: &mut Ui, sample: Option<&Sample>, height: Option<f32>) {
     ui.strong("Pontos de montagem");
     let Some(mounts) = sample
         .map(|sample| sample.mounts.as_slice())
@@ -281,7 +281,7 @@ fn mounts_panel(ui: &mut Ui, sample: Option<&Sample>, height: f32) {
     );
 }
 
-fn users_panel(ui: &mut Ui, sample: Option<&Sample>, height: f32) {
+fn users_panel(ui: &mut Ui, sample: Option<&Sample>, height: Option<f32>) {
     ui.strong("Usuários conectados");
     let Some(users) = sample.and_then(|s| s.users.as_ref()) else {
         ui.weak("Indisponível");
@@ -307,27 +307,29 @@ fn users_panel(ui: &mut Ui, sample: Option<&Sample>, height: f32) {
 fn list<T, const N: usize>(
     ui: &mut Ui,
     id: &'static str,
-    height: f32,
+    height: Option<f32>,
     headers: [&str; N],
     rows: &[T],
     row: impl Fn(&mut Ui, &T),
 ) {
-    egui::ScrollArea::both()
-        .id_salt(id)
-        .max_height((height - 50.0).max(0.0))
-        .min_scrolled_height(0.0)
-        .show(ui, |ui| {
-            egui::Grid::new(id).striped(true).show(ui, |ui| {
-                for header in headers {
-                    ui.strong(header);
-                }
+    let scroll = match height {
+        Some(height) => egui::ScrollArea::both()
+            .max_height((height - 50.0).max(0.0))
+            .min_scrolled_height(0.0),
+        None => egui::ScrollArea::horizontal(),
+    };
+    scroll.id_salt(id).show(ui, |ui| {
+        egui::Grid::new(id).striped(true).show(ui, |ui| {
+            for header in headers {
+                ui.strong(header);
+            }
+            ui.end_row();
+            for item in rows {
+                row(ui, item);
                 ui.end_row();
-                for item in rows {
-                    row(ui, item);
-                    ui.end_row();
-                }
-            });
+            }
         });
+    });
 }
 
 fn size_pair(used: u64, total: u64) -> String {
@@ -479,6 +481,31 @@ mod tests {
                 monitor.details(ui, 30.0);
                 let used = ui.cursor().top() - top - ui.spacing().item_spacing.y;
                 assert!((29.0..=31.0).contains(&used), "viewport used {used} pt");
+            });
+        });
+    }
+
+    #[test]
+    fn stacked_list_rows_extend_past_the_outer_viewport() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                let output = egui::ScrollArea::vertical()
+                    .max_height(40.0)
+                    .show(ui, |ui| {
+                        ui.add_space(100.0);
+                        list(
+                            ui,
+                            "stacked",
+                            None,
+                            ["Usuários"],
+                            &["Alice", "Bob"],
+                            |ui, name| {
+                                ui.label(*name);
+                            },
+                        );
+                    });
+                assert!(output.content_size.y > 130.0, "{:?}", output.content_size);
             });
         });
     }
