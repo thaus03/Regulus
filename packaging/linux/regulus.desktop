@@ -6,5 +6,6 @@ Comment=Desktop client for SSH, SFTP, and RDP
 Comment[pt_BR]=Cliente desktop para SSH, SFTP e RDP
 Exec=regulus
 Icon=regulus
+StartupWMClass=regulus
 Terminal=false
 Categories=Network;RemoteAccess;

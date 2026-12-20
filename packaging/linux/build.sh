@@ -29,5 +29,5 @@ linuxdeploy-x86_64.AppImage \
     --library /usr/lib/x86_64-linux-gnu/libxkbcommon.so.0 \
     --library /usr/lib/x86_64-linux-gnu/libxkbcommon-x11.so.0 \
     --desktop-file "$PWD/packaging/linux/regulus.desktop" \
-    --icon-file "$PWD/packaging/linux/regulus.svg" \
+    --icon-file "$PWD/crates/regulus-ui/assets/icons/regulus.svg" \
     --output appimage
