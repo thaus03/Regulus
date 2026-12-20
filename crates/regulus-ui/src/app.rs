@@ -29,6 +29,7 @@ pub struct RegulusApp {
     config_path: Option<PathBuf>,
     vault: Option<Vault>,
     vault_dialog: Option<VaultDialog>,
+    ssh_after_unlock: Option<Uuid>,
     dialog: Option<Dialog>,
     dialog_error: Option<String>,
     error: Option<String>,
@@ -1251,7 +1252,7 @@ impl RegulusApp {
         ) {
             return;
         }
-        if self.ssh.workspace(
+        let (showing_ssh, reconnect) = self.ssh.workspace(
             ui,
             self.dialog.is_some()
                 || self.vault_dialog.is_some()
@@ -1259,7 +1260,15 @@ impl RegulusApp {
                 || self.settings.is_some()
                 || self.rdp.blocks_shortcuts(),
             self.preferences,
-        ) {
+        );
+        if let Some(id) = reconnect
+            && let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
+        {
+            self.ssh
+                .reconnect(ui.ctx(), id, &self.config.entries, self.vault.as_ref(), dir);
+            ui.ctx().request_repaint();
+        }
+        if showing_ssh {
             return;
         }
         self.hosts(ui);
@@ -1323,12 +1332,23 @@ impl eframe::App for RegulusApp {
         self.show_sessions(ctx);
         egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
 
+        if let Some(id) = self.ssh.take_unlock_request() {
+            self.ssh_after_unlock = Some(id);
+            self.vault_dialog.get_or_insert_with(VaultDialog::default);
+        }
         let vault_was_unlocked = self.vault.as_ref().is_some_and(Vault::is_unlocked);
         if let Some(dialog) = &mut self.vault_dialog
             && let Some(vault) = &mut self.vault
         {
             if dialog.show(ctx, vault, &mut self.error) {
                 self.vault_dialog = None;
+                if let Some(id) = self.ssh_after_unlock.take()
+                    && vault.is_unlocked()
+                    && let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
+                {
+                    self.ssh
+                        .reconnect(ctx, id, &self.config.entries, Some(vault), dir);
+                }
             }
         } else {
             self.show_dialog(ctx);
