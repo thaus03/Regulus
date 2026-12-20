@@ -319,6 +319,13 @@ mod linux {
         }
 
         #[test]
+        fn selects_abnt2_after_the_active_xkb_group_changes() {
+            let rules = "evdev\0pc105\0us,br\0intl,abnt2\0\0";
+            assert_eq!(rules_layout(rules, 0), Some(0x0002_0409));
+            assert_eq!(rules_layout(rules, 1), Some(0x0001_0416));
+        }
+
+        #[test]
         fn maps_locale_regions_when_xkb_is_unavailable() {
             assert_eq!(layout_for_locale("pt_BR.UTF-8"), Some(0x0001_0416));
             assert_eq!(layout_for_locale("en_GB.UTF-8"), Some(0x0809));
