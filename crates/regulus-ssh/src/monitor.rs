@@ -22,14 +22,31 @@ if records=$(who); then
     printf "%s\n" "@users"
     now=$(date +%s)
     printf "%s\n" "$records" |
-    while read -r user tty day clock origin; do
+    while read -r user tty first second third origin; do
         [ -n "$user" ] || continue
-        since=$(date -d "$day $clock" +%s 2>/dev/null) || since=$now
+        case "$first" in
+            ????-??-??)
+                stamp="$first $second"
+                if [ -n "$origin" ]; then origin="$third $origin"; else origin="$third"; fi
+                ;;
+            *)
+                stamp="$first $second $third"
+                ;;
+        esac
+        since=$(date -d "$stamp" +%s 2>/dev/null) || since=$now
+        case "$first" in
+            ????-??-??) ;;
+            *)
+                if [ "$since" -gt "$now" ]; then
+                    since=$(date -d "$stamp last year" +%s 2>/dev/null) || since=$now
+                fi
+                ;;
+        esac
         printf "%s\t%s\t%s\t%s\n" "$user" "$tty" "$origin" "$(( since <= now ? now - since : 0 ))"
     done
 fi
 printf "%s\n" "@end"
-' "#;
+'"#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
@@ -364,6 +381,39 @@ fn add_user(users: &mut BTreeMap<String, User>, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_accepts_iso_and_month_name_who_output() {
+        use std::{fs, os::unix::fs::PermissionsExt, process::Command};
+
+        let dir = tempfile::tempdir().unwrap();
+        let who = dir.path().join("who");
+        fs::write(
+            &who,
+            concat!(
+                "#!/bin/sh\ncat <<'EOF'\n",
+                "iso pts/2 2001-12-19 13:42 (10.0.0.1)\n",
+                "month pts/3 Dec  19 13:42 (10.0.0.2)\n",
+                "local tty1 Dec 19 13:42\nEOF\n",
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(who, fs::Permissions::from_mode(0o700)).unwrap();
+        let output = Command::new("sh")
+            .args(["-c", COMMAND])
+            .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let (sample, _) = parse(&String::from_utf8(output.stdout).unwrap()).unwrap();
+        let users = sample.users.unwrap();
+        assert_eq!(users[0].origins, ["10.0.0.1"]);
+        assert_eq!(users[1].origins, ["tty1"]);
+        assert_eq!(users[2].origins, ["10.0.0.2"]);
+        assert!(users[0].oldest_seconds > 0);
+        assert_eq!(users[1].oldest_seconds, users[2].oldest_seconds);
+    }
 
     #[test]
     fn parses_linux_mounts_including_nfs_and_groups_user_sessions() {
