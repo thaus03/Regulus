@@ -873,7 +873,10 @@ mod tests {
     }
 
     fn sent_input(events: Vec<egui::Event>) -> Vec<Vec<u8>> {
-        let mut terminal = Terminal::default();
+        sent_input_to(&mut Terminal::default(), events)
+    }
+
+    fn sent_input_to(terminal: &mut Terminal, events: Vec<egui::Event>) -> Vec<Vec<u8>> {
         let ctx = egui::Context::default();
         let mut sent = Vec::new();
         let _ = ctx.run(
@@ -898,6 +901,26 @@ mod tests {
             },
         );
         sent
+    }
+
+    #[test]
+    fn clipboard_paste_follows_remote_bracketed_paste_mode() {
+        let mut terminal = Terminal::default();
+        let paste = |term: &mut Terminal| {
+            sent_input_to(term, vec![egui::Event::Paste("echo hello\nworld".into())])
+        };
+        let plain = [b"echo hello\rworld".to_vec()];
+        let bracketed = [b"\x1b[200~echo hello\nworld\x1b[201~".to_vec()];
+        assert_eq!(paste(&mut terminal), plain);
+        terminal.advance(b"\x1b[?20", TerminalColors::Dark);
+        assert_eq!(paste(&mut terminal), plain);
+        terminal.advance(b"04h", TerminalColors::Dark);
+        assert_eq!(paste(&mut terminal), bracketed);
+        terminal.advance(b"\x1b[?2004l", TerminalColors::Dark);
+        assert_eq!(paste(&mut terminal), plain);
+        terminal.advance(b"\x1b[?2004h", TerminalColors::Dark);
+        terminal.reset_for_connection();
+        assert_eq!(paste(&mut terminal), plain);
     }
 
     #[test]
