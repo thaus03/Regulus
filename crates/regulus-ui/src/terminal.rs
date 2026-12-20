@@ -59,6 +59,14 @@ pub enum TerminalInput {
     Paste(String),
 }
 
+enum ZoomInput {
+    ActiveTab {
+        allowed: bool,
+        sftp_path_focused: bool,
+    },
+    FocusedTerminal,
+}
+
 impl Default for Terminal {
     fn default() -> Self {
         let size = Size::default();
@@ -82,6 +90,13 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    pub fn reset_for_connection(&mut self) {
+        *self = Self {
+            zoom_size: self.zoom_size,
+            ..Self::default()
+        };
+    }
+
     pub fn advance(&mut self, bytes: &[u8], scheme: TerminalColors) -> Vec<Vec<u8>> {
         self.parser.advance(&mut self.term, bytes);
         self.replies
@@ -101,10 +116,21 @@ impl Terminal {
         &mut self,
         ui: &mut egui::Ui,
         focus: bool,
-        enabled: bool,
+        online: bool,
+        allow_input: bool,
+        sftp_path_focused: bool,
         preferences: Preferences,
     ) -> Vec<Vec<u8>> {
-        let input = self.show_input(ui, focus, enabled, preferences);
+        let input = self.show_with_zoom(
+            ui,
+            focus,
+            online && allow_input,
+            preferences,
+            ZoomInput::ActiveTab {
+                allowed: allow_input,
+                sftp_path_focused,
+            },
+        );
         self.encode_input(&input).collect()
     }
 
@@ -127,6 +153,17 @@ impl Terminal {
         enabled: bool,
         preferences: Preferences,
     ) -> Vec<TerminalInput> {
+        self.show_with_zoom(ui, focus, enabled, preferences, ZoomInput::FocusedTerminal)
+    }
+
+    fn show_with_zoom(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        enabled: bool,
+        preferences: Preferences,
+        zoom: ZoomInput,
+    ) -> Vec<TerminalInput> {
         let (outer, response) =
             ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
         self.focus_id = Some(response.id);
@@ -134,12 +171,19 @@ impl Terminal {
             response.request_focus();
         }
         let default_size = f32::from(preferences.terminal_size);
-        let keyboard_zoom = enabled && response.has_focus();
-        if keyboard_zoom {
-            ui.ctx()
-                .options_mut(|options| options.zoom_with_keyboard = false);
-        }
-        if enabled && (keyboard_zoom || response.hovered()) {
+        let (zoom_allowed, keyboard_zoom) = match zoom {
+            ZoomInput::ActiveTab {
+                allowed,
+                sftp_path_focused,
+            } => {
+                let editing_text = ui
+                    .memory(|memory| memory.focused())
+                    .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
+                (allowed, allowed && (sftp_path_focused || !editing_text))
+            }
+            ZoomInput::FocusedTerminal => (enabled, enabled && response.has_focus()),
+        };
+        if zoom_allowed && (keyboard_zoom || response.hovered()) {
             ui.input_mut(|input| {
                 input.events.retain(|event| {
                     let change = match event {
@@ -148,7 +192,7 @@ impl Terminal {
                             pressed: true,
                             modifiers,
                             ..
-                        } if keyboard_zoom && terminal_zoom_modifier(*modifiers) => match key {
+                        } if keyboard_zoom && zoom_modifier(*modifiers) => match key {
                             Key::Plus | Key::Equals => 1.0,
                             Key::Minus => -1.0,
                             Key::Num0 => {
@@ -161,10 +205,7 @@ impl Terminal {
                             unit,
                             delta,
                             modifiers,
-                        } if response.hovered()
-                            && terminal_zoom_modifier(*modifiers)
-                            && delta.y != 0.0 =>
-                        {
+                        } if response.hovered() && zoom_modifier(*modifiers) && delta.y != 0.0 => {
                             match unit {
                                 egui::MouseWheelUnit::Point => delta.y / 24.0,
                                 egui::MouseWheelUnit::Line => delta.y,
@@ -480,10 +521,6 @@ impl Terminal {
     }
 }
 
-fn terminal_zoom_modifier(modifiers: Modifiers) -> bool {
-    modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd
-}
-
 fn terminal_color(value: Color, colors: &Colors, scheme: TerminalColors) -> Color32 {
     let rgb = match value {
         Color::Spec(rgb) => rgb,
@@ -572,6 +609,10 @@ fn paste_bytes(text: &str, mode: TermMode) -> Vec<u8> {
     } else {
         text.replace("\r\n", "\r").replace('\n', "\r").into_bytes()
     }
+}
+
+fn zoom_modifier(modifiers: Modifiers) -> bool {
+    modifiers.ctrl && !modifiers.alt && !modifiers.mac_cmd
 }
 
 fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event> {
@@ -705,6 +746,7 @@ mod tests {
     #[test]
     fn multi_exec_zoom_resizes_only_the_focused_terminal() {
         let ctx = egui::Context::default();
+        crate::design::install(&ctx);
         let mut terminals = [Terminal::default(), Terminal::default()];
         let preferences = Preferences {
             terminal_custom_font: false,
@@ -717,7 +759,6 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    ctx.options_mut(|options| options.zoom_with_keyboard = true);
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             for (index, terminal) in terminals.iter_mut().enumerate() {
@@ -832,6 +873,8 @@ mod tests {
                         ui,
                         true,
                         true,
+                        true,
+                        false,
                         Preferences {
                             terminal_custom_font: false,
                             ..Preferences::default()
@@ -841,6 +884,80 @@ mod tests {
             },
         );
         sent
+    }
+
+    #[test]
+    fn zoom_shortcuts_change_only_the_terminal_grid_and_restore_the_default() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let mut other = Terminal::default();
+        let draw = |terminal: &mut Terminal, events, allow_input, default_size| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, egui::vec2(800.0, 600.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        assert!(
+                            terminal
+                                .show(
+                                    ui,
+                                    allow_input,
+                                    true,
+                                    allow_input,
+                                    false,
+                                    Preferences {
+                                        terminal_size: default_size,
+                                        terminal_custom_font: false,
+                                        ..Preferences::default()
+                                    },
+                                )
+                                .is_empty()
+                        );
+                    });
+                },
+            );
+            let Size {
+                cols,
+                rows,
+                width,
+                height,
+            } = terminal.size;
+            (cols, rows, width, height)
+        };
+        let modifiers = Modifiers::CTRL | Modifiers::COMMAND;
+        let key = |key| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let pointer = egui::Event::PointerMoved(egui::pos2(100.0, 100.0));
+        let wheel = |delta| egui::Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Line,
+            delta: egui::vec2(0.0, delta),
+            modifiers,
+        };
+        let base = draw(&mut terminal, vec![pointer.clone()], true, 14);
+        let larger = draw(&mut terminal, vec![key(Key::Equals)], true, 14);
+        assert!(larger.0 < base.0 && larger.1 < base.1);
+        assert_eq!(draw(&mut terminal, vec![key(Key::Minus)], true, 14), base);
+        let smaller = draw(&mut terminal, vec![wheel(-2.0)], true, 14);
+        assert!(smaller.0 > base.0 && smaller.1 > base.1);
+        assert_eq!(draw(&mut terminal, vec![wheel(2.0)], true, 14), base);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+
+        let larger = draw(&mut terminal, vec![key(Key::Plus)], true, 14);
+        terminal.reset_for_connection();
+        assert_eq!(draw(&mut terminal, vec![], true, 14), larger);
+        assert_eq!(draw(&mut other, vec![], true, 14), base);
+        assert_eq!(draw(&mut terminal, vec![wheel(3.0)], false, 14), larger);
+        let reset = draw(&mut terminal, vec![key(Key::Num0)], true, 16);
+        assert_eq!(reset, draw(&mut other, vec![], true, 16));
+        assert_eq!(ctx.zoom_factor(), 1.0);
     }
 
     #[test]
@@ -878,6 +995,8 @@ mod tests {
                         ui,
                         false,
                         true,
+                        true,
+                        false,
                         Preferences {
                             terminal_custom_font: false,
                             ..Preferences::default()
@@ -920,6 +1039,8 @@ mod tests {
                     ui,
                     true,
                     true,
+                    true,
+                    false,
                     Preferences {
                         terminal_custom_font: false,
                         ..Preferences::default()

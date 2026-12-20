@@ -889,8 +889,16 @@ impl RegulusApp {
                             ui.monospace(binding);
                             ui.end_row();
                         }
+                        for (label, binding) in [
+                            ("Zoom do terminal SSH", "Ctrl+roda / Ctrl+= / Ctrl+-"),
+                            ("Restaurar zoom do terminal SSH", "Ctrl+0"),
+                        ] {
+                            ui.label(label);
+                            ui.monospace(binding);
+                            ui.end_row();
+                        }
                     });
-                    ui.weak("Atalhos locais não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
+                    ui.weak("Os atalhos de navegação não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
                 }
                 Help::KnownHosts => {
                     ui.weak("Chaves SSH salvas pelo Regulus neste dispositivo.");
@@ -1014,8 +1022,6 @@ impl RegulusApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
-        ui.ctx()
-            .options_mut(|options| options.zoom_with_keyboard = true);
         let dir = self.config_path.as_deref().and_then(Path::parent);
         let new_host = ui
             .horizontal(|ui| {
@@ -1266,6 +1272,142 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn zoom_workspace() -> (egui::Context, RegulusApp, tempfile::TempDir) {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let directory = tempfile::tempdir().unwrap();
+        let mut app = RegulusApp {
+            config_path: Some(directory.path().join("sessions.toml")),
+            config: Config::from_toml(
+                r#"
+                [[entries]]
+                kind = "session"
+                id = "b0000000-0000-4000-8000-000000000001"
+                name = "SSH de teste"
+                [entries.target]
+                protocol = "ssh"
+                host = "ssh.example.test"
+                port = 22
+                [entries.target.auth]
+                auth_method = "password"
+                [[entries]]
+                kind = "session"
+                id = "b0000000-0000-4000-8000-000000000002"
+                name = "RDP de teste"
+                [entries.target]
+                protocol = "rdp"
+                host = "rdp.example.test"
+                port = 3389
+            "#,
+            )
+            .unwrap(),
+            ..Default::default()
+        };
+        app.connect(&ctx, app.config.entries[1].id());
+        app.connect(&ctx, app.config.entries[0].id());
+        (ctx, app, directory)
+    }
+
+    fn workspace_frame(
+        ctx: &egui::Context,
+        app: &mut RegulusApp,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(900.0, 650.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| app.show_workspace(ui));
+                app.show_help(ctx);
+                app.show_settings(ctx);
+                app.rdp.prompt(ctx);
+            },
+        )
+    }
+
+    fn workspace_zoom_key() -> egui::Event {
+        egui::Event::Key {
+            key: egui::Key::Equals,
+            physical_key: Some(egui::Key::Equals),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn shortcuts_do_not_zoom_the_app_with_a_modal_over_the_selected_ssh_tab() {
+        for settings in [false, true] {
+            let (ctx, mut app, _directory) = zoom_workspace();
+            if settings {
+                app.settings = Some((app.theme, app.preferences));
+            } else {
+                app.help = Some(Help::Shortcuts);
+            }
+            workspace_frame(&ctx, &mut app, vec![]);
+            for _ in 0..3 {
+                workspace_frame(&ctx, &mut app, vec![workspace_zoom_key()]);
+            }
+            workspace_frame(&ctx, &mut app, vec![]);
+            assert_eq!(ctx.zoom_factor(), 1.0);
+        }
+    }
+
+    #[test]
+    fn app_zoom_does_not_reach_ssh_when_renaming_an_inactive_rdp_tab() {
+        let (ctx, mut app, _directory) = zoom_workspace();
+        let ssh = app.ssh.active().unwrap();
+        let locate_text = |output: &egui::FullOutput, label: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                        Some(text.pos + text.galley.size() / 2.0)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        let click = |pos, button| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+        };
+        let output = workspace_frame(&ctx, &mut app, vec![]);
+        let rdp = locate_text(&output, "RDP de teste");
+        workspace_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(rdp)]);
+        workspace_frame(
+            &ctx,
+            &mut app,
+            click(rdp, egui::PointerButton::Secondary).to_vec(),
+        );
+        let output = workspace_frame(&ctx, &mut app, vec![]);
+        let rename = locate_text(&output, "Renomear aba");
+        workspace_frame(&ctx, &mut app, vec![egui::Event::PointerMoved(rename)]);
+        workspace_frame(
+            &ctx,
+            &mut app,
+            click(rename, egui::PointerButton::Primary)
+                .into_iter()
+                .chain([workspace_zoom_key()])
+                .collect(),
+        );
+        assert_eq!(app.ssh.active(), Some(ssh));
+        assert!(app.rdp.active().is_none() && app.rdp.blocks_shortcuts());
+        workspace_frame(&ctx, &mut app, vec![]);
+        assert_eq!(ctx.zoom_factor(), 1.0);
+    }
 
     #[test]
     fn minimum_window_toolbar_leaves_one_row_for_the_menus() {
