@@ -8,28 +8,28 @@ use crate::{Event, Events, Handler};
 const INTERVAL: Duration = Duration::from_secs(3);
 const TIMEOUT: Duration = Duration::from_secs(2);
 const OUTPUT_LIMIT: usize = 128 * 1024;
-const COMMAND: &str = r#"
+const COMMAND: &str = r#"sh -c '
 export LC_ALL=C TZ=UTC0
 [ "$(uname -s)" = Linux ] || exit 1
-printf '%s\n' '@linux'
-printf '%s\n' '@stat'; head -n 1 /proc/stat
-printf '%s\n' '@mem'; cat /proc/meminfo
-printf '%s\n' '@net'; cat /proc/net/dev
-printf '%s\n' '@uptime'; cat /proc/uptime
-printf '%s\n' '@load'; cat /proc/loadavg
-printf '%s\n' '@mounts'; timeout --foreground -s KILL 1 df -aPTk
+printf "%s\n" "@linux"
+printf "%s\n" "@stat"; head -n 1 /proc/stat
+printf "%s\n" "@mem"; cat /proc/meminfo
+printf "%s\n" "@net"; cat /proc/net/dev
+printf "%s\n" "@uptime"; cat /proc/uptime
+printf "%s\n" "@load"; cat /proc/loadavg
+printf "%s\n" "@mounts"; timeout --foreground -s KILL 1 df -aPTk
 if records=$(who); then
-    printf '%s\n' '@users'
+    printf "%s\n" "@users"
     now=$(date +%s)
-    printf '%s\n' "$records" |
+    printf "%s\n" "$records" |
     while read -r user tty day clock origin; do
         [ -n "$user" ] || continue
         since=$(date -d "$day $clock" +%s 2>/dev/null) || since=$now
-        printf '%s\t%s\t%s\t%s\n' "$user" "$tty" "$origin" "$(( since <= now ? now - since : 0 ))"
+        printf "%s\t%s\t%s\t%s\n" "$user" "$tty" "$origin" "$(( since <= now ? now - since : 0 ))"
     done
 fi
-printf '%s\n' '@end'
-"#;
+printf "%s\n" "@end"
+' "#;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Memory {
