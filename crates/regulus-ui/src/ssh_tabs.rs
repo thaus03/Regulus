@@ -314,28 +314,33 @@ impl Tab {
             .corner_radius(10)
             .inner_margin(6)
             .show(ui, |ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let label = if *receiving { "Recebendo" } else { "Excluído" };
-                    if ui
-                        .add_enabled(
-                            allow_input && connected,
-                            egui::Checkbox::new(receiving, label),
-                        )
-                        .changed()
-                    {
-                        ui.ctx().request_repaint();
-                    }
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(format!(
-                                "{}  {}",
-                                design::icons::TERMINAL_WINDOW,
-                                self.alias.as_deref().unwrap_or(&self.session.name)
-                            ))
-                            .truncate(),
-                        );
-                    });
-                });
+                let header = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                ui.allocate_ui_with_layout(
+                    header,
+                    egui::Layout::right_to_left(egui::Align::Center),
+                    |ui| {
+                        let label = if *receiving { "Recebendo" } else { "Excluído" };
+                        if ui
+                            .add_enabled(
+                                allow_input && connected,
+                                egui::Checkbox::new(receiving, label),
+                            )
+                            .changed()
+                        {
+                            ui.ctx().request_repaint();
+                        }
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.add(
+                                egui::Label::new(format!(
+                                    "{}  {}",
+                                    design::icons::TERMINAL_WINDOW,
+                                    self.alias.as_deref().unwrap_or(&self.session.name)
+                                ))
+                                .truncate(),
+                            );
+                        });
+                    },
+                );
                 match &self.status {
                     Status::Closed(error) => {
                         ui.weak(error);
@@ -939,6 +944,27 @@ mod tests {
     }
 
     #[test]
+    fn multi_exec_reserves_terminal_height_in_each_tile() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let mut tabs = multi_exec_tabs(3);
+        for tab in &mut tabs.tabs {
+            tab.status = Status::Connected;
+        }
+        tabs.select(tabs.tabs[0].id);
+        for width in [800.0, 550.0] {
+            draw_multi_exec(&ctx, &mut tabs, width);
+            for (index, tab) in tabs.tabs.iter().enumerate() {
+                let rows = tab.terminal.size.rows;
+                assert!(
+                    rows > 1,
+                    "tile {index} at width {width}: just {rows} terminal row"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn selecting_an_offscreen_terminal_scrolls_the_grid() {
         let ctx = egui::Context::default();
         let mut tabs = multi_exec_tabs(6);
@@ -973,6 +999,7 @@ mod tests {
             rect(first),
             rect(id)
         );
+        draw_multi_exec(&ctx, &mut tabs, 550.0);
         draw_multi_exec(&ctx, &mut tabs, 550.0);
         assert_eq!(tabs.tabs[1].terminal.focus_id, Some(id));
         assert!(
