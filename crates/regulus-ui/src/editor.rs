@@ -1,7 +1,7 @@
 use eframe::egui;
 use regulus_core::{
-    ConnectionSettings, RdpSettings, Session, SessionTarget, SshAuth, SshSettings, SshTunnel,
-    SshTunnelKind, Uuid,
+    ConnectionSettings, Entry, RdpSettings, Session, SessionTarget, SshAuth, SshSettings,
+    SshTunnel, SshTunnelKind, Uuid,
 };
 use zeroize::Zeroizing;
 
@@ -35,6 +35,7 @@ pub struct SessionEditor {
     domain: String,
     key_path: String,
     keepalive: String,
+    jump_hosts: Vec<Uuid>,
     tunnels: Vec<SshTunnel>,
     protocol: Protocol,
     auth: Auth,
@@ -56,6 +57,7 @@ impl SessionEditor {
             domain: String::new(),
             key_path: String::new(),
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
+            jump_hosts: Vec::new(),
             tunnels: Vec::new(),
             protocol: Protocol::Ssh,
             auth: Auth::Password,
@@ -73,6 +75,7 @@ impl SessionEditor {
             match &session.target {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
+                    editor.jump_hosts.clone_from(&settings.jump_hosts);
                     editor.tunnels.clone_from(&settings.tunnels);
                     match &settings.auth {
                         SshAuth::Password => {}
@@ -101,7 +104,7 @@ impl SessionEditor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str) {
+    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str, entries: &[Entry]) {
         let mut protocol = self.protocol;
         ui.horizontal_wrapped(|ui| {
             design::segmented(
@@ -175,8 +178,80 @@ impl SessionEditor {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
         }
         if protocol == Protocol::Ssh {
+            self.show_jump_hosts(ui, entries);
             self.show_tunnels(ui);
         }
+    }
+
+    fn show_jump_hosts(&mut self, ui: &mut egui::Ui, entries: &[Entry]) {
+        ui.separator();
+        ui.strong("Saltos SSH (ProxyJump)");
+        ui.weak("O primeiro salto é conectado antes dos demais. Cada host usa sua própria autenticação.");
+        let mut choices = Vec::new();
+        saved_ssh(entries, &mut choices);
+        let mut swap = None;
+        let mut remove = None;
+        for (index, id) in self.jump_hosts.iter().enumerate() {
+            ui.push_id(index, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let name = choices
+                        .iter()
+                        .find(|session| session.id == *id)
+                        .map_or("Host SSH indisponível", |session| &session.name);
+                    ui.label(format!("{}. {name}", index + 1));
+                    if ui
+                        .add_enabled(index > 0, egui::Button::new("↑"))
+                        .on_hover_text("Mover para cima")
+                        .clicked()
+                    {
+                        swap = Some((index, index - 1));
+                    }
+                    if ui
+                        .add_enabled(index + 1 < self.jump_hosts.len(), egui::Button::new("↓"))
+                        .on_hover_text("Mover para baixo")
+                        .clicked()
+                    {
+                        swap = Some((index, index + 1));
+                    }
+                    if ui.button("Remover").clicked() {
+                        remove = Some(index);
+                    }
+                });
+            });
+        }
+        if let Some(index) = remove {
+            self.jump_hosts.remove(index);
+        } else if let Some((a, b)) = swap {
+            self.jump_hosts.swap(a, b);
+        }
+        let mut choices = choices
+            .into_iter()
+            .filter(|session| {
+                self.existing != Some(session.id) && !self.jump_hosts.contains(&session.id)
+            })
+            .peekable();
+        if choices.peek().is_none() {
+            ui.weak("Nenhum outro host SSH salvo disponível.");
+            return;
+        }
+        let mut add = None;
+        egui::ComboBox::from_id_salt("jump-hosts")
+            .selected_text("Adicionar salto…")
+            .show_ui(ui, |ui| {
+                for session in choices {
+                    let address = session.target.connection();
+                    if ui
+                        .selectable_label(
+                            false,
+                            format!("{} · {} ({})", session.name, address.host, address.port),
+                        )
+                        .clicked()
+                    {
+                        add = Some(session.id);
+                    }
+                }
+            });
+        self.jump_hosts.extend(add);
     }
 
     fn show_tunnels(&mut self, ui: &mut egui::Ui) {
@@ -292,6 +367,7 @@ impl SessionEditor {
         let target = match self.protocol {
             Protocol::Ssh => SessionTarget::Ssh(SshSettings {
                 connection,
+                jump_hosts: self.jump_hosts.clone(),
                 tunnels: self.tunnels.clone(),
                 keepalive_seconds: self
                     .keepalive
@@ -336,6 +412,18 @@ impl SessionEditor {
     pub fn password(&self) -> Option<&Zeroizing<String>> {
         (self.accepts_password() && !self.forget_password && !self.password.is_empty())
             .then_some(&self.password)
+    }
+}
+
+fn saved_ssh<'a>(entries: &'a [Entry], result: &mut Vec<&'a Session>) {
+    for entry in entries {
+        match entry {
+            Entry::Folder(folder) => saved_ssh(&folder.entries, result),
+            Entry::Session(session) if matches!(session.target, SessionTarget::Ssh(_)) => {
+                result.push(session)
+            }
+            _ => {}
+        }
     }
 }
 
@@ -423,6 +511,7 @@ mod tests {
                     key_path: "id".into(),
                 },
                 keepalive_seconds: 30,
+                jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),
         };

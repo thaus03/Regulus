@@ -3,6 +3,7 @@ use eframe::egui::{self, Color32, FontData, FontDefinitions, FontFamily, FontId,
 pub use egui_phosphor::regular as icons;
 
 pub fn install(ctx: &egui::Context) {
+    ctx.options_mut(|options| options.zoom_with_keyboard = false);
     let mut fonts = FontDefinitions::default();
     egui_phosphor::add_to_fonts(&mut fonts, egui_phosphor::Variant::Regular);
     for (name, bytes, base, custom) in [

@@ -20,6 +20,7 @@ use russh::{
     },
 };
 use tokio::{
+    io::{AsyncRead, AsyncWrite},
     runtime::Runtime,
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
@@ -54,6 +55,8 @@ pub enum SshError {
     HostCertificate,
     #[error("Falha de E/S no SSH: {0}")]
     Io(#[from] io::Error),
+    #[error("Salto SSH {host}: {source}")]
+    Jump { host: String, source: Box<SshError> },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -88,7 +91,10 @@ pub enum Event {
         fingerprint: String,
         reply: oneshot::Sender<Trust>,
     },
-    Passphrase(oneshot::Sender<Option<Zeroizing<String>>>),
+    Passphrase {
+        host: String,
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+    },
     Connected,
     Tunnel {
         index: usize,
@@ -117,6 +123,11 @@ impl Events {
 
 pub struct SshClient(Runtime);
 
+pub struct Endpoint {
+    pub settings: SshSettings,
+    pub password: Option<Zeroizing<String>>,
+}
+
 impl SshClient {
     pub fn new() -> io::Result<Self> {
         tokio::runtime::Builder::new_multi_thread()
@@ -133,6 +144,23 @@ impl SshClient {
         size: Size,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Connection {
+        self.connect_via(
+            Endpoint { settings, password },
+            Vec::new(),
+            known_hosts,
+            size,
+            wake,
+        )
+    }
+
+    pub fn connect_via(
+        &self,
+        destination: Endpoint,
+        jumps: Vec<Endpoint>,
+        known_hosts: KnownHosts,
+        size: Size,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Connection {
         let (output, events) = mpsc::channel(64);
         let (input, commands) = mpsc::channel(64);
         let (resize, sizes) = watch::channel(size);
@@ -143,8 +171,8 @@ impl SshClient {
         };
         let task = self.0.spawn(async move {
             let result = run(
-                settings,
-                password,
+                destination,
+                jumps,
                 known_hosts,
                 &events_out,
                 commands,
@@ -271,11 +299,11 @@ impl client::Handler for Handler {
     }
 }
 
-struct SessionSocket(TcpStream);
+struct RootTransport(TcpStream);
 
-impl Drop for SessionSocket {
+impl Drop for RootTransport {
     fn drop(&mut self) {
-        // russh owns a separate task, including while the handshake is pending.
+        // russh runs separate session tasks, including during key exchange.
         let _ = self.0.shutdown(Shutdown::Both);
     }
 }
@@ -284,15 +312,26 @@ async fn timed_handshake(
     stream: tokio::net::TcpStream,
     config: client::Config,
     handler: Handler,
+    awaiting_trust: watch::Receiver<bool>,
+    limit: Duration,
+) -> Result<(client::Handle<Handler>, RootTransport), SshError> {
+    let socket = stream.into_std()?;
+    let root = RootTransport(socket.try_clone()?);
+    let stream = tokio::net::TcpStream::from_std(socket)?;
+    let session = exchange(stream, config, handler, awaiting_trust, limit).await?;
+    Ok((session, root))
+}
+
+async fn exchange(
+    stream: impl AsyncRead + AsyncWrite + Unpin + Send + 'static,
+    config: client::Config,
+    handler: Handler,
     mut awaiting_trust: watch::Receiver<bool>,
     limit: Duration,
-) -> Result<(client::Handle<Handler>, SessionSocket), SshError> {
-    let socket = stream.into_std()?;
-    let guard = SessionSocket(socket.try_clone()?);
-    let stream = tokio::net::TcpStream::from_std(socket)?;
+) -> Result<client::Handle<Handler>, SshError> {
     let handshake = client::connect_stream(Arc::new(config), stream, handler);
     tokio::pin!(handshake);
-    let result = loop {
+    loop {
         let waiting = *awaiting_trust.borrow_and_update();
         tokio::select! {
             biased;
@@ -304,8 +343,7 @@ async fn timed_handshake(
             }
             () = tokio::time::sleep(limit), if !waiting => return Err(SshError::HandshakeTimeout),
         }
-    };
-    result.map(|session| (session, guard))
+    }
 }
 
 fn credentials(settings: &SshSettings, password: Option<&str>) -> Result<(), SshError> {
@@ -348,6 +386,7 @@ async fn authenticate_agent<S: AgentStream + Unpin + Send>(
 
 async fn authenticate(
     session: &mut client::Handle<Handler>,
+    host: &str,
     username: &str,
     auth: SshAuth,
     password: Option<Zeroizing<String>>,
@@ -366,7 +405,12 @@ async fn authenticate(
                 Ok(key) => key,
                 Err(keys::Error::KeyIsEncrypted) => {
                     let (reply, receiver) = oneshot::channel();
-                    events.send(Event::Passphrase(reply)).await?;
+                    events
+                        .send(Event::Passphrase {
+                            host: host.into(),
+                            reply,
+                        })
+                        .await?;
                     let passphrase = receiver.await.ok().flatten().ok_or(SshError::Cancelled)?;
                     keys::load_secret_key(&key_path, Some(passphrase.as_str()))?
                 }
@@ -427,15 +471,14 @@ async fn await_terminal_request(
     }
 }
 
-async fn run(
-    settings: SshSettings,
-    password: Option<Zeroizing<String>>,
-    paths: KnownHosts,
+async fn open_endpoint(
+    Endpoint { settings, password }: Endpoint,
+    upstream: Option<&client::Handle<Handler>>,
+    routes: tunnels::RemoteRoutes,
+    paths: &KnownHosts,
     events: &Events,
-    mut input: mpsc::Receiver<Vec<u8>>,
-    mut sizes: watch::Receiver<Size>,
-    files: files::Commands,
-) -> Result<Option<u32>, SshError> {
+) -> Result<(client::Handle<Handler>, Option<RootTransport>), SshError> {
+    let limit = Duration::from_secs(15);
     credentials(&settings, password.as_ref().map(|value| value.as_str()))?;
     let address = settings.connection;
     let host = host_token(&address.host, address.port)?;
@@ -445,42 +488,93 @@ async fn run(
         ..Default::default()
     };
     paths.prioritize(&host, &mut config.preferred)?;
-    let stream = tokio::time::timeout(
-        Duration::from_secs(15),
-        tokio::net::TcpStream::connect((address.host.as_str(), address.port)),
-    )
-    .await
-    .map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::TimedOut,
-            "Tempo limite para conectar ao servidor SSH.",
-        )
-    })??;
     let (awaiting_trust, trust_state) = watch::channel(false);
-    let (routes, incoming) = tunnels::remote_routes();
     let handler = Handler {
-        host,
-        paths,
+        host: host.clone(),
+        paths: paths.clone(),
         events: events.clone(),
         awaiting_trust,
-        routes: routes.clone(),
+        routes,
     };
-    let (mut session, _socket) = timed_handshake(
-        stream,
-        config,
-        handler,
-        trust_state,
-        Duration::from_secs(15),
-    )
-    .await?;
+    let (mut session, root) = if let Some(upstream) = upstream {
+        let channel = tokio::time::timeout(
+            limit,
+            upstream.channel_open_direct_tcpip(
+                address.host.as_str(),
+                u32::from(address.port),
+                "127.0.0.1",
+                0,
+            ),
+        )
+        .await
+        .map_err(|_| SshError::HandshakeTimeout)??;
+        (
+            exchange(channel.into_stream(), config, handler, trust_state, limit).await?,
+            None,
+        )
+    } else {
+        let stream = tokio::time::timeout(
+            limit,
+            tokio::net::TcpStream::connect((address.host.as_str(), address.port)),
+        )
+        .await
+        .map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::TimedOut,
+                "Tempo limite para conectar ao servidor SSH.",
+            )
+        })??;
+        let (session, root) = timed_handshake(stream, config, handler, trust_state, limit).await?;
+        (session, Some(root))
+    };
     authenticate(
         &mut session,
+        &host,
         &address.username.ok_or(SshError::MissingUser)?,
         settings.auth,
         password,
         events,
     )
     .await?;
+    Ok((session, root))
+}
+
+async fn run(
+    mut destination: Endpoint,
+    jumps: Vec<Endpoint>,
+    paths: KnownHosts,
+    events: &Events,
+    mut input: mpsc::Receiver<Vec<u8>>,
+    mut sizes: watch::Receiver<Size>,
+    files: files::Commands,
+) -> Result<Option<u32>, SshError> {
+    let (routes, incoming) = tunnels::remote_routes();
+    let tunnel_rules = std::mem::take(&mut destination.settings.tunnels);
+    let mut chain = Vec::with_capacity(jumps.len());
+    let mut root = None;
+    for hop in jumps {
+        let address = &hop.settings.connection;
+        let host = format!("{}:{}", address.host, address.port);
+        let (session, transport) = open_endpoint(
+            hop,
+            chain.last(),
+            tunnels::remote_routes().0,
+            &paths,
+            events,
+        )
+        .await
+        .map_err(|source| SshError::Jump {
+            host,
+            source: Box::new(source),
+        })?;
+        chain.push(session);
+        if let Some(transport) = transport {
+            root = Some(transport);
+        }
+    }
+    let (session, destination_transport) =
+        open_endpoint(destination, chain.last(), routes.clone(), &paths, events).await?;
+    let _transport = root.or(destination_transport);
 
     let mut channel = session.channel_open_session().await?;
     let size = *sizes.borrow_and_update();
@@ -535,11 +629,14 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
-        () = tunnels::serve(Arc::clone(&session), settings.tunnels, routes, incoming, events) => Ok(None),
+        () = tunnels::serve(Arc::clone(&session), tunnel_rules, routes, incoming, events) => Ok(None),
     };
     let _ = session
         .disconnect(Disconnect::ByApplication, "", "en")
         .await;
+    for jump in chain.iter().rev() {
+        let _ = jump.disconnect(Disconnect::ByApplication, "", "en").await;
+    }
     result
 }
 
@@ -657,6 +754,7 @@ mod tests {
             },
             auth: SshAuth::Password,
             keepalive_seconds: 30,
+            jump_hosts: Vec::new(),
             tunnels: Vec::new(),
         };
         assert!(matches!(
