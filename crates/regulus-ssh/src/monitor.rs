@@ -17,7 +17,7 @@ printf '%s\n' '@mem'; cat /proc/meminfo
 printf '%s\n' '@net'; cat /proc/net/dev
 printf '%s\n' '@uptime'; cat /proc/uptime
 printf '%s\n' '@load'; cat /proc/loadavg
-printf '%s\n' '@mounts'; timeout 1 df -aPTk
+printf '%s\n' '@mounts'; timeout --foreground -s KILL 1 df -aPTk
 if records=$(who); then
     printf '%s\n' '@users'
     now=$(date +%s)
@@ -83,7 +83,7 @@ pub(super) async fn poll(session: &client::Handle<Handler>, events: &Events) {
         let open = session.channel_open_session();
         tokio::pin!(open);
         let bytes = match timeout_at(deadline, &mut open).await {
-            Ok(Ok(channel)) => collect(channel, deadline).await,
+            Ok(Ok(channel)) => collect(channel, deadline, events).await,
             Ok(Err(_)) => None,
             Err(_) => {
                 if events.send(Event::Monitor(None)).await.is_err() {
@@ -113,7 +113,11 @@ pub(super) async fn poll(session: &client::Handle<Handler>, events: &Events) {
     }
 }
 
-async fn collect(mut channel: Channel<client::Msg>, deadline: Instant) -> Option<Vec<u8>> {
+async fn collect(
+    mut channel: Channel<client::Msg>,
+    deadline: Instant,
+    events: &Events,
+) -> Option<Vec<u8>> {
     let result = timeout_at(deadline, async {
         channel.exec(true, COMMAND).await.ok()?;
         let mut output = Vec::new();
@@ -138,13 +142,26 @@ async fn collect(mut channel: Channel<client::Msg>, deadline: Instant) -> Option
         }
         (status == Some(0)).then_some(output)
     })
-    .await
-    .ok()
-    .flatten();
-    if result.is_none() {
-        let _ = timeout(Duration::from_millis(250), channel.close()).await;
+    .await;
+    match result {
+        Ok(Some(output)) => Some(output),
+        Ok(None) => {
+            let _ = timeout(Duration::from_millis(250), channel.close()).await;
+            None
+        }
+        Err(_) => {
+            if events.send(Event::Monitor(None)).await.is_ok() {
+                // Keep draining the old channel without buffering; a hard NFS mount can
+                // delay even SIGKILL. Do not launch another probe while that exec is open.
+                while let Some(message) = channel.wait().await {
+                    if matches!(message, ChannelMsg::Close | ChannelMsg::Failure) {
+                        break;
+                    }
+                }
+            }
+            None
+        }
     }
-    result
 }
 
 impl Sample {
