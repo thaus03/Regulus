@@ -48,6 +48,7 @@ pub struct Terminal {
     pub size: Size,
     pub has_focus: bool,
     pub focus_id: Option<egui::Id>,
+    received_output: bool,
     zoom_size: Option<f32>,
     term: Term<Listener>,
     parser: Processor,
@@ -77,6 +78,7 @@ impl Default for Terminal {
             size,
             has_focus: false,
             focus_id: None,
+            received_output: false,
             zoom_size: None,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
@@ -100,6 +102,7 @@ impl Terminal {
     }
 
     pub fn advance(&mut self, bytes: &[u8], scheme: TerminalColors) -> Vec<Vec<u8>> {
+        self.received_output |= !bytes.is_empty();
         self.parser.advance(&mut self.term, bytes);
         self.replies
             .try_iter()
@@ -151,6 +154,10 @@ impl Terminal {
             },
         );
         self.encode_input(&input).collect()
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.received_output
     }
 
     pub fn show_disconnected(

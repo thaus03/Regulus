@@ -271,11 +271,24 @@ impl Tab {
         allow_input: bool,
         preferences: Preferences,
     ) -> bool {
-        if let Status::Closed(error) = &self.status {
-            return self
-                .terminal
-                .show_disconnected(ui, error, allow_input, preferences);
-        }
+        let reconnect = if let Status::Closed(error) = &self.status {
+            if !self.terminal.has_output() {
+                return self
+                    .terminal
+                    .show_disconnected(ui, error, allow_input, preferences);
+            }
+            ui.horizontal(|ui| {
+                let reconnect = ui
+                    .add_enabled(allow_input, egui::Button::new("Reconectar"))
+                    .clicked();
+                ui.add(egui::Label::new(error).truncate())
+                    .on_hover_text(error);
+                reconnect
+            })
+            .inner
+        } else {
+            false
+        };
         let online = matches!(self.status, Status::Connected);
         self.show_tunnels(ui);
         self.show_input_warning(ui);
@@ -317,7 +330,7 @@ impl Tab {
                 }
             }
         }
-        false
+        reconnect
     }
 
     fn show_input_warning(&self, ui: &mut egui::Ui) {
@@ -1290,6 +1303,41 @@ mod tests {
                 .unwrap()
                 .contains("Desbloqueie o cofre")
         );
+    }
+
+    #[test]
+    fn disconnected_shell_keeps_its_terminal_with_a_reconnect_banner() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        let preferences = Preferences::default();
+        tab.terminal
+            .advance(b"Final output", preferences.terminal_colors);
+        tab.status = Status::Closed("O shell remoto encerrou (código 0).".into());
+
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(!tab.show(ui, true, true, preferences));
+            });
+        });
+        assert!(tab.terminal.has_focus);
+        for label in ["Reconectar", "O shell remoto encerrou (código 0)."] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == label
+            )));
+        }
+        let terminal_text: String = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().chars().count() == 1 => {
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(terminal_text.contains("Finaloutput"), "{terminal_text:?}");
     }
 
     #[test]
