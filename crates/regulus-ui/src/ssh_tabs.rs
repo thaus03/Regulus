@@ -689,7 +689,7 @@ impl SshTabs {
                     self.multi_exec.is_none(),
                     egui::Button::new(format!("{}  SFTP", design::icons::FOLDER_SIMPLE))
                         .selected(tab.files.open)
-                        .min_size(egui::vec2(82.0, 43.0)),
+                        .min_size(egui::vec2(82.0, design::TAB_HEIGHT)),
                 )
                 .on_hover_text("Alternar painel SFTP")
                 .clicked()
@@ -706,7 +706,7 @@ impl SshTabs {
         let active = self.multi_exec.is_some();
         let mut button = egui::Button::new("MultiExec")
             .selected(active)
-            .min_size(egui::vec2(82.0, 43.0));
+            .min_size(egui::vec2(82.0, design::TAB_HEIGHT));
         if active {
             button = button.stroke(egui::Stroke::new(1.0_f32, multi_exec_amber(ui)));
         }
