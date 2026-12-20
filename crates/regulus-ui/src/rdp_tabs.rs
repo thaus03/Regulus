@@ -144,7 +144,7 @@ impl RdpTabs {
             clipboard_owner: ClipboardOwner::default(),
         };
         let client = self.client.get_or_insert_with(|| RdpClient::new(dir));
-        tab.start(ctx, client, vault);
+        tab.start(ctx, client, vault, false);
         self.active = Some(tab.id);
         self.tabs.push(tab);
     }
@@ -248,7 +248,7 @@ impl RdpTabs {
                         match tab.refresh_session(entries) {
                             Ok(()) => {
                                 tab.release_input();
-                                tab.start(ui.ctx(), client, vault);
+                                tab.start(ui.ctx(), client, vault, false);
                             }
                             Err(error) => tab.status = error,
                         }
@@ -363,8 +363,14 @@ impl Tab {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context, client: &RdpClient, vault: Option<&Vault>) {
-        self.connection = None;
+    fn start(
+        &mut self,
+        ctx: &egui::Context,
+        client: &RdpClient,
+        vault: Option<&Vault>,
+        resize_reconnect: bool,
+    ) {
+        let previous = self.connection.take();
         self.certificate = None;
         self.texture = None;
         self.frame_size = None;
@@ -385,6 +391,7 @@ impl Tab {
                     password,
                     self.size,
                     self.client_keyboard.as_ref().unwrap().layout,
+                    previous.as_ref().filter(|_| resize_reconnect),
                     move || ctx.request_repaint(),
                 )
                 .map_err(|_| "Não foi possível iniciar a sessão RDP.".into())
@@ -564,7 +571,7 @@ impl Tab {
                 self.status = error;
             } else if !self.reconnect || vault.is_some_and(Vault::is_unlocked) {
                 self.size = size;
-                self.start(ui.ctx(), client, vault);
+                self.start(ui.ctx(), client, vault, self.reconnect && !restart);
             } else {
                 self.status = "Desbloqueie o cofre para reconectar na nova resolução.".into();
             }
