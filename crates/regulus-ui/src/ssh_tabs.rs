@@ -410,7 +410,8 @@ impl Tab {
         if settings.tunnels.is_empty() {
             return;
         }
-        let header_height = ui.spacing().interact_size.y + ui.spacing().item_spacing.y;
+        let spacing = ui.spacing().item_spacing.y;
+        let header_height = ui.spacing().interact_size.y + spacing;
         if ui.available_height() < reserved_height + header_height {
             return;
         }
@@ -424,15 +425,8 @@ impl Tab {
         } else {
             format!("Túneis SSH · {}", settings.tunnels.len())
         };
-        egui::CollapsingHeader::new(heading)
-            .id_salt("ssh-tunnels")
-            .default_open(true)
-            .show(ui, |ui| {
-                let height = ui.available_height() - reserved_height - ui.spacing().item_spacing.y;
-                if height < 1.0 {
-                    return;
-                }
-                egui::ScrollArea::vertical()
+        let show_list = |ui: &mut egui::Ui, height: f32| {
+            egui::ScrollArea::vertical()
                     .id_salt("tunnel-status")
                     .max_height(height.min(84.0))
                     .min_scrolled_height(0.0)
@@ -476,7 +470,20 @@ impl Tab {
                             });
                         }
                     });
+        };
+        let body_height = ui.available_height() - reserved_height - header_height - spacing;
+        if body_height < ui.text_style_height(&egui::TextStyle::Body) {
+            let width = ui.available_width().min(440.0);
+            ui.menu_button(heading, |ui| {
+                ui.set_width(width);
+                show_list(ui, 84.0);
             });
+        } else {
+            egui::CollapsingHeader::new(heading)
+                .id_salt("ssh-tunnels")
+                .default_open(true)
+                .show(ui, |ui| show_list(ui, body_height));
+        }
     }
 }
 
@@ -1179,6 +1186,84 @@ mod tests {
                 "workspace height {height}: only {rows} terminal rows"
             );
         }
+    }
+
+    #[test]
+    fn very_short_ssh_workspace_keeps_tunnel_errors_accessible() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected;
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        settings.tunnels = vec![regulus_core::SshTunnel {
+            listen_port: 4000,
+            kind: SshTunnelKind::Dynamic,
+        }];
+        tab.tunnel_status = vec![Some(Err("Porta ocupada.".into()))];
+        let preferences = Preferences::default();
+        let mut frame = |height, events| {
+            let mut compact_height = 0.0;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(568.0, height),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let spacing = ui.spacing().item_spacing.y;
+                        compact_height = height - ui.available_height()
+                            + tab.terminal.height_for_rows(ui, preferences, 4)
+                            + Monitor::collapsed_height(ui)
+                            + ui.spacing().interact_size.y
+                            + 1.5 * spacing;
+                        tab.show(ui, false, true, preferences);
+                    });
+                },
+            );
+            let locate = |label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        shape.clip_rect.contains_rect(rect).then(|| rect.center())
+                    }
+                    _ => None,
+                })
+            };
+            assert!(tab.terminal.size.rows >= 4);
+            (
+                compact_height,
+                locate("Túneis SSH · 1 com erro"),
+                locate("Porta ocupada.").is_some(),
+            )
+        };
+        let (height, _, error_visible) = frame(360.0, vec![]);
+        assert!(
+            error_visible,
+            "the expanded tunnel list should show its error at normal height"
+        );
+        let (_, button, _) = frame(height, vec![]);
+        let pos = button.expect("the tunnel controls should still fit");
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(height, vec![egui::Event::PointerMoved(pos)]);
+        frame(height, vec![click(true)]);
+        frame(height, vec![click(false)]);
+        assert!(
+            frame(height, vec![]).2,
+            "the tunnel error must be readable at compact height"
+        );
     }
 
     #[test]
