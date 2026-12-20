@@ -18,10 +18,10 @@ printf "%s\n" "@net"; cat /proc/net/dev
 printf "%s\n" "@uptime"; cat /proc/uptime
 printf "%s\n" "@load"; cat /proc/loadavg
 printf "%s\n" "@mounts"
+timeout -s KILL 1 true || exit 1
 timeout -s KILL 1 df -aPTk
 case "$?" in
-    0|124|137) ;;
-    *) exit 1 ;;
+    124|125|126|127|137) exit 1 ;;
 esac
 if records=$(who); then
     printf "%s\n" "@users"
@@ -398,7 +398,7 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     #[test]
-    fn probe_uses_portable_timeout_arguments_and_does_not_hide_rejection() {
+    fn probe_keeps_partial_df_output_but_rejects_timeout_failures() {
         use std::{fs, os::unix::fs::PermissionsExt, process::Command};
 
         let dir = tempfile::tempdir().unwrap();
@@ -407,28 +407,49 @@ mod tests {
             &timed,
             concat!(
                 "#!/bin/sh\n",
-                "[ \"$*\" = '-s KILL 1 df -aPTk' ] || exit 1\n",
                 "[ -z \"$REJECT_TIMEOUT\" ] || exit 1\n",
-                "printf '%s\\n' '/dev/test ext4 800 600 200 75% /'\n",
+                "case \"$*\" in\n",
+                "  '-s KILL 1 true') exit 0 ;;\n",
+                "  '-s KILL 1 df -aPTk') ;;\n",
+                "  *) exit 125 ;;\n",
+                "esac\n",
+                "[ -n \"$NO_MOUNTS\" ] || printf '%s\\n' '/dev/test ext4 800 600 200 75% /'\n",
+                "exit \"$DF_STATUS\"\n",
             ),
         )
         .unwrap();
         fs::set_permissions(timed, fs::Permissions::from_mode(0o700)).unwrap();
-        let run = |reject| {
+        let run = |reject, status: u8, no_mounts| {
             Command::new("sh")
                 .args(["-c", COMMAND])
                 .env("PATH", format!("{}:/usr/bin:/bin", dir.path().display()))
                 .env("REJECT_TIMEOUT", reject)
+                .env("DF_STATUS", status.to_string())
+                .env("NO_MOUNTS", no_mounts)
                 .output()
                 .unwrap()
         };
-        let accepted = run("");
+        let accepted = run("", 1, "");
         assert!(accepted.status.success());
         let output = String::from_utf8(accepted.stdout).unwrap();
         assert_eq!(parse(&output).unwrap().0.mounts[0].device, "/dev/test");
-        let rejected = run("1");
+        let empty = run("", 1, "1");
+        assert!(empty.status.success());
+        assert!(
+            parse(&String::from_utf8(empty.stdout).unwrap())
+                .unwrap()
+                .0
+                .mounts
+                .is_empty()
+        );
+        let rejected = run("1", 0, "");
         assert!(!rejected.status.success());
         assert!(parse(&String::from_utf8(rejected.stdout).unwrap()).is_none());
+        for status in [124, 125, 126, 127, 137] {
+            let rejected = run("", status, "");
+            assert!(!rejected.status.success());
+            assert!(parse(&String::from_utf8(rejected.stdout).unwrap()).is_none());
+        }
     }
 
     #[cfg(target_os = "linux")]
