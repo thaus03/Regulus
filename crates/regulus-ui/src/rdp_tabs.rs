@@ -554,6 +554,8 @@ impl Tab {
                 #[cfg(any(windows, target_os = "linux"))]
                 {
                     let ime = ui.checkbox(&mut self.use_ime, "IME local");
+                    #[cfg(windows)]
+                    let ime = ime.on_hover_text(self.native_keyboard.diagnostic());
                     focus_canvas = ime.changed();
                     toolbar_key_activation |= focus_canvas && activated_without_pointer(&ime);
                 }
@@ -696,7 +698,7 @@ impl Tab {
         }
         let (mut events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
         #[cfg(windows)]
-        if native {
+        if !self.use_ime {
             self.forward_native_keys();
         }
         if toolbar_key_activation {
