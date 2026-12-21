@@ -1,7 +1,9 @@
 use std::collections::BTreeMap;
 
 use eframe::egui::{self, Event, Key, Modifiers};
-use regulus_rdp::{KeyboardLocks, MouseButton, MousePosition, Operation, Scancode};
+use regulus_rdp::{
+    ClipboardShortcut, KeyboardLocks, MouseButton, MousePosition, Operation, Scancode,
+};
 
 #[derive(Default)]
 pub struct Keyboard {
@@ -108,7 +110,8 @@ impl Keyboard {
 
     pub fn copy_or_cut(
         &mut self,
-        cut: bool,
+        shortcut: ClipboardShortcut,
+        keyboard_layout: u32,
         mut modifiers: Modifiers,
         right_alt: bool,
         operations: &mut Vec<Operation>,
@@ -117,7 +120,7 @@ impl Keyboard {
         let right_alt = modifiers.alt && right_alt;
         modifiers.alt &= !right_alt;
         self.modifiers(modifiers, right_alt, operations);
-        let key = Scancode::from_u16(if cut { 0x2d } else { 0x2e });
+        let key = shortcut.scancode(keyboard_layout);
         operations.extend([Operation::KeyPressed(key), Operation::KeyReleased(key)]);
         self.modifiers(previous.0, previous.1, operations);
     }
@@ -285,10 +288,21 @@ mod tests {
 
     #[test]
     fn copy_and_cut_preserve_shift() {
-        for (cut, code) in [(false, 0x2e), (true, 0x2d)] {
+        for (shortcut, layout, code) in [
+            (ClipboardShortcut::Copy, 0x0409, 0x2e),
+            (ClipboardShortcut::Cut, 0x0409, 0x2d),
+            (ClipboardShortcut::Copy, 0x0001_0409, 0x17),
+            (ClipboardShortcut::Cut, 0x0001_0409, 0x30),
+        ] {
             let mut keyboard = Keyboard::default();
             let mut ops = Vec::new();
-            keyboard.copy_or_cut(cut, Modifiers::CTRL | Modifiers::SHIFT, false, &mut ops);
+            keyboard.copy_or_cut(
+                shortcut,
+                layout,
+                Modifiers::CTRL | Modifiers::SHIFT,
+                false,
+                &mut ops,
+            );
             assert!(matches!(
                 ops.as_slice(),
                 [Operation::KeyPressed(ctrl), Operation::KeyPressed(shift), Operation::KeyPressed(key), Operation::KeyReleased(released), Operation::KeyReleased(ctrl_up), Operation::KeyReleased(shift_up)]

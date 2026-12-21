@@ -114,6 +114,26 @@ pub struct PasteModifiers {
     pub right_alt: bool,
 }
 
+#[derive(Clone, Copy)]
+pub enum ClipboardShortcut {
+    Copy,
+    Cut,
+    Paste,
+}
+
+impl ClipboardShortcut {
+    pub fn scancode(self, keyboard_layout: u32) -> Scancode {
+        Scancode::from_u16(match (self, keyboard_layout) {
+            (Self::Copy, 0x0001_0409) => 0x17,
+            (Self::Cut, 0x0001_0409) => 0x30,
+            (Self::Paste, 0x0001_0409) => 0x34,
+            (Self::Copy, _) => 0x2e,
+            (Self::Cut, _) => 0x2d,
+            (Self::Paste, _) => 0x2f,
+        })
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct KeyboardLocks {
     pub scroll: bool,
@@ -228,7 +248,7 @@ impl RdpClient {
                         establish(settings, password, size, keyboard_layout, trust, &tx, &wake)
                             .await?;
                     notify(&tx, &wake, Event::Connected);
-                    run(framed, result, rx, &tx, &frames_tx, &wake).await
+                    run(framed, result, rx, &tx, &frames_tx, &wake, keyboard_layout).await
                 };
                 runtime.block_on(async {
                 tokio::select! {
@@ -504,7 +524,9 @@ async fn run(
     events: &mpsc::UnboundedSender<Event>,
     frames: &watch::Sender<Option<Arc<Frame>>>,
     wake: &impl Fn(),
+    keyboard_layout: u32,
 ) -> Result<()> {
+    let paste_key = ClipboardShortcut::Paste.scancode(keyboard_layout);
     let mut image = new_image(result.desktop_size)?;
     let mut stage = ActiveStageBuilder {
         static_channels: result.static_channels,
@@ -541,7 +563,7 @@ async fn run(
                     };
                     if clipboard.already_accepted(&text) {
                         if let Some(paste) = paste {
-                            paste_keys(&mut stage, &mut image, &mut input, paste.modifiers)?
+                            paste_keys(&mut stage, &mut image, &mut input, paste.modifiers, paste_key)?
                         } else {
                             Vec::new()
                         }
@@ -554,7 +576,7 @@ async fn run(
                         Vec::new()
                     }
                 }
-                Some(Command::PasteRemote(modifiers)) => paste_keys(&mut stage, &mut image, &mut input, modifiers)?,
+                Some(Command::PasteRemote(modifiers)) => paste_keys(&mut stage, &mut image, &mut input, modifiers, paste_key)?,
                 Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
                 Some(Command::SynchronizeKeyboard(locks)) => {
                     let keys = lock_sync.events(&input, locks);
@@ -617,7 +639,7 @@ async fn run(
         if let Some(modifiers) =
             drain_clipboard(&mut framed, &mut stage, &mut clipboard, events, wake).await?
         {
-            for output in paste_keys(&mut stage, &mut image, &mut input, modifiers)? {
+            for output in paste_keys(&mut stage, &mut image, &mut input, modifiers, paste_key)? {
                 if let ActiveStageOutput::ResponseFrame(bytes) = output {
                     write(&mut framed, &bytes).await?;
                 }
@@ -681,20 +703,27 @@ fn paste_keys(
     image: &mut DecodedImage,
     input: &mut Database,
     modifiers: PasteModifiers,
+    key: Scancode,
 ) -> Result<Vec<ActiveStageOutput>> {
     stage
-        .process_fastpath_input(image, paste_key_events(input, modifiers).as_ref())
+        .process_fastpath_input(image, paste_key_events(input, modifiers, key).as_ref())
         .map_err(|_| SESSION_ERROR)
 }
 
 fn paste_key_events(
     input: &mut Database,
     modifiers: PasteModifiers,
+    key: Scancode,
 ) -> impl AsRef<[FastPathInputEvent]> + use<> {
-    let v = Scancode::from_u16(0x2f);
+    let left_shift_held = input.is_key_pressed(Scancode::from_u16(0x2a));
+    let right_shift_held = input.is_key_pressed(Scancode::from_u16(0x36));
     let changes = [
         (0x1d, true),
-        (0x2a, modifiers.shift),
+        (
+            0x2a,
+            modifiers.shift && (left_shift_held || !right_shift_held),
+        ),
+        (0x36, modifiers.shift && right_shift_held),
         (0x38, modifiers.alt && !modifiers.right_alt),
         (0xe038, modifiers.right_alt),
     ]
@@ -713,7 +742,7 @@ fn paste_key_events(
         changes
             .into_iter()
             .filter_map(|(key, wanted, held)| transition((key, held, wanted)))
-            .chain([Operation::KeyPressed(v), Operation::KeyReleased(v)])
+            .chain([Operation::KeyPressed(key), Operation::KeyReleased(key)])
             .chain(changes.into_iter().rev().filter_map(transition)),
     )
 }
@@ -950,7 +979,11 @@ mod tests {
             alt: true,
             ..PasteModifiers::default()
         };
-        let events = paste_key_events(&mut input, modifiers);
+        let events = paste_key_events(
+            &mut input,
+            modifiers,
+            ClipboardShortcut::Paste.scancode(0x0409),
+        );
         assert_eq!(
             events.as_ref(),
             [
@@ -975,7 +1008,11 @@ mod tests {
             shift: true,
             ..PasteModifiers::default()
         };
-        let events = paste_key_events(&mut input, modifiers);
+        let events = paste_key_events(
+            &mut input,
+            modifiers,
+            ClipboardShortcut::Paste.scancode(0x0409),
+        );
         assert_eq!(
             events.as_ref(),
             [
@@ -990,6 +1027,62 @@ mod tests {
         assert!(input.is_key_pressed(ctrl));
         assert!(input.is_key_pressed(alt));
         assert!(!input.is_key_pressed(shift));
+    }
+
+    #[test]
+    fn dvorak_paste_sends_ctrl_with_the_physical_period_key() {
+        use FastPathInputEvent::KeyboardEvent;
+
+        let mut input = Database::new();
+        let events = paste_key_events(
+            &mut input,
+            PasteModifiers::default(),
+            ClipboardShortcut::Paste.scancode(0x0001_0409),
+        );
+        assert_eq!(
+            events.as_ref(),
+            [
+                KeyboardEvent(KeyboardFlags::empty(), 0x1d),
+                KeyboardEvent(KeyboardFlags::empty(), 0x34),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x34),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x1d),
+            ]
+        );
+    }
+
+    #[test]
+    fn paste_releases_and_restores_right_shift_only_for_a_plain_paste() {
+        use FastPathInputEvent::KeyboardEvent;
+
+        let mut input = Database::new();
+        let [ctrl, left_shift, right_shift, key] = [0x1d, 0x2a, 0x36, 0x2f].map(Scancode::from_u16);
+        input.apply([Operation::KeyPressed(right_shift)]);
+        for shift in [false, true] {
+            let events = paste_key_events(
+                &mut input,
+                PasteModifiers {
+                    shift,
+                    ..PasteModifiers::default()
+                },
+                key,
+            );
+            let mut expected = vec![KeyboardEvent(KeyboardFlags::empty(), 0x1d)];
+            if !shift {
+                expected.push(KeyboardEvent(KeyboardFlags::RELEASE, 0x36));
+            }
+            expected.extend([
+                KeyboardEvent(KeyboardFlags::empty(), 0x2f),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x2f),
+            ]);
+            if !shift {
+                expected.push(KeyboardEvent(KeyboardFlags::empty(), 0x36));
+            }
+            expected.push(KeyboardEvent(KeyboardFlags::RELEASE, 0x1d));
+            assert_eq!(events.as_ref(), expected);
+            assert!(input.is_key_pressed(right_shift));
+            assert!(!input.is_key_pressed(left_shift));
+            assert!(!input.is_key_pressed(ctrl));
+        }
     }
 
     #[test]

@@ -1366,6 +1366,9 @@ impl RegulusApp {
 
 impl eframe::App for RegulusApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        #[cfg(windows)]
+        self.rdp
+            .set_native_window(crate::rdp_native_keyboard::window(_frame));
         if let Some(activation) = &mut self.activation {
             activation.update(ctx);
         }

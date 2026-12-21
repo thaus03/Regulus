@@ -6,12 +6,14 @@ use std::{
 use eframe::egui;
 use regulus_core::{Entry, RdpSettings, Session, SessionTarget, Uuid};
 use regulus_rdp::{
-    Command, Connection, Event, MouseButton, MousePosition, Operation, PasteModifiers, RdpClient,
-    Size, Trust, WheelRotations,
+    ClipboardShortcut, Command, Connection, Event, MouseButton, MousePosition, Operation,
+    PasteModifiers, RdpClient, Size, Trust, WheelRotations,
 };
 use regulus_vault::Vault;
 use zeroize::Zeroizing;
 
+#[cfg(windows)]
+use crate::rdp_native_keyboard;
 use crate::{
     design::{self, ConnectionStatus, TabAction},
     rdp_input::Keyboard,
@@ -25,6 +27,8 @@ pub struct RdpTabs {
     tabs: Vec<Tab>,
     active: Option<Uuid>,
     rename: Option<(Uuid, String)>,
+    #[cfg(windows)]
+    native_window: windows_sys::Win32::Foundation::HWND,
 }
 
 struct Certificate {
@@ -48,9 +52,13 @@ struct Tab {
     layout: Option<(Size, Instant)>,
     reconnect: bool,
     keyboard: Keyboard,
+    #[cfg(windows)]
+    native_keyboard: rdp_native_keyboard::Keyboard,
     client_keyboard: Option<ClientKeyboard>,
-    #[cfg(target_os = "linux")]
+    #[cfg(any(windows, target_os = "linux"))]
     use_ime: bool,
+    #[cfg(windows)]
+    native_active: bool,
     input_active: bool,
     clipboard: Option<String>,
     clipboard_owner: ClipboardOwner,
@@ -120,6 +128,7 @@ impl RdpTabs {
         vault: Option<&Vault>,
         dir: &Path,
     ) {
+        self.hide();
         let size = Size::new(1024, 768);
         let mut tab = Tab {
             id: Uuid::new_v4(),
@@ -136,9 +145,13 @@ impl RdpTabs {
             layout: None,
             reconnect: false,
             keyboard: Keyboard::default(),
+            #[cfg(windows)]
+            native_keyboard: rdp_native_keyboard::Keyboard::default(),
             client_keyboard: None,
-            #[cfg(target_os = "linux")]
+            #[cfg(any(windows, target_os = "linux"))]
             use_ime: false,
+            #[cfg(windows)]
+            native_active: false,
             input_active: false,
             clipboard: None,
             clipboard_owner: ClipboardOwner::default(),
@@ -270,7 +283,9 @@ impl RdpTabs {
         vault: Option<&Vault>,
         blocked: bool,
     ) -> bool {
-        let allow_input = !blocked && !self.tabs.iter().any(|tab| tab.certificate.is_some());
+        let allow_input = !blocked
+            && self.rename.is_none()
+            && !self.tabs.iter().any(|tab| tab.certificate.is_some());
         let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) else {
             return false;
         };
@@ -278,12 +293,25 @@ impl RdpTabs {
             return false;
         };
         ui.push_id(tab.id, |ui| {
-            tab.show(ui, client, entries, vault, allow_input);
+            tab.show(
+                ui,
+                client,
+                entries,
+                vault,
+                allow_input,
+                #[cfg(windows)]
+                self.native_window,
+            );
             if allow_input {
                 tab.mirror_clipboard(ui.ctx());
             }
         });
         true
+    }
+
+    #[cfg(windows)]
+    pub fn set_native_window(&mut self, window: windows_sys::Win32::Foundation::HWND) {
+        self.native_window = window;
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) -> bool {
@@ -371,6 +399,12 @@ impl Tab {
         resize_reconnect: bool,
     ) {
         let previous = self.connection.take();
+        if self.input_active
+            && let Some(connection) = &previous
+        {
+            connection.send(Command::ReleaseInput);
+        }
+        self.release_input();
         self.certificate = None;
         self.texture = None;
         self.frame_size = None;
@@ -479,6 +513,15 @@ impl Tab {
     }
 
     fn release_input(&mut self) {
+        #[cfg(windows)]
+        {
+            self.native_keyboard.disable();
+            self.native_active = false;
+        }
+        self.release_remote_input();
+    }
+
+    fn release_remote_input(&mut self) {
         if self.input_active {
             self.send(Command::ReleaseInput);
             self.keyboard.reset();
@@ -502,14 +545,15 @@ impl Tab {
         entries: &[Entry],
         vault: Option<&Vault>,
         allow_input: bool,
+        #[cfg(windows)] native_window: windows_sys::Win32::Foundation::HWND,
     ) {
         let mut fallback = false;
         let mut restart = false;
         let mut share_clipboard = false;
         let mut toolbar_key_activation = false;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(windows, target_os = "linux"))]
         let mut focus_canvas = false;
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(windows, target_os = "linux")))]
         let focus_canvas = false;
         ui.horizontal(|ui| {
             ui.label(&self.status);
@@ -519,9 +563,11 @@ impl Tab {
                 let share = ui.button("Enviar área de transferência");
                 share_clipboard = share.clicked();
                 toolbar_key_activation = share_clipboard && activated_without_pointer(&share);
-                #[cfg(target_os = "linux")]
+                #[cfg(any(windows, target_os = "linux"))]
                 {
                     let ime = ui.checkbox(&mut self.use_ime, "IME local");
+                    #[cfg(windows)]
+                    let ime = ime.on_hover_text(self.native_keyboard.diagnostic());
                     focus_canvas = ime.changed();
                     toolbar_key_activation |= focus_canvas && activated_without_pointer(&ime);
                 }
@@ -577,6 +623,7 @@ impl Tab {
             }
         }
         let (Some(texture), Some(remote)) = (&self.texture, self.frame_size) else {
+            self.release_input();
             return;
         };
         let (canvas, response) = ui.allocate_exact_size(space, egui::Sense::click_and_drag());
@@ -610,19 +657,35 @@ impl Tab {
             && self.connected
             && response.has_focus()
             && ui.input(|state| state.focused);
+        #[cfg(windows)]
+        if ui.input(|state| state.events.contains(&egui::Event::WindowFocused(false))) {
+            self.release_input();
+        }
         if !focused {
             self.release_input();
             return;
         }
-        self.input_active = true;
-        if let Some(locks) = self
-            .client_keyboard
-            .as_ref()
-            .and_then(ClientKeyboard::locks)
-            && self.keyboard.changed_locks(locks)
-        {
-            self.send(Command::SynchronizeKeyboard(locks));
+        #[cfg(windows)]
+        let (native, native_started) = {
+            let native = if self.use_ime {
+                self.native_keyboard.disable();
+                false
+            } else {
+                self.native_keyboard.enable(native_window)
+            };
+            let changed = self.native_active != native;
+            if changed {
+                self.release_remote_input();
+                self.native_active = native;
+            }
+            (native, changed && native)
+        };
+        #[cfg(not(windows))]
+        let native = false;
+        if !native || !self.input_active {
+            self.sync_locks();
         }
+        self.input_active = true;
         ui.memory_mut(|memory| {
             memory.set_focus_lock_filter(
                 response.id,
@@ -637,7 +700,7 @@ impl Tab {
         #[cfg(target_os = "linux")]
         let use_ime = self.use_ime;
         #[cfg(not(target_os = "linux"))]
-        let use_ime = true;
+        let use_ime = !native;
         if use_ime {
             ui.ctx().output_mut(|output| {
                 output.ime = Some(egui::output::IMEOutput {
@@ -647,6 +710,17 @@ impl Tab {
             });
         }
         let (mut events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        #[cfg(windows)]
+        if native_started {
+            let held = self.native_keyboard.restore_modifiers(modifiers.ctrl);
+            if !held.is_empty() {
+                self.send(Command::Input(held));
+            }
+        }
+        #[cfg(windows)]
+        if !self.use_ime {
+            self.forward_native_keys();
+        }
         if toolbar_key_activation {
             remove_toolbar_keys(&mut events);
         }
@@ -723,8 +797,22 @@ impl Tab {
                         following,
                         modifiers,
                     );
-                    self.keyboard
-                        .copy_or_cut(cut, modifiers, right_alt, &mut operations);
+                    let shortcut = if cut {
+                        ClipboardShortcut::Cut
+                    } else {
+                        ClipboardShortcut::Copy
+                    };
+                    let layout = self
+                        .client_keyboard
+                        .as_ref()
+                        .map_or(0, |keyboard| keyboard.layout);
+                    self.keyboard.copy_or_cut(
+                        shortcut,
+                        layout,
+                        modifiers,
+                        right_alt,
+                        &mut operations,
+                    );
                 }
                 egui::Event::PointerMoved(pos) if rect.contains(*pos) || response.dragged() => {
                     operations.push(Operation::MouseMove(pointer(rect, remote, *pos)));
@@ -746,7 +834,11 @@ impl Tab {
                         pointer(rect, remote, *pos),
                         button,
                         *pressed,
-                        *modifiers,
+                        if native {
+                            egui::Modifiers::NONE
+                        } else {
+                            *modifiers
+                        },
                         &mut operations,
                     );
                 }
@@ -769,6 +861,58 @@ impl Tab {
             }
         }
         operations.extend(self.keyboard.release_modifiers(modifiers, right_alt));
+        if !operations.is_empty() {
+            self.send(Command::Input(operations));
+        }
+    }
+
+    fn sync_locks(&mut self) {
+        if let Some(locks) = self
+            .client_keyboard
+            .as_ref()
+            .and_then(ClientKeyboard::locks)
+            && self.keyboard.changed_locks(locks)
+        {
+            self.send(Command::SynchronizeKeyboard(locks));
+        }
+    }
+
+    #[cfg(windows)]
+    fn forward_native_keys(&mut self) {
+        use rdp_native_keyboard::Input;
+        let mut operations = Vec::new();
+        for event in self.native_keyboard.take_input() {
+            match event {
+                Input::Key(operation) => operations.push(operation),
+                Input::Text(character) => operations.extend([
+                    Operation::UnicodeKeyPressed(character),
+                    Operation::UnicodeKeyReleased(character),
+                ]),
+                Input::Paste(modifiers) => {
+                    if !operations.is_empty() {
+                        self.send(Command::Input(std::mem::take(&mut operations)));
+                    }
+                    let command = match local_clipboard_text() {
+                        Ok(Some(text)) => Some(self.clipboard_owner.paste(&text, modifiers)),
+                        Ok(None) if self.clipboard_owner.retains_remote(None) => {
+                            Some(Command::PasteRemote(modifiers))
+                        }
+                        _ => None,
+                    };
+                    if let Some(command) = command {
+                        self.send(command);
+                    }
+                }
+                Input::Reset => {
+                    if !operations.is_empty() {
+                        self.send(Command::Input(std::mem::take(&mut operations)));
+                    }
+                    self.send(Command::ReleaseInput);
+                    self.keyboard.reset();
+                    self.sync_locks();
+                }
+            }
+        }
         if !operations.is_empty() {
             self.send(Command::Input(operations));
         }
@@ -901,7 +1045,15 @@ mod tests {
             let mut draw = |input| {
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        tabs.tabs[0].show(ui, tabs.client.as_ref().unwrap(), &[], None, true);
+                        tabs.tabs[0].show(
+                            ui,
+                            tabs.client.as_ref().unwrap(),
+                            &[],
+                            None,
+                            true,
+                            #[cfg(windows)]
+                            std::ptr::null_mut(),
+                        );
                     });
                 });
                 tabs.blocks_shortcuts()

@@ -10,6 +10,8 @@ mod instance;
 mod preferences;
 mod rdp_input;
 mod rdp_layout;
+#[cfg(windows)]
+mod rdp_native_keyboard;
 mod rdp_tabs;
 mod secret_input;
 mod sessions;
@@ -76,13 +78,18 @@ fn run_native(
     options: eframe::NativeOptions,
     create: impl Fn(&eframe::CreationContext<'_>) -> Box<dyn eframe::App>,
 ) -> eframe::Result {
+    let configure = |options| {
+        #[cfg(windows)]
+        let options = rdp_native_keyboard::native_options(options);
+        options
+    };
     let mut started = false;
     let result = eframe::run_native(
         title,
-        eframe::NativeOptions {
+        configure(eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
             ..options.clone()
-        },
+        }),
         Box::new(|ctx| {
             started = true;
             Ok(create(ctx))
@@ -92,10 +99,10 @@ fn run_native(
         eprintln!("Não foi possível iniciar o wgpu: {error}. Tentando OpenGL.");
         return eframe::run_native(
             title,
-            eframe::NativeOptions {
+            configure(eframe::NativeOptions {
                 renderer: eframe::Renderer::Glow,
                 ..options
-            },
+            }),
             Box::new(|ctx| Ok(create(ctx))),
         );
     }
