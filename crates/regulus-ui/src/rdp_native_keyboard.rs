@@ -1,5 +1,5 @@
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     ptr,
     sync::{
         Arc, Mutex,
@@ -106,6 +106,7 @@ struct HookCapture {
     keys: Capture,
     worker: Arc<Worker>,
     diagnostics: Arc<Diagnostics>,
+    shortcuts: Cell<ShortcutState>,
 }
 
 struct WindowCapture {
@@ -120,6 +121,12 @@ struct Packet {
     scan: u16,
     pressed: bool,
     time: u32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct ShortcutState {
+    left_ctrl_press: Option<u32>,
+    right_alt_is_altgr: Option<bool>,
 }
 
 #[derive(Default)]
@@ -294,6 +301,7 @@ impl Worker {
                         },
                         worker: worker.clone(),
                         diagnostics: stats.clone(),
+                        shortcuts: Cell::default(),
                     });
                 });
                 let mut hook = worker.install(window, &stats);
@@ -440,7 +448,10 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 let Some(packet) = Packet::from_hook(keyboard) else {
                     return false;
                 };
-                if packet.pressed && is_local_shortcut(packet.vk) {
+                let mut shortcuts = state.shortcuts.get();
+                let local = shortcuts.is_local_shortcut(packet, key_down);
+                state.shortcuts.set(shortcuts);
+                if local {
                     return false;
                 }
                 let queued =
@@ -573,11 +584,31 @@ fn updates_local_state(vk: VIRTUAL_KEY) -> bool {
     )
 }
 
-fn is_local_shortcut(vk: VIRTUAL_KEY) -> bool {
-    let down = |key| (unsafe { GetAsyncKeyState(i32::from(key)) }) < 0;
-    (matches!(vk, VK_TAB | VK_ESCAPE | VK_F4) && down(VK_LMENU))
-        || (vk == VK_ESCAPE && down(VK_CONTROL) && down(VK_SHIFT))
-        || (vk == VK_DELETE && down(VK_CONTROL) && down(VK_LMENU))
+fn key_down(key: VIRTUAL_KEY) -> bool {
+    (unsafe { GetAsyncKeyState(i32::from(key)) }) < 0
+}
+
+impl ShortcutState {
+    fn is_local_shortcut(&mut self, packet: Packet, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+        if packet.scan == RIGHT_ALT {
+            if packet.pressed {
+                self.right_alt_is_altgr
+                    .get_or_insert(self.left_ctrl_press == Some(packet.time));
+            } else {
+                self.right_alt_is_altgr = None;
+            }
+        }
+        self.left_ctrl_press = (packet.scan == LEFT_CTRL && packet.pressed).then_some(packet.time);
+        let vk = packet.vk;
+        if !packet.pressed || !matches!(vk, VK_TAB | VK_ESCAPE | VK_F4 | VK_DELETE) {
+            return false;
+        }
+        let alt = down(VK_LMENU)
+            || (down(VK_RMENU) && !self.right_alt_is_altgr.unwrap_or_else(|| down(VK_LCONTROL)));
+        (matches!(vk, VK_TAB | VK_ESCAPE | VK_F4) && alt)
+            || (vk == VK_ESCAPE && down(VK_CONTROL) && down(VK_SHIFT))
+            || (vk == VK_DELETE && down(VK_CONTROL) && alt)
+    }
 }
 
 fn scancode(vk: VIRTUAL_KEY, make: u32, extended: bool) -> Option<u16> {
@@ -884,6 +915,29 @@ mod tests {
             [Input::Key(Operation::KeyPressed(alt)), Input::Key(Operation::KeyPressed(q))]
             if alt.as_u16() == 0xe038 && q.as_u16() == 0x10
         ));
+    }
+
+    #[test]
+    fn right_alt_tab_is_local_unless_right_alt_is_altgr() {
+        let packet = |vk, scan, time| Packet {
+            vk,
+            scan,
+            time,
+            pressed: true,
+        };
+        let right_alt_down = |vk| matches!(vk, VK_RMENU | VK_LCONTROL | VK_CONTROL);
+        for (ctrl_time, expected_local) in [(10, false), (5, true)] {
+            let mut shortcuts = ShortcutState::default();
+            assert!(
+                !shortcuts
+                    .is_local_shortcut(packet(VK_LCONTROL, LEFT_CTRL, ctrl_time), right_alt_down)
+            );
+            assert!(!shortcuts.is_local_shortcut(packet(VK_RMENU, RIGHT_ALT, 10), right_alt_down));
+            assert_eq!(
+                shortcuts.is_local_shortcut(packet(VK_TAB, 0x0f, 11), right_alt_down),
+                expected_local
+            );
+        }
     }
 
     #[test]
