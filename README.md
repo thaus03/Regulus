@@ -14,6 +14,7 @@ Baixe o pacote x86-64 e o arquivo `SHA256SUMS` na página de [Releases](https://
 
 Os pacotes Linux são compilados no Ubuntu 22.04 e exigem um ambiente gráfico com X11 ou XWayland.
 O AppImage usa as bibliotecas X11, Wayland e OpenGL/EGL do ambiente gráfico. O Vulkan é opcional; mantenha os drivers gráficos do sistema instalados.
+Para usar o seletor de arquivos da importação do MobaXterm no Linux, tenha um portal de arquivos do seu ambiente gráfico ou o Zenity. Também é possível arrastar o arquivo ou informar o caminho.
 
 Antes de instalar, compare o SHA-256 do pacote com a linha do mesmo arquivo em `SHA256SUMS`:
 

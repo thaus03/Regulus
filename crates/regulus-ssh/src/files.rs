@@ -49,6 +49,8 @@ pub enum Error {
     PartialUpload(Box<Error>, String),
     #[error("O destino já existe: {0}")]
     DestinationExists(String),
+    #[error("O arquivo de destino já existe e o servidor recusou a sobrescrita via SFTP: {0}")]
+    OverwriteRefused(String),
     #[error("O servidor não oferece substituição atômica via SFTP.")]
     OverwriteUnsupported,
 }
@@ -484,9 +486,7 @@ async fn upload(
             return Err(Error::Cancelled);
         }
         if overwrite {
-            if !sftp.posix_rename(temporary.clone(), remote).await? {
-                return Err(Error::OverwriteUnsupported);
-            }
+            replace_remote(sftp, &temporary, remote).await?;
         } else if let Err(error) = sftp.rename(temporary.clone(), remote).await {
             if remote_destination(sftp, remote)
                 .await
@@ -506,6 +506,24 @@ async fn upload(
         return Err(error);
     }
     Ok(())
+}
+
+async fn replace_remote(sftp: &SftpSession, temporary: &str, remote: &str) -> Result<()> {
+    match sftp.posix_rename(temporary, remote).await {
+        Ok(true) => Ok(()),
+        Ok(false) => Err(Error::OverwriteUnsupported),
+        Err(SftpError::Status(status))
+            if matches!(
+                status.status_code,
+                StatusCode::Failure | StatusCode::PermissionDenied
+            ) && remote_destination(sftp, remote)
+                .await
+                .is_ok_and(|meta| meta.is_some_and(|meta| meta.is_regular())) =>
+        {
+            Err(Error::OverwriteRefused(remote.into()))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 async fn remote_destination(sftp: &SftpSession, path: &str) -> Result<Option<FileAttributes>> {
@@ -551,6 +569,90 @@ mod tests {
         pin::Pin,
         task::{Context, Poll},
     };
+
+    #[tokio::test]
+    async fn sftp_overwrite_refusal_reports_only_a_verified_existing_file() {
+        use russh_sftp::{
+            extensions,
+            protocol::{Attrs, Packet, SftpString, Version},
+            server::{self, Handler},
+        };
+        use std::collections::HashMap;
+
+        struct RefusingServer(Option<u32>, StatusCode);
+
+        impl Handler for RefusingServer {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+
+            async fn init(
+                &mut self,
+                _: u32,
+                _: HashMap<String, String>,
+            ) -> std::result::Result<Version, StatusCode> {
+                let mut version = Version::new();
+                version
+                    .extensions
+                    .insert(extensions::POSIX_RENAME.into(), "1".into());
+                Ok(version)
+            }
+
+            async fn extended(
+                &mut self,
+                _: u32,
+                request: String,
+                _: Vec<u8>,
+            ) -> std::result::Result<Packet, StatusCode> {
+                assert_eq!(request, extensions::POSIX_RENAME);
+                Err(self.1)
+            }
+
+            async fn lstat(
+                &mut self,
+                id: u32,
+                path: SftpString,
+            ) -> std::result::Result<Attrs, StatusCode> {
+                assert_eq!(path, SftpString::from("/target.txt"));
+                let permissions = self.0.ok_or(StatusCode::NoSuchFile)?;
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(permissions),
+                        ..Default::default()
+                    },
+                })
+            }
+        }
+
+        for (permissions, status, refused) in [
+            (Some(0o100644), StatusCode::Failure, true),
+            (Some(0o100644), StatusCode::PermissionDenied, true),
+            (None, StatusCode::Failure, false),
+            (Some(0o040755), StatusCode::Failure, false),
+            (Some(0o100644), StatusCode::OpUnsupported, false),
+        ] {
+            let (stream, peer) = tokio::io::duplex(1024);
+            tokio::spawn(server::run(peer, RefusingServer(permissions, status)));
+            let sftp = SftpSession::new(stream).await.unwrap();
+            let error = replace_remote(&sftp, "/.regulus-temp", "/target.txt")
+                .await
+                .unwrap_err();
+            if refused {
+                assert_eq!(
+                    error.to_string(),
+                    "O arquivo de destino já existe e o servidor recusou a sobrescrita via SFTP: /target.txt"
+                );
+                assert!(matches!(error, Error::OverwriteRefused(path) if path == "/target.txt"));
+            } else {
+                assert!(
+                    matches!(error, Error::Sftp(SftpError::Status(reply)) if reply.status_code == status)
+                );
+            }
+        }
+    }
 
     #[tokio::test]
     async fn a_closed_sftp_stream_invalidates_the_cached_session() {

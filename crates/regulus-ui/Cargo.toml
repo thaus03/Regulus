@@ -13,11 +13,17 @@ copyright = "Regulus contributors"
 license-file = ["../../LICENSE", "0"]
 section = "net"
 depends = "$auto, libegl1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libx11-xcb1, libxcursor1, libxi6, libxrandr2, libxkbcommon0, libxkbcommon-x11-0"
-recommends = "libgl1-mesa-dri, libvulkan1"
+recommends = "libgl1-mesa-dri, libvulkan1, xdg-desktop-portal-gtk | zenity"
 assets = [
     ["target/release/regulus", "usr/bin/", "755"],
     ["../../packaging/linux/regulus.desktop", "usr/share/applications/", "644"],
-    ["../../packaging/linux/regulus.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/icons/regulus.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/icons/regulus-16.png", "usr/share/icons/hicolor/16x16/apps/regulus.png", "644"],
+    ["assets/icons/regulus-32.png", "usr/share/icons/hicolor/32x32/apps/regulus.png", "644"],
+    ["assets/icons/regulus-48.png", "usr/share/icons/hicolor/48x48/apps/regulus.png", "644"],
+    ["assets/icons/regulus-64.png", "usr/share/icons/hicolor/64x64/apps/regulus.png", "644"],
+    ["assets/icons/regulus-128.png", "usr/share/icons/hicolor/128x128/apps/regulus.png", "644"],
+    ["assets/icons/regulus-256.png", "usr/share/icons/hicolor/256x256/apps/regulus.png", "644"],
 ]
 
 [[bin]]
@@ -34,6 +40,7 @@ egui-phosphor = { version = "0.11.0", default-features = false, features = ["reg
 wgpu = { version = "27.0.1", default-features = false, features = ["gles", "vulkan", "wgsl"] }
 alacritty_terminal = { version = "0.26", default-features = false }
 arboard = { version = "3.7", default-features = false }
+rfd = { version = "0.18", default-features = false, features = ["xdg-portal"] }
 regulus-core.workspace = true
 regulus-rdp = { path = "../regulus-rdp" }
 regulus-ssh = { path = "../regulus-ssh" }
@@ -44,6 +51,9 @@ serde.workspace = true
 toml.workspace = true
 time = "0.3"
 tokio = { version = "1", features = ["sync"] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }

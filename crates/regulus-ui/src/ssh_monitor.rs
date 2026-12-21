@@ -6,6 +6,8 @@ use std::{
 use eframe::egui::{self, Color32, Pos2, Stroke, Ui, vec2};
 use regulus_ssh::monitor::{Mount, Sample, User};
 
+use crate::design::icons;
+
 const HISTORY: Duration = Duration::from_secs(300);
 const UNKNOWN: &str = "—";
 
@@ -85,7 +87,11 @@ impl Monitor {
             .show_inside(ui, |ui| {
                 ui.horizontal(|ui| {
                     let width = (ui.available_width() * 0.27).clamp(70.0, 175.0);
-                    let arrow = if expanded { "▾" } else { "▴" };
+                    let arrow = if expanded {
+                        icons::CARET_DOWN
+                    } else {
+                        icons::CARET_UP
+                    };
                     let button = egui::Button::new(format!("{arrow}  {host}"))
                         .truncate()
                         .min_size(vec2(width, 0.0));
@@ -362,6 +368,42 @@ fn duration(seconds: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn host_button_paints_supported_carets_and_the_full_ipv4_address() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let mut monitor = Monitor::default();
+        let host = "100.77.82.76";
+        for (expanded, caret) in [(false, icons::CARET_UP), (true, icons::CARET_DOWN)] {
+            monitor.expanded = expanded;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(640.0, 480.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        assert!(ui.fonts_mut(|fonts| fonts.has_glyphs(&font, caret)));
+                        monitor.show(ui, host, true, true, 100.0);
+                    });
+                },
+            );
+            let label = format!("{caret}  {host}");
+            assert!(
+                output.shapes.iter().any(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return false;
+                    };
+                    text.galley.text() == label
+                        && !text.galley.elided
+                        && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                }),
+                "missing or clipped host button label: {label}"
+            );
+        }
+    }
 
     #[test]
     fn collapsed_monitor_keeps_the_host_and_metrics_inside_the_clip() {
