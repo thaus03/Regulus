@@ -659,9 +659,15 @@ fn paste_key_events(
     modifiers: PasteModifiers,
     key: Scancode,
 ) -> impl AsRef<[FastPathInputEvent]> + use<> {
+    let left_shift_held = input.is_key_pressed(Scancode::from_u16(0x2a));
+    let right_shift_held = input.is_key_pressed(Scancode::from_u16(0x36));
     let changes = [
         (0x1d, true),
-        (0x2a, modifiers.shift),
+        (
+            0x2a,
+            modifiers.shift && (left_shift_held || !right_shift_held),
+        ),
+        (0x36, modifiers.shift && right_shift_held),
         (0x38, modifiers.alt && !modifiers.right_alt),
         (0xe038, modifiers.right_alt),
     ]
@@ -935,6 +941,41 @@ mod tests {
                 KeyboardEvent(KeyboardFlags::RELEASE, 0x1d),
             ]
         );
+    }
+
+    #[test]
+    fn paste_releases_and_restores_right_shift_only_for_a_plain_paste() {
+        use FastPathInputEvent::KeyboardEvent;
+
+        let mut input = Database::new();
+        let [ctrl, left_shift, right_shift, key] = [0x1d, 0x2a, 0x36, 0x2f].map(Scancode::from_u16);
+        input.apply([Operation::KeyPressed(right_shift)]);
+        for shift in [false, true] {
+            let events = paste_key_events(
+                &mut input,
+                PasteModifiers {
+                    shift,
+                    ..PasteModifiers::default()
+                },
+                key,
+            );
+            let mut expected = vec![KeyboardEvent(KeyboardFlags::empty(), 0x1d)];
+            if !shift {
+                expected.push(KeyboardEvent(KeyboardFlags::RELEASE, 0x36));
+            }
+            expected.extend([
+                KeyboardEvent(KeyboardFlags::empty(), 0x2f),
+                KeyboardEvent(KeyboardFlags::RELEASE, 0x2f),
+            ]);
+            if !shift {
+                expected.push(KeyboardEvent(KeyboardFlags::empty(), 0x36));
+            }
+            expected.push(KeyboardEvent(KeyboardFlags::RELEASE, 0x1d));
+            assert_eq!(events.as_ref(), expected);
+            assert!(input.is_key_pressed(right_shift));
+            assert!(!input.is_key_pressed(left_shift));
+            assert!(!input.is_key_pressed(ctrl));
+        }
     }
 
     #[test]
