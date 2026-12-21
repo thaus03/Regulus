@@ -26,6 +26,7 @@ use tokio::{
     sync::{mpsc, oneshot, watch},
     task::JoinHandle,
 };
+pub use tunnels::REMOTE_BIND as REMOTE_FORWARD_BIND_ADDRESS;
 use zeroize::Zeroizing;
 
 #[derive(Debug, thiserror::Error)]
@@ -101,6 +102,7 @@ pub enum Event {
     Tunnel {
         index: usize,
         error: Option<String>,
+        reported_port: Option<u32>,
     },
     Output(Vec<u8>),
     Closed(Result<Option<u32>, SshError>),

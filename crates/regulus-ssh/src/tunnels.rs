@@ -19,7 +19,7 @@ use tokio::{
 use crate::{Event, Events, Handler};
 
 pub(super) const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
-pub(super) const REMOTE_BIND: &str = "127.0.0.1";
+pub const REMOTE_BIND: &str = "127.0.0.1";
 const OPEN_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECTION_LIMIT: usize = 64;
 type Destination = (String, u16);
@@ -101,12 +101,12 @@ pub(super) async fn serve(
                 Err("Porta remota já usada por outro túnel desta sessão.".into())
             } else {
                 match session.tcpip_forward(REMOTE_BIND, port).await {
-                    Ok(_) => {
+                    Ok(reported_port) => {
                         destinations
                             .lock()
                             .unwrap()
                             .insert(port, (index, (host, target_port)));
-                        Ok(())
+                        Ok((reported_port != 0).then_some(reported_port))
                     }
                     Err(error) => Err(format!(
                         "O servidor recusou a porta remota (ocupada ou bloqueada): {error}"
@@ -124,10 +124,11 @@ pub(super) async fn serve(
                             .send(Event::Tunnel {
                                 index,
                                 error: Some(error.to_string()),
+                                reported_port: None,
                             })
                             .await;
                     });
-                    Ok(())
+                    Ok(None)
                 }
                 Err(error) if error.kind() == io::ErrorKind::AddrInUse => {
                     Err("Porta local já está em uso.".into())
@@ -135,10 +136,15 @@ pub(super) async fn serve(
                 Err(error) => Err(format!("Não foi possível abrir a porta local: {error}")),
             }
         };
+        let (reported_port, error) = match result {
+            Ok(port) => (port, None),
+            Err(error) => (None, Some(error)),
+        };
         if events
             .send(Event::Tunnel {
                 index,
-                error: result.err(),
+                error,
+                reported_port,
             })
             .await
             .is_err()
@@ -163,7 +169,7 @@ pub(super) async fn serve(
                 let pending = std::mem::take(&mut *limit_status.pending.lock().unwrap());
                 for index in pending {
                     let error = Some("Túnel ativo; conexão recusada porque o limite de conexões remotas foi atingido.".into());
-                    if events.send(Event::Tunnel { index, error }).await.is_err() {
+                    if events.send(Event::Tunnel { index, error, reported_port: None }).await.is_err() {
                         return;
                     }
                 }
