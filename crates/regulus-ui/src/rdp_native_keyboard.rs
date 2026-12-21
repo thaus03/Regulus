@@ -14,7 +14,14 @@ use regulus_rdp::{Operation, PasteModifiers, Scancode};
 use windows_sys::Win32::{
     Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::InvalidateRect,
-    System::{LibraryLoader::GetModuleHandleW, Threading::GetCurrentThreadId},
+    System::{
+        LibraryLoader::{
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS, GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            GetModuleHandleExW,
+        },
+        StationsAndDesktops::{GetThreadDesktop, SetThreadDesktop},
+        Threading::GetCurrentThreadId,
+    },
     UI::{
         Input::KeyboardAndMouse::{
             GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
@@ -22,16 +29,18 @@ use windows_sys::Win32::{
             VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
         },
         WindowsAndMessaging::{
-            CallNextHookEx, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW, HC_ACTION,
-            IsIconic, KBDLLHOOKSTRUCT, LLKHF_EXTENDED, LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW,
-            PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_KEYDOWN,
-            WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
+            CallNextHookEx, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
+            GetWindowThreadProcessId, HC_ACTION, HHOOK, IsIconic, KBDLLHOOKSTRUCT, LLKHF_EXTENDED,
+            LLKHF_UP, MSG, PM_NOREMOVE, PeekMessageW, PostMessageW, PostThreadMessageW,
+            SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WM_APP, WM_KEYDOWN, WM_KEYUP,
+            WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP,
         },
     },
 };
 use winit::platform::windows::EventLoopBuilderExtWindows;
 
 const QUEUE_LIMIT: usize = 128;
+const WAKE_INPUT: u32 = WM_APP + 1;
 const LEFT_CTRL: u16 = 0x1d;
 const RIGHT_CTRL: u16 = 0xe01d;
 const LEFT_ALT: u16 = 0x38;
@@ -42,7 +51,7 @@ const LEFT_WIN: u16 = 0xe05b;
 const RIGHT_WIN: u16 = 0xe05c;
 
 thread_local! {
-    static ACTIVE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    static ACTIVE: RefCell<Option<HookCapture>> = const { RefCell::new(None) };
     static WINDOW_CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
 }
 
@@ -64,16 +73,23 @@ struct SessionCapture {
     pending: Receiver<Packet>,
     overflow: Arc<AtomicBool>,
     intercepted: Arc<AtomicBool>,
+    callback_entered: Arc<AtomicBool>,
     hook_delivered: Arc<AtomicBool>,
     window_delivered: Arc<AtomicBool>,
 }
 
 struct Capture {
     window: HWND,
+    root: HWND,
     pending: SyncSender<Packet>,
     overflow: Arc<AtomicBool>,
     delivered: Arc<AtomicBool>,
-    intercepted: Option<Arc<AtomicBool>>,
+}
+
+struct HookCapture {
+    keys: Capture,
+    called: Arc<AtomicBool>,
+    intercepted: Arc<AtomicBool>,
 }
 
 #[derive(Clone, Copy)]
@@ -99,7 +115,8 @@ pub enum Input {
 
 impl Keyboard {
     pub fn enable(&mut self, window: HWND) -> bool {
-        if !is_foreground(window) {
+        let root = unsafe { GetAncestor(window, GA_ROOT) };
+        if !is_foreground(root) {
             self.disable();
             self.unavailable = if window.is_null() {
                 "Janela do Regulus indisponível."
@@ -114,7 +131,7 @@ impl Keyboard {
             .is_none_or(|capture| capture.window != window)
         {
             self.disable();
-            self.capture = Some(SessionCapture::start(window));
+            self.capture = Some(SessionCapture::start(window, root));
         }
         self.capture
             .as_ref()
@@ -147,6 +164,9 @@ impl Keyboard {
             Ok(_) if capture.hook_delivered.load(Ordering::Relaxed) => {
                 "Hook recebeu entrada, sem interceptação."
             }
+            Ok(_) if capture.callback_entered.load(Ordering::Relaxed) => {
+                "Hook chamado, sem entrada para a janela em primeiro plano."
+            }
             Ok(_) => "Hook instalado, sem entrada recebida.",
         };
         let window = if capture.window_delivered.load(Ordering::Relaxed) {
@@ -172,26 +192,29 @@ impl Keyboard {
 }
 
 impl SessionCapture {
-    fn start(window: HWND) -> Self {
+    fn start(window: HWND, root: HWND) -> Self {
         let (send, pending) = mpsc::sync_channel(QUEUE_LIMIT);
         let overflow = Arc::new(AtomicBool::new(false));
         let intercepted = Arc::new(AtomicBool::new(false));
+        let callback_entered = Arc::new(AtomicBool::new(false));
         let hook_delivered = Arc::new(AtomicBool::new(false));
         let window_delivered = Arc::new(AtomicBool::new(false));
         WINDOW_CAPTURE.with(|state| {
             *state.borrow_mut() = Some(Capture {
                 window,
+                root,
                 pending: send.clone(),
                 overflow: overflow.clone(),
                 delivered: window_delivered.clone(),
-                intercepted: None,
             });
         });
         let worker = Worker::start(
             window,
+            root,
             send,
             overflow.clone(),
             hook_delivered.clone(),
+            callback_entered.clone(),
             intercepted.clone(),
         );
         Self {
@@ -200,6 +223,7 @@ impl SessionCapture {
             pending,
             overflow,
             intercepted,
+            callback_entered,
             hook_delivered,
             window_delivered,
         }
@@ -209,39 +233,46 @@ impl SessionCapture {
 impl Worker {
     fn start(
         window: HWND,
+        root: HWND,
         send: SyncSender<Packet>,
         overflow: Arc<AtomicBool>,
         delivered: Arc<AtomicBool>,
+        called: Arc<AtomicBool>,
         intercepted: Arc<AtomicBool>,
     ) -> Result<Self, String> {
         let (ready, started) = mpsc::channel();
+        let owner = unsafe { GetWindowThreadProcessId(window, ptr::null_mut()) };
         let window = window as usize;
+        let root = root as usize;
         let thread = thread::Builder::new()
             .name("rdp-keyboard".into())
             .spawn(move || {
+                if let Err(error) = attach_to_window_desktop(owner) {
+                    let _ = ready.send(Err(error));
+                    return;
+                }
                 let mut message = MSG::default();
                 unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
                 ACTIVE.with(|state| {
-                    *state.borrow_mut() = Some(Capture {
-                        window: window as HWND,
-                        pending: send,
-                        overflow,
-                        delivered,
-                        intercepted: Some(intercepted),
+                    *state.borrow_mut() = Some(HookCapture {
+                        keys: Capture {
+                            window: window as HWND,
+                            root: root as HWND,
+                            pending: send,
+                            overflow,
+                            delivered,
+                        },
+                        called,
+                        intercepted,
                     });
                 });
-                let hook = unsafe {
-                    SetWindowsHookExW(
-                        WH_KEYBOARD_LL,
-                        Some(on_key),
-                        GetModuleHandleW(ptr::null()),
-                        0,
-                    )
+                let hook = match install_hook() {
+                    Ok(hook) => hook,
+                    Err(error) => {
+                        let _ = ready.send(Err(error));
+                        return;
+                    }
                 };
-                if hook.is_null() {
-                    let _ = ready.send(Err(unsafe { GetLastError() }));
-                    return;
-                }
                 if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
                     while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {}
                 }
@@ -250,10 +281,44 @@ impl Worker {
             .map_err(|_| "Não foi possível iniciar a thread do hook.".to_owned())?;
         let id = started
             .recv()
-            .map_err(|_| "A thread do hook encerrou antes da instalação.".to_owned())?
-            .map_err(|code| format!("Falha ao instalar o hook (Win32 {code})."))?;
+            .map_err(|_| "A thread do hook encerrou antes da instalação.".to_owned())??;
         Ok(Self { id, thread })
     }
+}
+
+fn attach_to_window_desktop(owner: u32) -> Result<(), String> {
+    let desktop = unsafe { GetThreadDesktop(owner) };
+    if desktop.is_null()
+        || (desktop != unsafe { GetThreadDesktop(GetCurrentThreadId()) }
+            && unsafe { SetThreadDesktop(desktop) } == 0)
+    {
+        let code = unsafe { GetLastError() };
+        return Err(format!(
+            "Área de trabalho do hook indisponível (Win32 {code})."
+        ));
+    }
+    Ok(())
+}
+
+fn install_hook() -> Result<HHOOK, String> {
+    let mut module = ptr::null_mut();
+    if unsafe {
+        GetModuleHandleExW(
+            GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+            on_key as *const () as *const u16,
+            &mut module,
+        )
+    } == 0
+    {
+        let code = unsafe { GetLastError() };
+        return Err(format!("Módulo do hook indisponível (Win32 {code})."));
+    }
+    let hook = unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(on_key), module, 0) };
+    if hook.is_null() {
+        let code = unsafe { GetLastError() };
+        return Err(format!("Falha ao instalar o hook (Win32 {code})."));
+    }
+    Ok(hook)
 }
 
 impl Drop for Keyboard {
@@ -269,12 +334,8 @@ pub fn window(frame: &eframe::Frame) -> HWND {
     }
 }
 
-fn is_foreground(window: HWND) -> bool {
-    !window.is_null()
-        && unsafe {
-            let root = GetAncestor(window, GA_ROOT);
-            !root.is_null() && root == GetForegroundWindow() && IsIconic(root) == 0
-        }
+fn is_foreground(root: HWND) -> bool {
+    !root.is_null() && unsafe { root == GetForegroundWindow() && IsIconic(root) == 0 }
 }
 
 unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -282,10 +343,14 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
         let consumed = ACTIVE
             .try_with(|state| {
                 let state = state.borrow();
-                let Some(state) = state.as_ref().filter(|state| is_foreground(state.window)) else {
+                let Some(state) = state.as_ref() else {
                     return false;
                 };
-                state.delivered.store(true, Ordering::Relaxed);
+                state.called.store(true, Ordering::Relaxed);
+                if !is_foreground(state.keys.root) {
+                    return false;
+                }
+                state.keys.delivered.store(true, Ordering::Relaxed);
                 let keyboard = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
                 let Some(packet) = Packet::from_hook(keyboard) else {
                     return false;
@@ -293,9 +358,13 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 if packet.pressed && is_local_shortcut(packet.vk) {
                     return false;
                 }
-                let intercepted = state.enqueue(packet) && !updates_local_state(packet.vk);
-                if intercepted && let Some(flag) = &state.intercepted {
-                    flag.store(true, Ordering::Relaxed);
+                let queued = state.keys.enqueue(packet);
+                if queued {
+                    unsafe { PostMessageW(state.keys.window, WAKE_INPUT, 0, 0) };
+                }
+                let intercepted = queued && !updates_local_state(packet.vk);
+                if intercepted {
+                    state.intercepted.store(true, Ordering::Relaxed);
                 }
                 intercepted
             })
@@ -316,6 +385,19 @@ pub fn native_options(mut options: eframe::NativeOptions) -> eframe::NativeOptio
 }
 
 fn on_window_key(message: &MSG) -> bool {
+    if message.message == WAKE_INPUT {
+        return WINDOW_CAPTURE.with(|state| {
+            if state
+                .borrow()
+                .as_ref()
+                .is_some_and(|state| state.window == message.hwnd)
+            {
+                unsafe { InvalidateRect(message.hwnd, ptr::null(), 0) };
+                return true;
+            }
+            false
+        });
+    }
     let Some(packet) = Packet::from_window(message.message, message.wParam, message.lParam) else {
         return false;
     };
@@ -324,13 +406,14 @@ fn on_window_key(message: &MSG) -> bool {
             let state = state.borrow();
             let Some(state) = state
                 .as_ref()
-                .filter(|state| state.window == message.hwnd && is_foreground(state.window))
+                .filter(|state| state.window == message.hwnd && is_foreground(state.root))
             else {
                 return false;
             };
             let queued = state.enqueue(packet);
             if queued {
                 state.delivered.store(true, Ordering::Relaxed);
+                unsafe { InvalidateRect(state.window, ptr::null(), 0) };
             }
             queued
         })
@@ -343,7 +426,6 @@ impl Capture {
         if !queued {
             self.overflow.store(true, Ordering::Relaxed);
         }
-        unsafe { InvalidateRect(self.window, ptr::null(), 0) };
         queued
     }
 }
@@ -551,6 +633,84 @@ mod tests {
             [Input::Key(Operation::KeyPressed(a)), Input::Key(Operation::KeyReleased(b))]
             if a.as_u16() == 0xe01c && b.as_u16() == 0xe01c
         ));
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop; run without typing during the test"]
+    fn win_keys_reach_the_hook_without_leaving_the_foreground_window() {
+        use std::time::Duration;
+        use windows_sys::Win32::{
+            System::LibraryLoader::GetModuleHandleW,
+            UI::{
+                Input::KeyboardAndMouse::{
+                    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+                    KEYEVENTF_KEYUP, KEYEVENTF_SCANCODE, SendInput,
+                },
+                WindowsAndMessaging::{
+                    CreateWindowExW, DestroyWindow, SetForegroundWindow, WS_OVERLAPPEDWINDOW,
+                    WS_VISIBLE,
+                },
+            },
+        };
+
+        struct Window(HWND);
+        impl Drop for Window {
+            fn drop(&mut self) {
+                unsafe { DestroyWindow(self.0) };
+            }
+        }
+        let window = Window(unsafe {
+            CreateWindowExW(
+                0,
+                windows_sys::w!("STATIC"),
+                windows_sys::w!("Regulus keyboard test"),
+                WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+                20,
+                20,
+                320,
+                200,
+                ptr::null_mut(),
+                ptr::null_mut(),
+                GetModuleHandleW(ptr::null()),
+                ptr::null(),
+            )
+        });
+        assert!(!window.0.is_null());
+        unsafe { SetForegroundWindow(window.0) };
+        assert!(
+            is_foreground(window.0),
+            "The test window needs foreground focus"
+        );
+
+        let mut keyboard = Keyboard::default();
+        assert!(keyboard.enable(window.0), "{}", keyboard.diagnostic());
+        for scan in [LEFT_WIN, RIGHT_WIN] {
+            let keys = [0, KEYEVENTF_KEYUP].map(|flag| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 {
+                    ki: KEYBDINPUT {
+                        wScan: scan & 0xff,
+                        dwFlags: KEYEVENTF_SCANCODE | KEYEVENTF_EXTENDEDKEY | flag,
+                        ..Default::default()
+                    },
+                },
+            });
+            assert!(is_foreground(window.0));
+            assert_eq!(
+                unsafe { SendInput(2, keys.as_ptr(), size_of::<INPUT>() as i32) },
+                2
+            );
+            let capture = keyboard.capture.as_ref().unwrap();
+            for pressed in [true, false] {
+                let packet = capture
+                    .pending
+                    .recv_timeout(Duration::from_secs(2))
+                    .unwrap_or_else(|error| panic!("{error}: {}", keyboard.diagnostic()));
+                assert_eq!((packet.scan, packet.pressed), (scan, pressed));
+            }
+            assert!(capture.intercepted.load(Ordering::Relaxed));
+            assert!(is_foreground(window.0), "Local Start menu stole focus");
+        }
     }
 
     #[test]
