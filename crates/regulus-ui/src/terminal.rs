@@ -694,6 +694,8 @@ fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event
     std::iter::from_fn(move || {
         let event = events.next()?;
         if let egui::Event::Key {
+            key,
+            physical_key,
             pressed: true,
             modifiers,
             ..
@@ -701,11 +703,20 @@ fn terminal_events(events: Vec<egui::Event>) -> impl Iterator<Item = egui::Event
             && modifiers.alt
             && !modifiers.ctrl
             && !modifiers.command
-            && matches!(events.peek(), Some(egui::Event::Text(text)) if !text.is_empty())
-            && let Some(egui::Event::Text(mut text)) = events.next()
         {
-            text.insert(0, '\x1b');
-            return Some(egui::Event::Text(text));
+            if matches!(events.peek(), Some(egui::Event::Text(text)) if !text.is_empty())
+                && let Some(egui::Event::Text(mut text)) = events.next()
+            {
+                text.insert(0, '\x1b');
+                return Some(egui::Event::Text(text));
+            }
+            if *key == Key::Backtick
+                && *physical_key == Some(Key::Backtick)
+                && !modifiers.shift
+                && !matches!(events.peek(), Some(egui::Event::Ime(_)))
+            {
+                return Some(egui::Event::Text("\x1b`".into()));
+            }
         }
         Some(event)
     })
@@ -933,7 +944,10 @@ mod tests {
     }
 
     fn sent_input(events: Vec<egui::Event>) -> Vec<Vec<u8>> {
-        let mut terminal = Terminal::default();
+        sent_input_to(&mut Terminal::default(), events)
+    }
+
+    fn sent_input_to(terminal: &mut Terminal, events: Vec<egui::Event>) -> Vec<Vec<u8>> {
         let ctx = egui::Context::default();
         let mut sent = Vec::new();
         let _ = ctx.run(
@@ -958,6 +972,26 @@ mod tests {
             },
         );
         sent
+    }
+
+    #[test]
+    fn clipboard_paste_follows_remote_bracketed_paste_mode() {
+        let mut terminal = Terminal::default();
+        let paste = |term: &mut Terminal| {
+            sent_input_to(term, vec![egui::Event::Paste("echo hello\nworld".into())])
+        };
+        let plain = [b"echo hello\rworld".to_vec()];
+        let bracketed = [b"\x1b[200~echo hello\nworld\x1b[201~".to_vec()];
+        assert_eq!(paste(&mut terminal), plain);
+        terminal.advance(b"\x1b[?20", TerminalColors::Dark);
+        assert_eq!(paste(&mut terminal), plain);
+        terminal.advance(b"04h", TerminalColors::Dark);
+        assert_eq!(paste(&mut terminal), bracketed);
+        terminal.advance(b"\x1b[?2004l", TerminalColors::Dark);
+        assert_eq!(paste(&mut terminal), plain);
+        terminal.advance(b"\x1b[?2004h", TerminalColors::Dark);
+        terminal.reset_for_connection();
+        assert_eq!(paste(&mut terminal), plain);
     }
 
     #[test]
@@ -1032,6 +1066,29 @@ mod tests {
         let reset = draw(&mut terminal, vec![key(Key::Num0)], true, 16);
         assert_eq!(reset, draw(&mut other, vec![], true, 16));
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn alt_grave_without_a_text_event_sends_meta_grave() {
+        let press = |modifiers| egui::Event::Key {
+            key: Key::Backtick,
+            physical_key: Some(Key::Backtick),
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        assert_eq!(sent_input(vec![press(Modifiers::ALT)]), [b"\x1b`".to_vec()]);
+        assert_eq!(
+            sent_input(vec![press(Modifiers::ALT), egui::Event::Text("²".into())]),
+            ["\x1b²".as_bytes().to_vec()]
+        );
+        for modifiers in [
+            Modifiers::NONE,
+            Modifiers::ALT | Modifiers::CTRL,
+            Modifiers::ALT | Modifiers::SHIFT,
+        ] {
+            assert!(sent_input(vec![press(modifiers)]).is_empty());
+        }
     }
 
     #[test]
