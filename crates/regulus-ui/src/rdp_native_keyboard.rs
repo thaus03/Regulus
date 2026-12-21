@@ -2,17 +2,17 @@ use std::{
     cell::RefCell,
     ptr,
     sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
         mpsc::{self, Receiver, SyncSender},
     },
-    thread::{self, JoinHandle},
+    thread,
 };
 
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use regulus_rdp::{Operation, PasteModifiers, Scancode};
 use windows_sys::Win32::{
-    Foundation::{GetLastError, HWND, LPARAM, LRESULT, WPARAM},
+    Foundation::{ERROR_INVALID_HOOK_HANDLE, GetLastError, HWND, LPARAM, LRESULT, WPARAM},
     Graphics::Gdi::InvalidateRect,
     System::{
         LibraryLoader::{
@@ -41,6 +41,7 @@ use winit::platform::windows::EventLoopBuilderExtWindows;
 
 const QUEUE_LIMIT: usize = 128;
 const WAKE_INPUT: u32 = WM_APP + 1;
+const REARM_HOOK: u32 = WM_APP + 2;
 const LEFT_CTRL: u16 = 0x1d;
 const RIGHT_CTRL: u16 = 0xe01d;
 const LEFT_ALT: u16 = 0x38;
@@ -52,7 +53,7 @@ const RIGHT_WIN: u16 = 0xe05c;
 
 thread_local! {
     static ACTIVE: RefCell<Option<HookCapture>> = const { RefCell::new(None) };
-    static WINDOW_CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
+    static WINDOW_CAPTURE: RefCell<Option<WindowCapture>> = const { RefCell::new(None) };
 }
 
 #[derive(Default)]
@@ -60,22 +61,34 @@ pub struct Keyboard {
     capture: Option<SessionCapture>,
     keys: Keys,
     unavailable: &'static str,
+    diagnostics: Arc<Diagnostics>,
 }
 
+#[derive(Default)]
+struct Diagnostics {
+    calls: AtomicU32,
+    foreground: AtomicU32,
+    intercepted: AtomicU32,
+    window: AtomicU32,
+    installs: AtomicU32,
+    uninstalls: AtomicU32,
+    invalid_handles: AtomicU32,
+    error: Mutex<Option<String>>,
+}
+
+#[derive(Default)]
 struct Worker {
-    id: u32,
-    thread: JoinHandle<()>,
+    id: AtomicU32,
+    stopped: AtomicBool,
+    installed: AtomicBool,
+    rearm_requested: AtomicBool,
 }
 
 struct SessionCapture {
     window: HWND,
-    worker: Result<Worker, String>,
+    worker: Arc<Worker>,
     pending: Receiver<Packet>,
     overflow: Arc<AtomicBool>,
-    intercepted: Arc<AtomicBool>,
-    callback_entered: Arc<AtomicBool>,
-    hook_delivered: Arc<AtomicBool>,
-    window_delivered: Arc<AtomicBool>,
 }
 
 struct Capture {
@@ -83,13 +96,18 @@ struct Capture {
     root: HWND,
     pending: SyncSender<Packet>,
     overflow: Arc<AtomicBool>,
-    delivered: Arc<AtomicBool>,
 }
 
 struct HookCapture {
     keys: Capture,
-    called: Arc<AtomicBool>,
-    intercepted: Arc<AtomicBool>,
+    worker: Arc<Worker>,
+    diagnostics: Arc<Diagnostics>,
+}
+
+struct WindowCapture {
+    keys: Capture,
+    worker: Arc<Worker>,
+    diagnostics: Arc<Diagnostics>,
 }
 
 #[derive(Clone, Copy)]
@@ -131,50 +149,48 @@ impl Keyboard {
             .is_none_or(|capture| capture.window != window)
         {
             self.disable();
-            self.capture = Some(SessionCapture::start(window, root));
+            self.capture = Some(SessionCapture::start(window, root, &self.diagnostics));
         }
         self.capture
             .as_ref()
             .unwrap()
             .worker
-            .as_ref()
-            .is_ok_and(|worker| !worker.thread.is_finished())
+            .installed
+            .load(Ordering::Relaxed)
     }
 
     pub fn disable(&mut self) {
         self.unavailable = "Canvas RDP sem foco ou IME local ativo.";
         if let Some(capture) = self.capture.take() {
             WINDOW_CAPTURE.with(|state| *state.borrow_mut() = None);
-            if let Ok(worker) = capture.worker {
-                unsafe { PostThreadMessageW(worker.id, WM_QUIT, 0, 0) };
-                let _ = worker.thread.join();
-            }
+            capture.worker.stop();
             self.keys = Keys::default();
         }
     }
 
     pub fn diagnostic(&self) -> String {
-        let Some(capture) = &self.capture else {
-            return self.unavailable.to_owned();
+        let hook = match &self.capture {
+            None => self.unavailable,
+            Some(capture) if capture.worker.installed.load(Ordering::Relaxed) => "Hook instalado.",
+            Some(capture) if capture.worker.stopped.load(Ordering::Relaxed) => "Hook encerrado.",
+            Some(_) => "Iniciando hook…",
         };
-        let hook = match &capture.worker {
-            Err(error) => error.as_str(),
-            Ok(worker) if worker.thread.is_finished() => "Hook encerrado.",
-            Ok(_) if capture.intercepted.load(Ordering::Relaxed) => "Hook interceptou entrada.",
-            Ok(_) if capture.hook_delivered.load(Ordering::Relaxed) => {
-                "Hook recebeu entrada, sem interceptação."
-            }
-            Ok(_) if capture.callback_entered.load(Ordering::Relaxed) => {
-                "Hook chamado, sem entrada para a janela em primeiro plano."
-            }
-            Ok(_) => "Hook instalado, sem entrada recebida.",
-        };
-        let window = if capture.window_delivered.load(Ordering::Relaxed) {
-            "Captura da janela recebeu entrada."
-        } else {
-            "Captura da janela ativa, sem entrada recebida."
-        };
-        format!("{hook}\n{window}")
+        let stats = &self.diagnostics;
+        let count = |value: &AtomicU32| value.load(Ordering::Relaxed);
+        let lifecycle = format!(
+            "{hook}\nInstalações: {} | Remoções: {} | Hooks já ausentes: {}\nChamadas: {} | Em primeiro plano: {} | Interceptadas: {} | Via janela: {}",
+            count(&stats.installs),
+            count(&stats.uninstalls),
+            count(&stats.invalid_handles),
+            count(&stats.calls),
+            count(&stats.foreground),
+            count(&stats.intercepted),
+            count(&stats.window),
+        );
+        match stats.error.lock().unwrap().as_deref() {
+            Some(error) => format!("{lifecycle}\nÚltimo erro: {error}"),
+            None => lifecycle,
+        }
     }
 
     pub fn take_input(&mut self) -> Vec<Input> {
@@ -192,97 +208,148 @@ impl Keyboard {
 }
 
 impl SessionCapture {
-    fn start(window: HWND, root: HWND) -> Self {
+    fn start(window: HWND, root: HWND, diagnostics: &Arc<Diagnostics>) -> Self {
         let (send, pending) = mpsc::sync_channel(QUEUE_LIMIT);
         let overflow = Arc::new(AtomicBool::new(false));
-        let intercepted = Arc::new(AtomicBool::new(false));
-        let callback_entered = Arc::new(AtomicBool::new(false));
-        let hook_delivered = Arc::new(AtomicBool::new(false));
-        let window_delivered = Arc::new(AtomicBool::new(false));
+        let worker = Arc::new(Worker::default());
         WINDOW_CAPTURE.with(|state| {
-            *state.borrow_mut() = Some(Capture {
-                window,
-                root,
-                pending: send.clone(),
-                overflow: overflow.clone(),
-                delivered: window_delivered.clone(),
+            *state.borrow_mut() = Some(WindowCapture {
+                keys: Capture {
+                    window,
+                    root,
+                    pending: send.clone(),
+                    overflow: overflow.clone(),
+                },
+                worker: worker.clone(),
+                diagnostics: diagnostics.clone(),
             });
         });
-        let worker = Worker::start(
-            window,
-            root,
-            send,
-            overflow.clone(),
-            hook_delivered.clone(),
-            callback_entered.clone(),
-            intercepted.clone(),
-        );
+        worker.start(window, root, send, overflow.clone(), diagnostics.clone());
         Self {
             window,
             worker,
             pending,
             overflow,
-            intercepted,
-            callback_entered,
-            hook_delivered,
-            window_delivered,
         }
     }
 }
 
 impl Worker {
     fn start(
+        self: &Arc<Self>,
         window: HWND,
         root: HWND,
         send: SyncSender<Packet>,
         overflow: Arc<AtomicBool>,
-        delivered: Arc<AtomicBool>,
-        called: Arc<AtomicBool>,
-        intercepted: Arc<AtomicBool>,
-    ) -> Result<Self, String> {
-        let (ready, started) = mpsc::channel();
+        diagnostics: Arc<Diagnostics>,
+    ) {
         let owner = unsafe { GetWindowThreadProcessId(window, ptr::null_mut()) };
         let window = window as usize;
         let root = root as usize;
-        let thread = thread::Builder::new()
+        let worker = self.clone();
+        let stats = diagnostics.clone();
+        if thread::Builder::new()
             .name("rdp-keyboard".into())
             .spawn(move || {
                 if let Err(error) = attach_to_window_desktop(owner) {
-                    let _ = ready.send(Err(error));
+                    *stats.error.lock().unwrap() = Some(error);
+                    worker.stopped.store(true, Ordering::SeqCst);
                     return;
                 }
                 let mut message = MSG::default();
                 unsafe { PeekMessageW(&mut message, ptr::null_mut(), 0, 0, PM_NOREMOVE) };
+                worker
+                    .id
+                    .store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+                if worker.stopped.load(Ordering::SeqCst) {
+                    worker.id.store(0, Ordering::SeqCst);
+                    return;
+                }
+                let window = window as HWND;
                 ACTIVE.with(|state| {
                     *state.borrow_mut() = Some(HookCapture {
                         keys: Capture {
-                            window: window as HWND,
+                            window,
                             root: root as HWND,
                             pending: send,
                             overflow,
-                            delivered,
                         },
-                        called,
-                        intercepted,
+                        worker: worker.clone(),
+                        diagnostics: stats.clone(),
                     });
                 });
-                let hook = match install_hook() {
-                    Ok(hook) => hook,
-                    Err(error) => {
-                        let _ = ready.send(Err(error));
-                        return;
+                let mut hook = worker.install(window, &stats);
+                while !worker.stopped.load(Ordering::SeqCst)
+                    && unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0
+                {
+                    if message.message == REARM_HOOK
+                        && message.hwnd.is_null()
+                        && !worker.stopped.load(Ordering::SeqCst)
+                    {
+                        if let Some(hook) = hook.take() {
+                            stats.uninstall(hook);
+                        }
+                        hook = worker.install(window, &stats);
                     }
-                };
-                if ready.send(Ok(unsafe { GetCurrentThreadId() })).is_ok() {
-                    while unsafe { GetMessageW(&mut message, ptr::null_mut(), 0, 0) } > 0 {}
                 }
-                unsafe { UnhookWindowsHookEx(hook) };
+                worker.installed.store(false, Ordering::Relaxed);
+                worker.id.store(0, Ordering::SeqCst);
+                worker.stopped.store(true, Ordering::SeqCst);
+                if let Some(hook) = hook {
+                    stats.uninstall(hook);
+                }
             })
-            .map_err(|_| "Não foi possível iniciar a thread do hook.".to_owned())?;
-        let id = started
-            .recv()
-            .map_err(|_| "A thread do hook encerrou antes da instalação.".to_owned())??;
-        Ok(Self { id, thread })
+            .is_err()
+        {
+            self.stopped.store(true, Ordering::SeqCst);
+            *diagnostics.error.lock().unwrap() =
+                Some("Não foi possível iniciar a thread do hook.".into());
+        }
+    }
+
+    fn install(&self, window: HWND, stats: &Diagnostics) -> Option<HHOOK> {
+        let hook = match install_hook() {
+            Ok(hook) => {
+                stats.installs.fetch_add(1, Ordering::Relaxed);
+                Some(hook)
+            }
+            Err(error) => {
+                *stats.error.lock().unwrap() = Some(error);
+                None
+            }
+        };
+        self.installed.store(hook.is_some(), Ordering::Relaxed);
+        unsafe { PostMessageW(window, WAKE_INPUT, 0, 0) };
+        hook
+    }
+
+    fn stop(&self) {
+        self.stopped.store(true, Ordering::SeqCst);
+        let id = self.id.load(Ordering::SeqCst);
+        if id != 0 {
+            unsafe { PostThreadMessageW(id, WM_QUIT, 0, 0) };
+        }
+    }
+
+    fn rearm(&self) {
+        let id = self.id.load(Ordering::SeqCst);
+        if id != 0 && !self.rearm_requested.swap(true, Ordering::Relaxed) {
+            unsafe { PostThreadMessageW(id, REARM_HOOK, 0, 0) };
+        }
+    }
+}
+
+impl Diagnostics {
+    fn uninstall(&self, hook: HHOOK) {
+        if unsafe { UnhookWindowsHookEx(hook) } != 0 {
+            self.uninstalls.fetch_add(1, Ordering::Relaxed);
+        } else {
+            let code = unsafe { GetLastError() };
+            if code == ERROR_INVALID_HOOK_HANDLE {
+                self.invalid_handles.fetch_add(1, Ordering::Relaxed);
+            }
+            *self.error.lock().unwrap() = Some(format!("Remoção do hook (Win32 {code})."));
+        }
     }
 }
 
@@ -346,11 +413,11 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 let Some(state) = state.as_ref() else {
                     return false;
                 };
-                state.called.store(true, Ordering::Relaxed);
-                if !is_foreground(state.keys.root) {
+                state.diagnostics.calls.fetch_add(1, Ordering::Relaxed);
+                if state.worker.stopped.load(Ordering::SeqCst) || !is_foreground(state.keys.root) {
                     return false;
                 }
-                state.keys.delivered.store(true, Ordering::Relaxed);
+                state.diagnostics.foreground.fetch_add(1, Ordering::Relaxed);
                 let keyboard = unsafe { &*(lparam as *const KBDLLHOOKSTRUCT) };
                 let Some(packet) = Packet::from_hook(keyboard) else {
                     return false;
@@ -358,13 +425,17 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 if packet.pressed && is_local_shortcut(packet.vk) {
                     return false;
                 }
-                let queued = state.keys.enqueue(packet);
+                let queued =
+                    !state.worker.stopped.load(Ordering::SeqCst) && state.keys.enqueue(packet);
                 if queued {
                     unsafe { PostMessageW(state.keys.window, WAKE_INPUT, 0, 0) };
                 }
                 let intercepted = queued && !updates_local_state(packet.vk);
                 if intercepted {
-                    state.intercepted.store(true, Ordering::Relaxed);
+                    state
+                        .diagnostics
+                        .intercepted
+                        .fetch_add(1, Ordering::Relaxed);
                 }
                 intercepted
             })
@@ -390,7 +461,7 @@ fn on_window_key(message: &MSG) -> bool {
             if state
                 .borrow()
                 .as_ref()
-                .is_some_and(|state| state.window == message.hwnd)
+                .is_some_and(|state| state.keys.window == message.hwnd)
             {
                 unsafe { InvalidateRect(message.hwnd, ptr::null(), 0) };
                 return true;
@@ -404,16 +475,18 @@ fn on_window_key(message: &MSG) -> bool {
     WINDOW_CAPTURE
         .try_with(|state| {
             let state = state.borrow();
-            let Some(state) = state
-                .as_ref()
-                .filter(|state| state.window == message.hwnd && is_foreground(state.root))
-            else {
+            let Some(state) = state.as_ref().filter(|state| {
+                state.keys.window == message.hwnd && is_foreground(state.keys.root)
+            }) else {
                 return false;
             };
-            let queued = state.enqueue(packet);
+            let queued = state.keys.enqueue(packet);
             if queued {
-                state.delivered.store(true, Ordering::Relaxed);
-                unsafe { InvalidateRect(state.window, ptr::null(), 0) };
+                state.diagnostics.window.fetch_add(1, Ordering::Relaxed);
+                if !packet.pressed && matches!(packet.vk, VK_LWIN | VK_RWIN) {
+                    state.worker.rearm();
+                }
+                unsafe { InvalidateRect(state.keys.window, ptr::null(), 0) };
             }
             queued
         })
@@ -683,7 +756,19 @@ mod tests {
         );
 
         let mut keyboard = Keyboard::default();
-        assert!(keyboard.enable(window.0), "{}", keyboard.diagnostic());
+        let wait_for_install = |keyboard: &mut Keyboard, expected_installs| {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            while std::time::Instant::now() < deadline {
+                if keyboard.enable(window.0)
+                    && keyboard.diagnostics.installs.load(Ordering::Relaxed) >= expected_installs
+                {
+                    return;
+                }
+                thread::sleep(Duration::from_millis(5));
+            }
+            panic!("{}", keyboard.diagnostic());
+        };
+        wait_for_install(&mut keyboard, 1);
         for scan in [LEFT_WIN, RIGHT_WIN] {
             let keys = [0, KEYEVENTF_KEYUP].map(|flag| INPUT {
                 r#type: INPUT_KEYBOARD,
@@ -708,9 +793,13 @@ mod tests {
                     .unwrap_or_else(|error| panic!("{error}: {}", keyboard.diagnostic()));
                 assert_eq!((packet.scan, packet.pressed), (scan, pressed));
             }
-            assert!(capture.intercepted.load(Ordering::Relaxed));
+            assert!(keyboard.diagnostics.intercepted.load(Ordering::Relaxed) >= 2);
             assert!(is_foreground(window.0), "Local Start menu stole focus");
         }
+        keyboard.disable();
+        assert_eq!(keyboard.diagnostics.installs.load(Ordering::Relaxed), 1);
+        wait_for_install(&mut keyboard, 2);
+        assert!(keyboard.diagnostics.calls.load(Ordering::Relaxed) >= 4);
     }
 
     #[test]
