@@ -211,7 +211,7 @@ async fn portal_color_scheme() -> Option<u32> {
         )
         .await
         .ok()?;
-    let value: zbus::zvariant::OwnedValue = message.body().deserialize().ok()?;
+    let value: zbus::OwnedVariant = message.body().deserialize().ok()?;
     value.downcast_ref::<u32>().ok()
 }
 
