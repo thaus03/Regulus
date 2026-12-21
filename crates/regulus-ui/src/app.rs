@@ -1288,6 +1288,7 @@ impl RegulusApp {
         ) {
             return;
         }
+        let previous_width = self.preferences.sftp_panel_width;
         if self.ssh.workspace(
             ui,
             self.dialog.is_some()
@@ -1295,8 +1296,16 @@ impl RegulusApp {
                 || self.help.is_some()
                 || self.settings.is_some()
                 || self.rdp.blocks_shortcuts(),
-            self.preferences,
+            &mut self.preferences,
         ) {
+            if previous_width != self.preferences.sftp_panel_width
+                && let Some(path) = &self.theme_path
+                && let Err(error) = self
+                    .preferences
+                    .save(&path.with_file_name("preferences.toml"))
+            {
+                self.error = Some(format!("Não foi possível salvar as preferências: {error}"));
+            }
             return;
         }
         self.hosts(ui);

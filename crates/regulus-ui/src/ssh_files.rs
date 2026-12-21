@@ -6,11 +6,15 @@ use regulus_ssh::files::{
 };
 use tokio::sync::oneshot::error::TryRecvError;
 
-use crate::design::{self, icons};
+use crate::{
+    design::{self, icons},
+    preferences::Preferences,
+};
 
 const QUEUE_LIMIT: usize = 64;
 const PATH_MIN_WIDTH: f32 = 80.0;
 const TOOLBAR_ACTIONS_WIDTH: f32 = 140.0;
+const SPLITTER_WIDTH: f32 = 12.0;
 
 pub struct FilePanel {
     pub open: bool,
@@ -26,6 +30,7 @@ pub struct FilePanel {
     dropped: Vec<(PathBuf, String)>,
     message: Option<String>,
     confirm_overwrite: bool,
+    splitter_offset: Option<f32>,
 }
 
 impl Default for FilePanel {
@@ -44,6 +49,7 @@ impl Default for FilePanel {
             dropped: Vec::new(),
             message: None,
             confirm_overwrite: true,
+            splitter_offset: None,
         }
     }
 }
@@ -285,10 +291,10 @@ impl FilePanel {
         ui: &mut egui::Ui,
         client: Option<&Client>,
         enabled: bool,
-        confirm_overwrite: bool,
+        preferences: &mut Preferences,
     ) {
         self.address_field = None;
-        self.confirm_overwrite = confirm_overwrite;
+        self.confirm_overwrite = preferences.confirm_overwrite;
         let id = ui.make_persistent_id("ssh-files");
         if enabled && self.show_overwrite(ui.ctx(), id) {
             return;
@@ -297,8 +303,12 @@ impl FilePanel {
             return;
         }
         let Some(client) = client else { return };
-        let available_width = ui.available_width();
-        let width = (available_width * 0.46).clamp((available_width * 0.60).min(184.0), 464.0);
+        let width = self.splitter(
+            ui,
+            id.with("splitter"),
+            enabled,
+            &mut preferences.sftp_panel_width,
+        );
         if enabled && !self.has_dialog() {
             let dropped = ui.input(|input| {
                 input
@@ -313,6 +323,7 @@ impl FilePanel {
         }
         egui::SidePanel::right(id)
             .resizable(false)
+            .show_separator_line(false)
             .exact_width(width)
             .frame(
                 egui::Frame::new()
@@ -321,7 +332,7 @@ impl FilePanel {
                     .corner_radius(10)
                     .inner_margin(12)
                     .outer_margin(egui::Margin {
-                        left: 8,
+                        left: SPLITTER_WIDTH as i8,
                         ..egui::Margin::ZERO
                     }),
             )
@@ -349,6 +360,86 @@ impl FilePanel {
                 self.show_dropped(ui.ctx(), id);
             }
         }
+    }
+
+    fn splitter(
+        &mut self,
+        ui: &egui::Ui,
+        id: egui::Id,
+        enabled: bool,
+        preferred: &mut Option<u16>,
+    ) -> f32 {
+        let area = ui.available_rect_before_wrap();
+        let available = area.width();
+        let min = (available * 0.60).min(184.0);
+        let max = (available - (available * 0.40).min(260.0)).min(720.0);
+        let auto = (available * 0.46).min(464.0);
+        let mut width = preferred.map_or(auto, f32::from).clamp(min, max.max(min));
+        let center = |width| area.right() - width + SPLITTER_WIDTH * 0.5;
+        let hit = egui::Rect::from_center_size(
+            egui::pos2(center(width), area.center().y),
+            egui::vec2(SPLITTER_WIDTH, area.height()),
+        );
+        let draggable = enabled && max - min >= 1.0;
+        let response = ui.interact(
+            hit,
+            id,
+            if draggable {
+                egui::Sense::drag()
+            } else {
+                egui::Sense::hover()
+            },
+        );
+        let dragging = response.dragged_by(egui::PointerButton::Primary);
+        let stopped = response.drag_stopped_by(egui::PointerButton::Primary);
+        if response.drag_started_by(egui::PointerButton::Primary) {
+            self.splitter_offset = ui
+                .input(|input| input.pointer.press_origin())
+                .map(|origin| origin.x - center(width));
+        }
+        if draggable
+            && (dragging || stopped)
+            && let Some(offset) = self.splitter_offset
+            && let Some(pointer) = response.interact_pointer_pos()
+        {
+            width = (area.right() + SPLITTER_WIDTH * 0.5 + offset - pointer.x).clamp(min, max);
+            if stopped {
+                *preferred = Some(width.round() as u16);
+            }
+        }
+        if !dragging {
+            self.splitter_offset = None;
+        }
+        let highlighted = draggable && (response.hovered() || dragging);
+        if highlighted {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::ResizeHorizontal);
+        }
+        let visuals = ui.visuals();
+        let stroke = if highlighted {
+            egui::Stroke::new(2.0_f32, visuals.hyperlink_color)
+        } else {
+            visuals.widgets.noninteractive.bg_stroke
+        };
+        ui.painter().vline(center(width), area.y_range(), stroke);
+        let grip = egui::Rect::from_center_size(
+            egui::pos2(center(width), area.center().y),
+            egui::vec2(10.0, area.height().min(34.0)),
+        );
+        ui.painter().rect(
+            grip,
+            5,
+            visuals.selection.bg_fill,
+            stroke,
+            egui::StrokeKind::Inside,
+        );
+        ui.painter().text(
+            grip.center(),
+            egui::Align2::CENTER_CENTER,
+            icons::DOTS_SIX_VERTICAL,
+            egui::FontId::proportional(9.0),
+            visuals.hyperlink_color,
+        );
+        width
     }
 
     fn show_overwrite(&mut self, ctx: &egui::Context, id: egui::Id) -> bool {
@@ -1257,6 +1348,64 @@ mod tests {
     }
 
     #[test]
+    fn dragging_sftp_splitter_resizes_terminal_and_saves_only_on_release() {
+        let (_client, connection) = test_connection();
+        let mut panel = FilePanel::default();
+        let mut preferences = Preferences {
+            sftp_panel_width: Some(350),
+            ..Preferences::default()
+        };
+        let mut terminal = crate::terminal::Terminal::default();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut frame = |width, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 500.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel.show(ui, Some(&connection.files), true, &mut preferences);
+                        terminal.show(ui, false, true, true, false, preferences);
+                    });
+                },
+            );
+            (
+                terminal.size.cols,
+                preferences.sftp_panel_width,
+                output.platform_output.cursor_icon,
+            )
+        };
+        let start = egui::pos2(548.0, 240.0);
+        let end = egui::pos2(428.0, start.y);
+        let mouse = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(900.0, vec![]);
+        let (before, _, cursor) = frame(900.0, vec![egui::Event::PointerMoved(start)]);
+        assert_eq!(cursor, egui::CursorIcon::ResizeHorizontal);
+        frame(900.0, vec![mouse(start, true)]);
+        let (during, preference, _) = frame(900.0, vec![egui::Event::PointerMoved(end)]);
+        assert!(during < before);
+        assert_eq!(preference, Some(350));
+        let (after, preference, _) = frame(900.0, vec![mouse(end, false)]);
+        assert_eq!(after, during);
+        assert_eq!(preference, Some(470));
+        let (narrow, preference, _) = frame(320.0, vec![]);
+        assert!(narrow >= 8, "terminal should remain usable: {narrow} cols");
+        assert_eq!(preference, Some(470));
+        assert_eq!(frame(900.0, vec![]).0, after);
+    }
+
+    #[test]
     fn editing_the_sftp_path_keeps_keyboard_zoom_in_the_terminal() {
         let (_client, connection) = test_connection();
         let mut panel = FilePanel {
@@ -1285,7 +1434,12 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        panel.show(ui, Some(&connection.files), true, true);
+                        panel.show(
+                            ui,
+                            Some(&connection.files),
+                            true,
+                            &mut Preferences::default(),
+                        );
                         terminal.show(
                             ui,
                             false,
@@ -1353,7 +1507,12 @@ mod tests {
                             .exact_width(140.0)
                             .show(ctx, |_| {});
                         egui::CentralPanel::default().show(ctx, |ui| {
-                            panel.show(ui, Some(&connection.files), true, true);
+                            panel.show(
+                                ui,
+                                Some(&connection.files),
+                                true,
+                                &mut Preferences::default(),
+                            );
                         });
                     },
                 )
@@ -1435,7 +1594,12 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        panel.show(ui, Some(&connection.files), true, true);
+                        panel.show(
+                            ui,
+                            Some(&connection.files),
+                            true,
+                            &mut Preferences::default(),
+                        );
                     });
                 },
             )
