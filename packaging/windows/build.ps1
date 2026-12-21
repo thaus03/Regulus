@@ -22,8 +22,9 @@ try {
 
     $binary = Join-Path $target 'x86_64-pc-windows-msvc/release/regulus.exe'
     $license = Join-Path $PWD 'LICENSE'
+    $icon = Join-Path $PWD 'crates/regulus-ui/assets/icons/regulus.ico'
     $msi = Join-Path $output "Regulus-$Version-x86_64.msi"
-    wix build -arch x64 -d "Version=$Version" -d "RegulusExe=$binary" -d "LicensePath=$license" `
+    wix build -arch x64 -d "Version=$Version" -d "RegulusExe=$binary" -d "LicensePath=$license" -d "IconPath=$icon" `
         -out $msi (Join-Path $PSScriptRoot 'regulus.wxs')
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed' }
 } finally {

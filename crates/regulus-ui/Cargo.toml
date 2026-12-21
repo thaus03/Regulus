@@ -17,7 +17,13 @@ recommends = "libgl1-mesa-dri, libvulkan1, xdg-desktop-portal-gtk | zenity"
 assets = [
     ["target/release/regulus", "usr/bin/", "755"],
     ["../../packaging/linux/regulus.desktop", "usr/share/applications/", "644"],
-    ["../../packaging/linux/regulus.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/icons/regulus.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["assets/icons/regulus-16.png", "usr/share/icons/hicolor/16x16/apps/regulus.png", "644"],
+    ["assets/icons/regulus-32.png", "usr/share/icons/hicolor/32x32/apps/regulus.png", "644"],
+    ["assets/icons/regulus-48.png", "usr/share/icons/hicolor/48x48/apps/regulus.png", "644"],
+    ["assets/icons/regulus-64.png", "usr/share/icons/hicolor/64x64/apps/regulus.png", "644"],
+    ["assets/icons/regulus-128.png", "usr/share/icons/hicolor/128x128/apps/regulus.png", "644"],
+    ["assets/icons/regulus-256.png", "usr/share/icons/hicolor/256x256/apps/regulus.png", "644"],
 ]
 
 [[bin]]
@@ -45,6 +51,9 @@ serde.workspace = true
 toml.workspace = true
 time = "0.3"
 tokio = { version = "1", features = ["sync"] }
+
+[build-dependencies]
+embed-resource = "3"
 
 [target.'cfg(unix)'.dependencies]
 rustix = { version = "1", features = ["fs", "process"] }
