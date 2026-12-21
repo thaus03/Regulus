@@ -9,7 +9,9 @@ use eframe::egui;
 use regulus_core::{
     Entry, Session, SessionTarget, SshAuth, SshTunnelKind, Uuid, resolve_jump_hosts,
 };
-use regulus_ssh::{Connection, Endpoint, Event, KnownHosts, SshClient, Trust};
+use regulus_ssh::{
+    Connection, Endpoint, Event, KnownHosts, REMOTE_FORWARD_BIND_ADDRESS, SshClient, Trust,
+};
 use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
 use zeroize::Zeroizing;
@@ -32,6 +34,7 @@ pub struct SshTabs {
     client: Option<SshClient>,
     rename: Option<(Uuid, String)>,
     multi_exec: Option<MultiExec>,
+    unlock_request: Option<Uuid>,
 }
 
 struct MultiExec {
@@ -81,13 +84,28 @@ struct Tab {
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
     reconnect_error: Option<String>,
-    tunnel_status: Vec<Option<Result<(), String>>>,
+    tunnel_status: Vec<Option<Result<Option<u32>, String>>>,
 }
 
 enum Status {
     Connecting,
     Connected,
     Closed(String),
+}
+
+#[derive(Debug)]
+struct StartError {
+    message: String,
+    unlock: bool,
+}
+
+impl From<String> for StartError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unlock: false,
+        }
+    }
 }
 
 enum Prompt {
@@ -149,9 +167,13 @@ impl Tab {
                     ctx.request_repaint();
                 }
                 Ok(Event::Monitor(sample)) => self.monitor.record(sample),
-                Ok(Event::Tunnel { index, error }) => {
+                Ok(Event::Tunnel {
+                    index,
+                    error,
+                    reported_port,
+                }) => {
                     if let Some(status) = self.tunnel_status.get_mut(index) {
-                        *status = Some(error.map_or(Ok(()), Err));
+                        *status = Some(error.map_or(Ok(reported_port), Err));
                     }
                 }
                 Ok(Event::Output(data)) => {
@@ -212,12 +234,15 @@ impl Tab {
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<(), StartError> {
         let jumps = resolve_jump_hosts(entries, &self.session)
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|hop| {
-                endpoint(hop, vault).map_err(|error| format!("Salto SSH «{}»: {error}", hop.name))
+                endpoint(hop, vault).map_err(|mut error| {
+                    error.message = format!("Salto SSH «{}»: {}", hop.name, error.message);
+                    error
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let destination = endpoint(&self.session, vault)?;
@@ -251,14 +276,38 @@ impl Tab {
         focus: bool,
         allow_input: bool,
         preferences: &mut Preferences,
-    ) {
+    ) -> bool {
+        let reconnect = if let Status::Closed(error) = &self.status {
+            if !self.terminal.has_output() {
+                return self
+                    .terminal
+                    .show_disconnected(ui, error, allow_input, *preferences);
+            }
+            ui.horizontal(|ui| {
+                let reconnect = ui
+                    .add_enabled(allow_input, egui::Button::new("Reconectar"))
+                    .clicked();
+                ui.add(egui::Label::new(error).truncate())
+                    .on_hover_text(error);
+                reconnect
+            })
+            .inner
+        } else {
+            false
+        };
         let online = matches!(self.status, Status::Connected);
-        self.show_tunnels(ui);
         self.show_input_warning(ui);
+        let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
+        let monitor_height = match &self.session.target {
+            SessionTarget::Ssh(settings) if settings.remote_monitor => {
+                Monitor::collapsed_height(ui)
+            }
+            _ => 0.0,
+        };
+        self.show_tunnels(ui, min_terminal_height + monitor_height);
         if let SessionTarget::Ssh(settings) = &self.session.target
             && settings.remote_monitor
         {
-            let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
             self.monitor.show(
                 ui,
                 &settings.connection.host,
@@ -292,6 +341,7 @@ impl Tab {
                 }
             }
         }
+        reconnect
     }
 
     fn show_input_warning(&self, ui: &mut egui::Ui) {
@@ -390,11 +440,16 @@ impl Tab {
             .inner
     }
 
-    fn show_tunnels(&self, ui: &mut egui::Ui) {
+    fn show_tunnels(&self, ui: &mut egui::Ui, reserved_height: f32) {
         let SessionTarget::Ssh(settings) = &self.session.target else {
             return;
         };
         if settings.tunnels.is_empty() {
+            return;
+        }
+        let spacing = ui.spacing().item_spacing.y;
+        let header_height = ui.spacing().interact_size.y + spacing;
+        if ui.available_height() < reserved_height + header_height {
             return;
         }
         let failed = self
@@ -407,13 +462,11 @@ impl Tab {
         } else {
             format!("Túneis SSH · {}", settings.tunnels.len())
         };
-        egui::CollapsingHeader::new(heading)
-            .id_salt("ssh-tunnels")
-            .default_open(true)
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical()
+        let show_list = |ui: &mut egui::Ui, height: f32| {
+            egui::ScrollArea::vertical()
                     .id_salt("tunnel-status")
-                    .max_height(84.0)
+                    .max_height(height.min(84.0))
+                    .min_scrolled_height(0.0)
                     .show(ui, |ui| {
                         for (index, tunnel) in settings.tunnels.iter().enumerate() {
                             let port = tunnel.listen_port;
@@ -422,7 +475,7 @@ impl Tab {
                                     format!("-L · local 127.0.0.1:{port} → {host} ({target})")
                                 }
                                 SshTunnelKind::Remote { host, port: target } => {
-                                    format!("-R · remoto 127.0.0.1:{port} → {host} ({target})")
+                                    remote_tunnel_label(port, host, *target)
                                 }
                                 SshTunnelKind::Dynamic => format!("-D · SOCKS5 127.0.0.1:{port}"),
                             };
@@ -435,8 +488,14 @@ impl Tab {
                                     (Status::Closed(_), _) => {
                                         ui.weak("Fechado");
                                     }
-                                    (_, Some(Ok(()))) => {
+                                    (_, Some(Ok(reported_port))) => {
                                         ui.strong("Ativo");
+                                        if matches!(tunnel.kind, SshTunnelKind::Remote { .. }) {
+                                            ui.weak("O servidor não informa o endereço de escuta real (GatewayPorts).");
+                                            if let Some(warning) = remote_tunnel_port_warning(port, *reported_port) {
+                                                ui.colored_label(ui.visuals().warn_fg_color, warning);
+                                            }
+                                        }
                                     }
                                     (_, Some(Err(error))) => {
                                         ui.colored_label(ui.visuals().error_fg_color, error);
@@ -448,25 +507,56 @@ impl Tab {
                             });
                         }
                     });
-            });
+        };
+        let body_height = ui.available_height() - reserved_height - header_height - spacing;
+        if body_height < ui.text_style_height(&egui::TextStyle::Body) {
+            let width = ui.available_width().min(440.0);
+            egui::containers::menu::MenuButton::new(heading)
+                .config(
+                    egui::containers::menu::MenuConfig::new()
+                        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside),
+                )
+                .ui(ui, |ui| {
+                    ui.set_width(width);
+                    show_list(ui, 84.0);
+                });
+        } else {
+            egui::CollapsingHeader::new(heading)
+                .id_salt("ssh-tunnels")
+                .default_open(true)
+                .show(ui, |ui| show_list(ui, body_height));
+        }
     }
 }
 
-fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, String> {
+fn remote_tunnel_label(port: u16, host: &str, target: u16) -> String {
+    format!("-R · solicitado {REMOTE_FORWARD_BIND_ADDRESS}:{port} → {host} ({target})")
+}
+
+fn remote_tunnel_port_warning(requested: u16, reported: Option<u32>) -> Option<String> {
+    reported
+        .filter(|&port| port != u32::from(requested))
+        .map(|port| format!("O servidor informou a porta {port}, diferente da solicitada."))
+}
+
+fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartError> {
     let SessionTarget::Ssh(settings) = &session.target else {
-        return Err("A sessão não usa SSH.".into());
+        return Err("A sessão não usa SSH.".to_owned().into());
     };
     let password = if matches!(settings.auth, SshAuth::Password) {
         let id = session
             .credential_id
-            .ok_or("Salve uma senha no cofre para esta sessão.")?;
+            .ok_or_else(|| "Salve uma senha no cofre para esta sessão.".to_owned())?;
         let vault = vault
             .filter(|vault| vault.is_unlocked())
-            .ok_or("Desbloqueie o cofre para usar a senha da sessão.")?;
+            .ok_or_else(|| StartError {
+                message: "Desbloqueie o cofre para usar a senha da sessão.".into(),
+                unlock: vault.is_some_and(|vault| matches!(vault.exists(), Ok(true))),
+            })?;
         let password = vault
             .get_password(id)
             .map_err(|error| error.to_string())?
-            .ok_or("A senha da sessão não foi encontrada no cofre.")?;
+            .ok_or_else(|| "A senha da sessão não foi encontrada no cofre.".to_owned())?;
         Some(Zeroizing::new(password.to_owned()))
     } else {
         None
@@ -504,12 +594,52 @@ impl SshTabs {
                 true
             }
             Err(error) => {
+                if error.unlock {
+                    self.unlock_request = Some(id);
+                }
                 if tab.connection.is_some() {
-                    tab.reconnect_error = Some(error);
+                    tab.reconnect_error = Some(error.message);
                 } else {
-                    tab.status = Status::Closed(error);
+                    tab.status = Status::Closed(error.message);
                 }
                 false
+            }
+        }
+    }
+
+    pub fn take_unlock_request(&mut self) -> Option<Uuid> {
+        self.unlock_request.take()
+    }
+
+    pub fn reconnect(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let previous = tab.session.clone();
+        match tab.refresh_session(entries) {
+            Ok(()) => {
+                if !self.start_tab(ctx, id, entries, vault, dir)
+                    && let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.id == id && tab.connection.is_some())
+                {
+                    tab.session = previous;
+                }
+            }
+            Err(error) => {
+                tab.connection = None;
+                tab.files.disconnected();
+                tab.prompt = None;
+                tab.reconnect_error = None;
+                tab.status = Status::Closed(error);
             }
         }
     }
@@ -651,26 +781,7 @@ impl SshTabs {
                 }
                 TabAction::Reconnect => {
                     if let Some(dir) = dir {
-                        let previous = tab.session.clone();
-                        match tab.refresh_session(entries) {
-                            Ok(()) => {
-                                if !self.start_tab(ui.ctx(), id, entries, vault, dir)
-                                    && let Some(tab) = self
-                                        .tabs
-                                        .iter_mut()
-                                        .find(|tab| tab.id == id && tab.connection.is_some())
-                                {
-                                    tab.session = previous;
-                                }
-                            }
-                            Err(error) => {
-                                tab.connection = None;
-                                tab.files.disconnected();
-                                tab.prompt = None;
-                                tab.reconnect_error = None;
-                                tab.status = Status::Closed(error);
-                            }
-                        }
+                        self.reconnect(ui.ctx(), id, entries, vault, dir);
                         self.select(id);
                         selected = true;
                     }
@@ -870,20 +981,25 @@ impl SshTabs {
         ui: &mut egui::Ui,
         blocked: bool,
         preferences: &mut Preferences,
-    ) -> bool {
-        let Some(id) = self.active else { return false };
+    ) -> (bool, Option<Uuid>) {
+        let Some(id) = self.active else {
+            return (false, None);
+        };
         let allow_input =
             !blocked && self.rename.is_none() && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if self.multi_exec.is_some() {
             self.multi_exec_workspace(ui, allow_input, *preferences);
-            return true;
+            return (true, None);
         }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
-            ui.push_id(id, |ui| tab.show(ui, focus, allow_input, preferences));
+            let reconnect = ui
+                .push_id(id, |ui| tab.show(ui, focus, allow_input, preferences))
+                .inner;
+            return (true, reconnect.then_some(id));
         }
-        true
+        (true, None)
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) {
@@ -1064,6 +1180,187 @@ mod tests {
     }
 
     #[test]
+    fn remote_tunnel_label_does_not_claim_the_server_bound_to_loopback() {
+        assert_eq!(
+            remote_tunnel_label(40574, "target", 22),
+            "-R · solicitado 127.0.0.1:40574 → target (22)"
+        );
+        assert_eq!(remote_tunnel_port_warning(40574, None), None);
+        assert_eq!(remote_tunnel_port_warning(40574, Some(40574)), None);
+        assert_eq!(
+            remote_tunnel_port_warning(40574, Some(40575)).as_deref(),
+            Some("O servidor informou a porta 40575, diferente da solicitada.")
+        );
+    }
+
+    #[test]
+    fn short_ssh_workspace_preserves_four_rows_with_many_tunnels_and_monitoring() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        tabs.multi_exec = None;
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected;
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        settings.tunnels = (4000..4010)
+            .map(|listen_port| regulus_core::SshTunnel {
+                listen_port,
+                kind: SshTunnelKind::Dynamic,
+            })
+            .collect();
+        let mut preferences = Preferences {
+            terminal_size: 22,
+            ..Preferences::default()
+        };
+        let mut frame = |height, events| {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(568.0, height),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, false, true, &mut preferences);
+                    });
+                },
+            );
+            let host = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with("localhost") => {
+                    Some(text.pos + text.galley.size() * 0.5)
+                }
+                _ => None,
+            });
+            (tab.terminal.size.rows, host)
+        };
+        let (_, host) = frame(330.0, vec![]);
+        let pos = host.unwrap();
+        frame(330.0, vec![egui::Event::PointerMoved(pos)]);
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(330.0, vec![click(true)]);
+        frame(330.0, vec![click(false)]);
+        for height in [266.0, 238.0, 192.0] {
+            let (rows, _) = frame(height, vec![]);
+            assert!(
+                rows >= 4,
+                "workspace height {height}: only {rows} terminal rows"
+            );
+        }
+    }
+
+    #[test]
+    fn very_short_ssh_workspace_keeps_tunnel_errors_accessible() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let scroll_style = egui::style::ScrollStyle::solid();
+        ctx.all_styles_mut(|style| style.spacing.scroll = scroll_style);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected;
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        settings.tunnels = (4000..4020)
+            .map(|listen_port| regulus_core::SshTunnel {
+                listen_port,
+                kind: SshTunnelKind::Dynamic,
+            })
+            .collect();
+        tab.tunnel_status = vec![Some(Err("Porta ocupada.".into()))];
+        let mut preferences = Preferences::default();
+        let mut frame = |height, events| {
+            let mut compact_height = 0.0;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(568.0, height),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let spacing = ui.spacing().item_spacing.y;
+                        compact_height = height - ui.available_height()
+                            + tab.terminal.height_for_rows(ui, preferences, 4)
+                            + Monitor::collapsed_height(ui)
+                            + ui.spacing().interact_size.y
+                            + 1.5 * spacing;
+                        tab.show(ui, false, true, &mut preferences);
+                    });
+                },
+            );
+            let locate = |label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let rect = egui::Rect::from_min_size(text.pos, text.galley.size());
+                        shape.clip_rect.contains_rect(rect).then(|| rect.center())
+                    }
+                    _ => None,
+                })
+            };
+            let scroll_track_end = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Rect(rect)
+                    if rect.rect.width() < 16.0 && rect.rect.height() > 50.0 =>
+                {
+                    Some(rect.rect.center_bottom() - egui::vec2(0.0, 4.0))
+                }
+                _ => None,
+            });
+            assert!(tab.terminal.size.rows >= 4);
+            (
+                compact_height,
+                locate("Túneis SSH · 1 com erro"),
+                locate("Porta ocupada.").is_some(),
+                scroll_track_end,
+                locate("-D · SOCKS5 127.0.0.1:4019").is_some(),
+            )
+        };
+        let (height, _, error_visible, _, _) = frame(360.0, vec![]);
+        assert!(
+            error_visible,
+            "the expanded tunnel list should show its error at normal height"
+        );
+        let (_, button, _, _, _) = frame(height, vec![]);
+        let pos = button.expect("the tunnel controls should still fit");
+        let click = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(height, vec![egui::Event::PointerMoved(pos)]);
+        frame(height, vec![click(pos, true)]);
+        frame(height, vec![click(pos, false)]);
+        let (_, _, error_visible, track, _) = frame(height, vec![]);
+        assert!(
+            error_visible,
+            "the tunnel error must be readable at compact height"
+        );
+        let track = track.expect("the popup should show a scrollbar track");
+        frame(height, vec![egui::Event::PointerMoved(track)]);
+        frame(height, vec![click(track, true)]);
+        frame(height, vec![click(track, false)]);
+        assert!(
+            frame(height, vec![]).4,
+            "a scrollbar click should reveal the last tunnel without closing the popup"
+        );
+    }
+
+    #[test]
     fn multi_exec_reserves_terminal_height_in_each_tile() {
         let ctx = egui::Context::default();
         crate::design::install(&ctx);
@@ -1235,6 +1532,126 @@ mod tests {
                 .unwrap()
                 .contains("Desbloqueie o cofre")
         );
+    }
+
+    #[test]
+    fn disconnected_shell_keeps_its_terminal_with_a_reconnect_banner() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        let mut preferences = Preferences::default();
+        tab.terminal
+            .advance(b"Final output", preferences.terminal_colors);
+        tab.status = Status::Closed("O shell remoto encerrou (código 0).".into());
+
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(!tab.show(ui, true, true, &mut preferences));
+            });
+        });
+        assert!(tab.terminal.has_focus);
+        for label in ["Reconectar", "O shell remoto encerrou (código 0)."] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == label
+            )));
+        }
+        let terminal_text: String = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().chars().count() == 1 => {
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(terminal_text.contains("Finaloutput"), "{terminal_text:?}");
+    }
+
+    #[test]
+    fn locked_password_connection_can_be_retried_from_the_terminal() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("test master password").unwrap();
+        let mut tabs = multi_exec_tabs(1);
+        let mut session = tabs.tabs[0].session.clone();
+        let credential = Uuid::new_v4();
+        vault
+            .set_password(credential, Zeroizing::new("test SSH password".into()))
+            .unwrap();
+        vault.lock();
+        session.credential_id = Some(credential);
+        let SessionTarget::Ssh(settings) = &mut session.target else {
+            unreachable!()
+        };
+        settings.auth = SshAuth::Password;
+        settings.connection.port = 0;
+        settings.connection.username = Some("tester".into());
+        let entries = [Entry::Session(session.clone())];
+
+        tabs = SshTabs::default();
+        tabs.open(&ctx, session, &entries, Some(&vault), dir.path());
+        let id = tabs.active().unwrap();
+        assert_eq!(tabs.take_unlock_request(), Some(id));
+        assert_eq!(tabs.take_unlock_request(), None);
+        assert!(tabs.tabs[0].connection.is_none());
+
+        let mut retry = None;
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        retry = tabs.workspace(ui, false, &mut Preferences::default()).1;
+                    });
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let label = |expected: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == expected => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let message = label("Desbloqueie o cofre para usar a senha da sessão.");
+        assert!(
+            (message.x - 400.0).abs() < 4.0 && (message.y - 300.0).abs() < 45.0,
+            "{message:?}"
+        );
+        let pos = label("Reconectar");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        draw(vec![button(false)]);
+        assert_eq!(retry, Some(id));
+        tabs.reconnect(&ctx, id, &entries, Some(&vault), dir.path());
+        assert_eq!(tabs.take_unlock_request(), Some(id));
+        vault.unlock("test master password").unwrap();
+        tabs.reconnect(&ctx, id, &entries, Some(&vault), dir.path());
+        assert_eq!(tabs.active(), Some(id));
+        assert!(tabs.tabs[0].connection.is_some());
+        assert_eq!(tabs.take_unlock_request(), None);
     }
 
     #[test]
