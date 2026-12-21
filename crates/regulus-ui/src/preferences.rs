@@ -28,6 +28,7 @@ pub struct Preferences {
     pub right_click: RightClick,
     pub copy_selection: bool,
     pub confirm_overwrite: bool,
+    pub sftp_panel_width: Option<u16>,
     pub vault_timeout_minutes: u8,
 }
 
@@ -40,6 +41,7 @@ impl Default for Preferences {
             right_click: RightClick::Paste,
             copy_selection: true,
             confirm_overwrite: true,
+            sftp_panel_width: None,
             vault_timeout_minutes: 0,
         }
     }
@@ -248,6 +250,7 @@ mod tests {
         let path = dir.path().join("preferences.toml");
         let baseline = Preferences::load(&path).unwrap();
         assert!(baseline.copy_selection);
+        assert_eq!(baseline.sftp_panel_width, None);
         assert_eq!(baseline.right_click, RightClick::Paste);
         let customized = Preferences {
             terminal_size: 19,
@@ -256,6 +259,7 @@ mod tests {
             right_click: RightClick::Menu,
             copy_selection: false,
             confirm_overwrite: false,
+            sftp_panel_width: Some(385),
             vault_timeout_minutes: 15,
         };
         customized.save(&path).unwrap();

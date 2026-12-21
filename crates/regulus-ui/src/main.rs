@@ -24,6 +24,12 @@ use eframe::egui;
 use app::RegulusApp;
 use instance::InstanceLock;
 
+fn branded_viewport() -> egui::ViewportBuilder {
+    let icon = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icons/regulus-128.png"))
+        .expect("bundled Regulus icon must be a valid PNG");
+    egui::ViewportBuilder::default().with_icon(icon)
+}
+
 fn main() -> eframe::Result {
     let config_dir = match regulus_core::config_dir() {
         Ok(directory) => directory,
@@ -53,7 +59,7 @@ fn main() -> eframe::Result {
     };
 
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: branded_viewport()
             .with_inner_size([960.0, 600.0])
             .with_min_inner_size([480.0, 320.0]),
         ..Default::default()
@@ -99,7 +105,7 @@ fn run_native(
 fn show_message(message: String) -> eframe::Result {
     eprintln!("{message}");
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
+        viewport: branded_viewport()
             .with_inner_size([400.0, 100.0])
             .with_resizable(false),
         ..Default::default()
@@ -125,6 +131,16 @@ impl eframe::App for StartupWarning {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn viewport_uses_the_transparent_regulus_icon() {
+        let icon = branded_viewport().icon.unwrap();
+        assert_eq!((icon.width, icon.height), (128, 128));
+        assert_eq!(icon.rgba.len(), 128 * 128 * 4);
+        assert_eq!(icon.rgba[3], 0);
+        let center = (64 * 128 + 64) * 4;
+        assert_eq!(&icon.rgba[center..center + 4], &[160, 189, 255, 255]);
+    }
 
     #[test]
     fn sessions_panel_leaves_room_for_the_center_when_window_shrinks() {
