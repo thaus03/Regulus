@@ -2,7 +2,11 @@ mod clipboard;
 mod fallback;
 mod trust;
 
-use std::{path::Path, sync::Arc, time::Duration};
+use std::{
+    path::Path,
+    sync::{Arc, OnceLock},
+    time::Duration,
+};
 
 use clipboard::{Clipboard, ClipboardAction, LocalClipboard, PendingPaste};
 pub use fallback::launch_system_client;
@@ -123,6 +127,37 @@ pub struct Connection {
     pub frames: watch::Receiver<Option<Arc<Frame>>>,
     commands: mpsc::Sender<Command>,
     _cancel: oneshot::Sender<()>,
+    approval: Arc<CertificateApproval>,
+}
+
+#[derive(Default)]
+struct CertificateApproval {
+    endpoint: String,
+    fingerprint: OnceLock<String>,
+}
+
+impl CertificateApproval {
+    fn for_endpoint(endpoint: String, previous: Option<&Arc<Self>>) -> Arc<Self> {
+        match previous {
+            Some(approval) if approval.endpoint == endpoint => Arc::clone(approval),
+            _ => Arc::new(Self {
+                endpoint,
+                ..Self::default()
+            }),
+        }
+    }
+
+    fn effective_pin(&self, saved: Option<String>) -> Result<Option<String>> {
+        let temporary = self.fingerprint.get();
+        if let (Some(saved), Some(temporary)) = (&saved, temporary)
+            && saved != temporary
+        {
+            return Err(RdpError(
+                "O certificado RDP mudou. A conexão foi bloqueada.",
+            ));
+        }
+        Ok(saved.or_else(|| temporary.cloned()))
+    }
 }
 
 impl Connection {
@@ -158,12 +193,21 @@ impl RdpClient {
         password: Zeroizing<String>,
         size: Size,
         keyboard_layout: u32,
+        resize_from: Option<&Connection>,
         wake: impl Fn() + Send + 'static,
     ) -> std::io::Result<Connection> {
         let (commands, rx) = mpsc::channel(128);
         let (tx, events) = mpsc::unbounded_channel();
         let (frames_tx, frames) = watch::channel(None);
-        let pins = Arc::clone(&self.pins);
+        let approval = CertificateApproval::for_endpoint(
+            fallback::endpoint(
+                rdp_host(&settings.connection.host),
+                settings.connection.port,
+            )
+            .to_ascii_lowercase(),
+            resize_from.map(|connection| &connection.approval),
+        );
+        let trust = (Arc::clone(&self.pins), Arc::clone(&approval));
         let (cancel_tx, cancel_rx) = oneshot::channel();
         std::thread::Builder::new()
             .name("regulus-rdp".into())
@@ -181,7 +225,7 @@ impl RdpClient {
                 };
                 let session = async {
                     let (framed, result) =
-                        establish(settings, password, size, keyboard_layout, pins, &tx, &wake)
+                        establish(settings, password, size, keyboard_layout, trust, &tx, &wake)
                             .await?;
                     notify(&tx, &wake, Event::Connected);
                     run(framed, result, rx, &tx, &frames_tx, &wake).await
@@ -200,6 +244,7 @@ impl RdpClient {
             frames,
             commands,
             _cancel: cancel_tx,
+            approval,
         })
     }
 }
@@ -293,28 +338,28 @@ impl ironrdp_tokio::NetworkClient for NoNetwork {
     }
 }
 
+fn rdp_host(host: &str) -> &str {
+    host.trim().trim_start_matches('[').trim_end_matches(']')
+}
+
 async fn establish(
     settings: RdpSettings,
     password: Zeroizing<String>,
     size: Size,
     keyboard_layout: u32,
-    pins: Arc<Mutex<Pins>>,
+    (pins, approval): (Arc<Mutex<Pins>>, Arc<CertificateApproval>),
     tx: &mpsc::UnboundedSender<Event>,
     wake: &impl Fn(),
 ) -> Result<(Transport, connector::ConnectionResult)> {
-    let host = settings
-        .connection
-        .host
-        .trim()
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let host = rdp_host(&settings.connection.host);
     let port = settings.connection.port;
-    let endpoint = fallback::endpoint(host, port).to_ascii_lowercase();
+    let endpoint = &approval.endpoint;
     let pin = pins
         .lock()
         .await
-        .get(&endpoint)
+        .get(endpoint)
         .map_err(|_| RdpError("Não foi possível ler os certificados RDP salvos."))?;
+    let pin = approval.effective_pin(pin)?;
     let tcp = timeout(NETWORK_TIMEOUT, TcpStream::connect((host, port)))
         .await
         .map_err(|_| RdpError("Tempo limite ao conectar ao servidor RDP."))?
@@ -390,7 +435,7 @@ async fn establish(
         .as_bytes()
         .ok_or(RdpError("Chave pública TLS inválida."))?
         .to_vec();
-    if verifier.pin.is_none() {
+    let choice = if verifier.pin.is_none() {
         let (reply, choice) = oneshot::channel();
         notify(
             tx,
@@ -401,15 +446,26 @@ async fn establish(
                 reply,
             },
         );
-        let choice = choice
-            .await
-            .map_err(|_| RdpError("Certificado RDP não aceito."))?;
-        pins.lock()
-            .await
-            .accept(&endpoint, &fingerprint, matches!(choice, Trust::Always))
-            .map_err(|_| {
-                RdpError("Não foi possível confirmar o certificado RDP. Ele pode ter mudado.")
-            })?;
+        Some(
+            choice
+                .await
+                .map_err(|_| RdpError("Certificado RDP não aceito."))?,
+        )
+    } else {
+        None
+    };
+    pins.lock()
+        .await
+        .accept(
+            endpoint,
+            &fingerprint,
+            matches!(choice, Some(Trust::Always)),
+        )
+        .map_err(|_| {
+            RdpError("Não foi possível confirmar o certificado RDP. Ele pode ter mudado.")
+        })?;
+    if matches!(choice, Some(Trust::Once)) {
+        let _ = approval.fingerprint.set(fingerprint);
     }
     connector.config.credentials = connector::Credentials::UsernamePassword {
         username: settings.connection.username.unwrap_or_default(),
@@ -833,6 +889,57 @@ async fn drain_clipboard(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use tokio_rustls::rustls::{
+        client::danger::ServerCertVerifier,
+        pki_types::{CertificateDer, UnixTime},
+    };
+
+    #[test]
+    fn resize_reuses_only_the_same_endpoints_temporary_certificate() {
+        let dir = tempfile::tempdir().unwrap();
+        let pins = Pins::new(dir.path());
+        let endpoint = "server:3389";
+        let original = fingerprint(b"original");
+        let first = CertificateApproval::for_endpoint(endpoint.into(), None);
+        pins.accept(endpoint, &original, false).unwrap();
+        first.fingerprint.set(original.clone()).unwrap();
+
+        let resized = CertificateApproval::for_endpoint(endpoint.into(), Some(&first));
+        let verifier = Verifier {
+            provider: Arc::new(rustls::crypto::aws_lc_rs::default_provider()),
+            pin: resized.effective_pin(pins.get(endpoint).unwrap()).unwrap(),
+            changed: false.into(),
+        };
+        let name = ServerName::try_from("server").unwrap();
+        let verify = |cert: &[u8]| {
+            verifier.verify_server_cert(
+                &CertificateDer::from(cert),
+                &[],
+                &name,
+                &[],
+                UnixTime::now(),
+            )
+        };
+        assert!(verify(b"original").is_ok());
+        assert!(verify(b"changed").is_err());
+        assert!(verifier.changed());
+        assert_eq!(pins.get(endpoint).unwrap(), None);
+        assert!(!dir.path().join("rdp-certs.toml").exists());
+
+        let other = CertificateApproval::for_endpoint("server:3390".into(), Some(&first));
+        assert_eq!(other.effective_pin(None).unwrap(), None);
+        let independent = CertificateApproval::for_endpoint(endpoint.into(), None);
+        assert_eq!(independent.effective_pin(None).unwrap(), None);
+        assert_eq!(
+            resized.effective_pin(Some(original.clone())).unwrap(),
+            Some(original)
+        );
+
+        let saved = fingerprint(b"changed");
+        pins.accept(endpoint, &saved, true).unwrap();
+        assert!(resized.effective_pin(pins.get(endpoint).unwrap()).is_err());
+        assert_eq!(pins.get(endpoint).unwrap(), Some(saved));
+    }
 
     #[test]
     fn paste_special_sends_ctrl_alt_v() {
@@ -1051,6 +1158,7 @@ mod smoke {
                 Zeroizing::new(password.trim_end().to_owned()),
                 Size::new(1024, 768),
                 0x0409,
+                None,
                 || {},
             )
             .unwrap();
