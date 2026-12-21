@@ -585,6 +585,7 @@ fn scancode(vk: VIRTUAL_KEY, make: u32, extended: bool) -> Option<u16> {
         VK_LWIN => Some(LEFT_WIN),
         VK_RWIN => Some(RIGHT_WIN),
         VK_PACKET => u16::try_from(make).ok(),
+        VK_NUMLOCK => Some(0x45),
         VK_PAUSE => None,
         _ => {
             let make = u8::try_from(make).ok().filter(|&make| make != 0)?;
@@ -845,12 +846,15 @@ mod tests {
             (0x6f, 0x35, true, 0xe035),
             (0x6d, 0x4a, false, 0x004a),
             (0xa5, 0x38, true, 0xe038),
+            (VK_NUMLOCK, 0x45, true, 0x0045),
+            (VK_NUMLOCK, 0x45, false, 0x0045),
             (VK_LWIN, 0x5b, true, 0xe05b),
             (VK_RWIN, 0x5c, true, 0xe05c),
         ] {
             assert_eq!(scancode(vk, make, extended), Some(expected));
         }
         assert_eq!(scancode(0, 0, false), None);
+        assert_eq!(scancode(VK_PAUSE, 0x45, false), None);
     }
 
     #[test]
@@ -884,7 +888,7 @@ mod tests {
 
     #[test]
     fn lock_keys_toggle_only_once_per_press() {
-        for (vk, scan) in [(VK_CAPITAL, 0x3a), (VK_NUMLOCK, 0xe045), (VK_SCROLL, 0x46)] {
+        for (vk, scan) in [(VK_CAPITAL, 0x3a), (VK_NUMLOCK, 0x45), (VK_SCROLL, 0x46)] {
             let press = Packet {
                 vk,
                 scan,
