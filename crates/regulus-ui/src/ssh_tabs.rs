@@ -269,13 +269,13 @@ impl Tab {
         ui: &mut egui::Ui,
         focus: bool,
         allow_input: bool,
-        preferences: Preferences,
+        preferences: &mut Preferences,
     ) -> bool {
         let reconnect = if let Status::Closed(error) = &self.status {
             if !self.terminal.has_output() {
                 return self
                     .terminal
-                    .show_disconnected(ui, error, allow_input, preferences);
+                    .show_disconnected(ui, error, allow_input, *preferences);
             }
             ui.horizontal(|ui| {
                 let reconnect = ui
@@ -295,7 +295,7 @@ impl Tab {
         if let SessionTarget::Ssh(settings) = &self.session.target
             && settings.remote_monitor
         {
-            let min_terminal_height = self.terminal.height_for_rows(ui, preferences, 4);
+            let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
             self.monitor.show(
                 ui,
                 &settings.connection.host,
@@ -309,8 +309,7 @@ impl Tab {
             .as_ref()
             .filter(|_| online)
             .map(|connection| &connection.files);
-        self.files
-            .show(ui, client, allow_input, preferences.confirm_overwrite);
+        self.files.show(ui, client, allow_input, preferences);
         let keyboard = allow_input && !self.files.has_dialog();
         let output = self.terminal.show(
             ui,
@@ -318,7 +317,7 @@ impl Tab {
             online,
             keyboard,
             self.files.path_has_focus(ui.ctx()),
-            preferences,
+            *preferences,
         );
         if let Some(connection) = &self.connection {
             connection.resize(self.terminal.size);
@@ -751,7 +750,7 @@ impl SshTabs {
                     self.multi_exec.is_none(),
                     egui::Button::new(format!("{}  SFTP", design::icons::FOLDER_SIMPLE))
                         .selected(tab.files.open)
-                        .min_size(egui::vec2(82.0, 43.0)),
+                        .min_size(egui::vec2(82.0, design::TAB_HEIGHT)),
                 )
                 .on_hover_text("Alternar painel SFTP")
                 .clicked()
@@ -768,7 +767,7 @@ impl SshTabs {
         let active = self.multi_exec.is_some();
         let mut button = egui::Button::new("MultiExec")
             .selected(active)
-            .min_size(egui::vec2(82.0, 43.0));
+            .min_size(egui::vec2(82.0, design::TAB_HEIGHT));
         if active {
             button = button.stroke(egui::Stroke::new(1.0_f32, multi_exec_amber(ui)));
         }
@@ -932,7 +931,7 @@ impl SshTabs {
         &mut self,
         ui: &mut egui::Ui,
         blocked: bool,
-        preferences: Preferences,
+        preferences: &mut Preferences,
     ) -> (bool, Option<Uuid>) {
         let Some(id) = self.active else {
             return (false, None);
@@ -940,7 +939,7 @@ impl SshTabs {
         let allow_input =
             !blocked && self.rename.is_none() && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if self.multi_exec.is_some() {
-            self.multi_exec_workspace(ui, allow_input, preferences);
+            self.multi_exec_workspace(ui, allow_input, *preferences);
             return (true, None);
         }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
@@ -1120,7 +1119,7 @@ mod tests {
                     tabs.workspace(
                         ui,
                         false,
-                        Preferences {
+                        &mut Preferences {
                             terminal_custom_font: false,
                             ..Preferences::default()
                         },
@@ -1311,14 +1310,14 @@ mod tests {
         design::install(&ctx);
         let mut tabs = multi_exec_tabs(1);
         let tab = &mut tabs.tabs[0];
-        let preferences = Preferences::default();
+        let mut preferences = Preferences::default();
         tab.terminal
             .advance(b"Final output", preferences.terminal_colors);
         tab.status = Status::Closed("O shell remoto encerrou (código 0).".into());
 
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assert!(!tab.show(ui, true, true, preferences));
+                assert!(!tab.show(ui, true, true, &mut preferences));
             });
         });
         assert!(tab.terminal.has_focus);
@@ -1383,7 +1382,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        retry = tabs.workspace(ui, false, Preferences::default()).1;
+                        retry = tabs.workspace(ui, false, &mut Preferences::default()).1;
                     });
                 },
             )
@@ -1534,7 +1533,7 @@ mod tests {
                         tabs.workspace(
                             ui,
                             false,
-                            Preferences {
+                            &mut Preferences {
                                 terminal_custom_font: false,
                                 ..Preferences::default()
                             },

@@ -172,19 +172,6 @@ pub fn input(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
         .min_size(egui::vec2(0.0, 36.0))
 }
 
-pub fn badge(ui: &mut egui::Ui, text: impl Into<String>) {
-    egui::Frame::new()
-        .fill(ui.visuals().selection.bg_fill)
-        .corner_radius(6)
-        .inner_margin(egui::Margin::symmetric(8, 4))
-        .show(ui, |ui| {
-            ui.colored_label(
-                ui.visuals().hyperlink_color,
-                RichText::new(text.into()).size(11.0),
-            );
-        });
-}
-
 pub fn primary(ui: &egui::Ui, label: impl Into<String>) -> egui::Button<'static> {
     let dark = ui.visuals().dark_mode;
     egui::Button::new(RichText::new(label.into()).strong().color(if dark {
@@ -337,6 +324,8 @@ pub enum TabAction {
     Close,
 }
 
+pub const TAB_HEIGHT: f32 = 32.0;
+
 pub fn connection_tab(
     ui: &mut egui::Ui,
     icon: &str,
@@ -357,10 +346,10 @@ pub fn connection_tab(
         Color32::PLACEHOLDER,
     );
     let (rect, _) = ui.allocate_exact_size(
-        egui::vec2((galley.size().x + 69.0).clamp(104.0, 264.0), 43.0),
+        egui::vec2((galley.size().x + 63.0).clamp(104.0, 264.0), TAB_HEIGHT),
         egui::Sense::hover(),
     );
-    let split = rect.right() - 29.0;
+    let split = rect.right() - 25.0;
     let body = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
     let response = ui.interact(body, ui.id().with("body"), egui::Sense::click());
     response.widget_info(|| {
@@ -384,7 +373,7 @@ pub fn connection_tab(
         visual.bg_stroke,
         egui::StrokeKind::Inside,
     );
-    let mut text_clip = body.shrink2(egui::vec2(10.0, 0.0));
+    let mut text_clip = body.shrink2(egui::vec2(8.0, 0.0));
     text_clip.max.x = split - 18.0;
     ui.painter()
         .with_clip_rect(text_clip.intersect(ui.clip_rect()))
