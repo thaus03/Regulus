@@ -654,18 +654,19 @@ impl Tab {
             return;
         }
         #[cfg(windows)]
-        let native = {
+        let (native, native_started) = {
             let native = if self.use_ime {
                 self.native_keyboard.disable();
                 false
             } else {
                 self.native_keyboard.enable(native_window)
             };
-            if self.native_active != native {
+            let changed = self.native_active != native;
+            if changed {
                 self.release_remote_input();
                 self.native_active = native;
             }
-            native
+            (native, changed && native)
         };
         #[cfg(not(windows))]
         let native = false;
@@ -697,6 +698,13 @@ impl Tab {
             });
         }
         let (mut events, modifiers) = ui.input(|state| (state.events.clone(), state.modifiers));
+        #[cfg(windows)]
+        if native_started {
+            let held = self.native_keyboard.restore_modifiers(modifiers.ctrl);
+            if !held.is_empty() {
+                self.send(Command::Input(held));
+            }
+        }
         #[cfg(windows)]
         if !self.use_ime {
             self.forward_native_keys();

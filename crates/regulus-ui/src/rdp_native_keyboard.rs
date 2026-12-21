@@ -54,6 +54,14 @@ const LEFT_SHIFT: u16 = 0x2a;
 const RIGHT_SHIFT: u16 = 0x36;
 const LEFT_WIN: u16 = 0xe05b;
 const RIGHT_WIN: u16 = 0xe05c;
+const MODIFIER_KEYS: [(VIRTUAL_KEY, u16); 6] = [
+    (VK_LCONTROL, LEFT_CTRL),
+    (VK_RCONTROL, RIGHT_CTRL),
+    (VK_LSHIFT, LEFT_SHIFT),
+    (VK_RSHIFT, RIGHT_SHIFT),
+    (VK_LMENU, LEFT_ALT),
+    (VK_RMENU, RIGHT_ALT),
+];
 
 thread_local! {
     static ACTIVE: RefCell<Option<HookCapture>> = const { RefCell::new(None) };
@@ -215,6 +223,10 @@ impl Keyboard {
             input.push(Input::Reset);
         }
         input
+    }
+
+    pub fn restore_modifiers(&mut self, ctrl: bool) -> Vec<Operation> {
+        self.keys.restore_modifiers(ctrl, key_down)
     }
 }
 
@@ -626,6 +638,26 @@ fn scancode(vk: VIRTUAL_KEY, make: u32, extended: bool) -> Option<u16> {
 }
 
 impl Keys {
+    fn restore_modifiers(
+        &mut self,
+        ctrl: bool,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> Vec<Operation> {
+        let altgr = down(VK_RMENU) && !ctrl;
+        MODIFIER_KEYS
+            .into_iter()
+            .filter_map(|(vk, scan)| {
+                if down(vk) && !(vk == VK_LCONTROL && altgr) {
+                    self.held.insert(scan);
+                    Some(Operation::KeyPressed(Scancode::from_u16(scan)))
+                } else {
+                    self.held.remove(&scan);
+                    None
+                }
+            })
+            .collect()
+    }
+
     fn input(&mut self, packets: &[Packet]) -> Vec<Input> {
         let mut input = Vec::with_capacity(packets.len());
         for (index, packet) in packets.iter().enumerate() {
@@ -669,7 +701,7 @@ impl Keys {
                     alt: left_alt,
                     right_alt: false,
                 }));
-            } else if self.held.insert(scan) || !matches!(vk, VK_CAPITAL | VK_NUMLOCK | VK_SCROLL) {
+            } else if self.held.insert(scan) || !updates_local_state(vk) {
                 input.push(Input::Key(Operation::KeyPressed(Scancode::from_u16(scan))));
             }
         }
@@ -938,6 +970,30 @@ mod tests {
                 expected_local
             );
         }
+    }
+
+    #[test]
+    fn capture_restores_held_modifiers_without_repeating_them_or_sending_altgrs_ctrl() {
+        let mut keys = Keys::default();
+        assert!(matches!(
+            keys.restore_modifiers(true, |vk| vk == VK_RCONTROL).as_slice(),
+            [Operation::KeyPressed(key)] if key.as_u16() == RIGHT_CTRL
+        ));
+        let ctrl = Packet {
+            vk: VK_RCONTROL,
+            scan: RIGHT_CTRL,
+            pressed: true,
+            time: 0,
+        };
+        assert!(keys.input(&[ctrl]).is_empty());
+        assert!(matches!(
+            keys.input(&[Packet { pressed: false, ..ctrl }]).as_slice(),
+            [Input::Key(Operation::KeyReleased(key))] if key.as_u16() == RIGHT_CTRL
+        ));
+        assert!(matches!(
+            keys.restore_modifiers(false, |vk| matches!(vk, VK_LCONTROL | VK_RMENU)).as_slice(),
+            [Operation::KeyPressed(key)] if key.as_u16() == RIGHT_ALT
+        ));
     }
 
     #[test]
