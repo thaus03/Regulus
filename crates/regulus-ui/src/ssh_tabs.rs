@@ -34,6 +34,7 @@ pub struct SshTabs {
     client: Option<SshClient>,
     rename: Option<(Uuid, String)>,
     multi_exec: Option<MultiExec>,
+    unlock_request: Option<Uuid>,
 }
 
 struct MultiExec {
@@ -90,6 +91,21 @@ enum Status {
     Connecting,
     Connected,
     Closed(String),
+}
+
+#[derive(Debug)]
+struct StartError {
+    message: String,
+    unlock: bool,
+}
+
+impl From<String> for StartError {
+    fn from(message: String) -> Self {
+        Self {
+            message,
+            unlock: false,
+        }
+    }
 }
 
 enum Prompt {
@@ -218,12 +234,15 @@ impl Tab {
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
-    ) -> Result<(), String> {
+    ) -> Result<(), StartError> {
         let jumps = resolve_jump_hosts(entries, &self.session)
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|hop| {
-                endpoint(hop, vault).map_err(|error| format!("Salto SSH «{}»: {error}", hop.name))
+                endpoint(hop, vault).map_err(|mut error| {
+                    error.message = format!("Salto SSH «{}»: {}", hop.name, error.message);
+                    error
+                })
             })
             .collect::<Result<Vec<_>, _>>()?;
         let destination = endpoint(&self.session, vault)?;
@@ -257,7 +276,25 @@ impl Tab {
         focus: bool,
         allow_input: bool,
         preferences: &mut Preferences,
-    ) {
+    ) -> bool {
+        let reconnect = if let Status::Closed(error) = &self.status {
+            if !self.terminal.has_output() {
+                return self
+                    .terminal
+                    .show_disconnected(ui, error, allow_input, *preferences);
+            }
+            ui.horizontal(|ui| {
+                let reconnect = ui
+                    .add_enabled(allow_input, egui::Button::new("Reconectar"))
+                    .clicked();
+                ui.add(egui::Label::new(error).truncate())
+                    .on_hover_text(error);
+                reconnect
+            })
+            .inner
+        } else {
+            false
+        };
         let online = matches!(self.status, Status::Connected);
         self.show_input_warning(ui);
         let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
@@ -304,6 +341,7 @@ impl Tab {
                 }
             }
         }
+        reconnect
     }
 
     fn show_input_warning(&self, ui: &mut egui::Ui) {
@@ -501,21 +539,24 @@ fn remote_tunnel_port_warning(requested: u16, reported: Option<u32>) -> Option<S
         .map(|port| format!("O servidor informou a porta {port}, diferente da solicitada."))
 }
 
-fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, String> {
+fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartError> {
     let SessionTarget::Ssh(settings) = &session.target else {
-        return Err("A sessão não usa SSH.".into());
+        return Err("A sessão não usa SSH.".to_owned().into());
     };
     let password = if matches!(settings.auth, SshAuth::Password) {
         let id = session
             .credential_id
-            .ok_or("Salve uma senha no cofre para esta sessão.")?;
+            .ok_or_else(|| "Salve uma senha no cofre para esta sessão.".to_owned())?;
         let vault = vault
             .filter(|vault| vault.is_unlocked())
-            .ok_or("Desbloqueie o cofre para usar a senha da sessão.")?;
+            .ok_or_else(|| StartError {
+                message: "Desbloqueie o cofre para usar a senha da sessão.".into(),
+                unlock: vault.is_some_and(|vault| matches!(vault.exists(), Ok(true))),
+            })?;
         let password = vault
             .get_password(id)
             .map_err(|error| error.to_string())?
-            .ok_or("A senha da sessão não foi encontrada no cofre.")?;
+            .ok_or_else(|| "A senha da sessão não foi encontrada no cofre.".to_owned())?;
         Some(Zeroizing::new(password.to_owned()))
     } else {
         None
@@ -553,12 +594,52 @@ impl SshTabs {
                 true
             }
             Err(error) => {
+                if error.unlock {
+                    self.unlock_request = Some(id);
+                }
                 if tab.connection.is_some() {
-                    tab.reconnect_error = Some(error);
+                    tab.reconnect_error = Some(error.message);
                 } else {
-                    tab.status = Status::Closed(error);
+                    tab.status = Status::Closed(error.message);
                 }
                 false
+            }
+        }
+    }
+
+    pub fn take_unlock_request(&mut self) -> Option<Uuid> {
+        self.unlock_request.take()
+    }
+
+    pub fn reconnect(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: &Path,
+    ) {
+        let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) else {
+            return;
+        };
+        let previous = tab.session.clone();
+        match tab.refresh_session(entries) {
+            Ok(()) => {
+                if !self.start_tab(ctx, id, entries, vault, dir)
+                    && let Some(tab) = self
+                        .tabs
+                        .iter_mut()
+                        .find(|tab| tab.id == id && tab.connection.is_some())
+                {
+                    tab.session = previous;
+                }
+            }
+            Err(error) => {
+                tab.connection = None;
+                tab.files.disconnected();
+                tab.prompt = None;
+                tab.reconnect_error = None;
+                tab.status = Status::Closed(error);
             }
         }
     }
@@ -700,26 +781,7 @@ impl SshTabs {
                 }
                 TabAction::Reconnect => {
                     if let Some(dir) = dir {
-                        let previous = tab.session.clone();
-                        match tab.refresh_session(entries) {
-                            Ok(()) => {
-                                if !self.start_tab(ui.ctx(), id, entries, vault, dir)
-                                    && let Some(tab) = self
-                                        .tabs
-                                        .iter_mut()
-                                        .find(|tab| tab.id == id && tab.connection.is_some())
-                                {
-                                    tab.session = previous;
-                                }
-                            }
-                            Err(error) => {
-                                tab.connection = None;
-                                tab.files.disconnected();
-                                tab.prompt = None;
-                                tab.reconnect_error = None;
-                                tab.status = Status::Closed(error);
-                            }
-                        }
+                        self.reconnect(ui.ctx(), id, entries, vault, dir);
                         self.select(id);
                         selected = true;
                     }
@@ -919,20 +981,25 @@ impl SshTabs {
         ui: &mut egui::Ui,
         blocked: bool,
         preferences: &mut Preferences,
-    ) -> bool {
-        let Some(id) = self.active else { return false };
+    ) -> (bool, Option<Uuid>) {
+        let Some(id) = self.active else {
+            return (false, None);
+        };
         let allow_input =
             !blocked && self.rename.is_none() && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if self.multi_exec.is_some() {
             self.multi_exec_workspace(ui, allow_input, *preferences);
-            return true;
+            return (true, None);
         }
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
-            ui.push_id(id, |ui| tab.show(ui, focus, allow_input, preferences));
+            let reconnect = ui
+                .push_id(id, |ui| tab.show(ui, focus, allow_input, preferences))
+                .inner;
+            return (true, reconnect.then_some(id));
         }
-        true
+        (true, None)
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) {
@@ -1465,6 +1532,126 @@ mod tests {
                 .unwrap()
                 .contains("Desbloqueie o cofre")
         );
+    }
+
+    #[test]
+    fn disconnected_shell_keeps_its_terminal_with_a_reconnect_banner() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        let mut preferences = Preferences::default();
+        tab.terminal
+            .advance(b"Final output", preferences.terminal_colors);
+        tab.status = Status::Closed("O shell remoto encerrou (código 0).".into());
+
+        let output = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                assert!(!tab.show(ui, true, true, &mut preferences));
+            });
+        });
+        assert!(tab.terminal.has_focus);
+        for label in ["Reconectar", "O shell remoto encerrou (código 0)."] {
+            assert!(output.shapes.iter().any(|shape| matches!(&shape.shape,
+                egui::Shape::Text(text) if text.galley.text() == label
+            )));
+        }
+        let terminal_text: String = output
+            .shapes
+            .iter()
+            .filter_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().chars().count() == 1 => {
+                    Some(text.galley.text())
+                }
+                _ => None,
+            })
+            .collect();
+        assert!(terminal_text.contains("Finaloutput"), "{terminal_text:?}");
+    }
+
+    #[test]
+    fn locked_password_connection_can_be_retried_from_the_terminal() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("test master password").unwrap();
+        let mut tabs = multi_exec_tabs(1);
+        let mut session = tabs.tabs[0].session.clone();
+        let credential = Uuid::new_v4();
+        vault
+            .set_password(credential, Zeroizing::new("test SSH password".into()))
+            .unwrap();
+        vault.lock();
+        session.credential_id = Some(credential);
+        let SessionTarget::Ssh(settings) = &mut session.target else {
+            unreachable!()
+        };
+        settings.auth = SshAuth::Password;
+        settings.connection.port = 0;
+        settings.connection.username = Some("tester".into());
+        let entries = [Entry::Session(session.clone())];
+
+        tabs = SshTabs::default();
+        tabs.open(&ctx, session, &entries, Some(&vault), dir.path());
+        let id = tabs.active().unwrap();
+        assert_eq!(tabs.take_unlock_request(), Some(id));
+        assert_eq!(tabs.take_unlock_request(), None);
+        assert!(tabs.tabs[0].connection.is_none());
+
+        let mut retry = None;
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    events,
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        retry = tabs.workspace(ui, false, &mut Preferences::default()).1;
+                    });
+                },
+            )
+        };
+        let output = draw(vec![]);
+        let label = |expected: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == expected => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let message = label("Desbloqueie o cofre para usar a senha da sessão.");
+        assert!(
+            (message.x - 400.0).abs() < 4.0 && (message.y - 300.0).abs() < 45.0,
+            "{message:?}"
+        );
+        let pos = label("Reconectar");
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            pressed,
+            button: egui::PointerButton::Primary,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw(vec![egui::Event::PointerMoved(pos), button(true)]);
+        draw(vec![button(false)]);
+        assert_eq!(retry, Some(id));
+        tabs.reconnect(&ctx, id, &entries, Some(&vault), dir.path());
+        assert_eq!(tabs.take_unlock_request(), Some(id));
+        vault.unlock("test master password").unwrap();
+        tabs.reconnect(&ctx, id, &entries, Some(&vault), dir.path());
+        assert_eq!(tabs.active(), Some(id));
+        assert!(tabs.tabs[0].connection.is_some());
+        assert_eq!(tabs.take_unlock_request(), None);
     }
 
     #[test]

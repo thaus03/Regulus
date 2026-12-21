@@ -48,6 +48,7 @@ pub struct Terminal {
     pub size: Size,
     pub has_focus: bool,
     pub focus_id: Option<egui::Id>,
+    received_output: bool,
     zoom_size: Option<f32>,
     term: Term<Listener>,
     parser: Processor,
@@ -77,6 +78,7 @@ impl Default for Terminal {
             size,
             has_focus: false,
             focus_id: None,
+            received_output: false,
             zoom_size: None,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
@@ -100,6 +102,7 @@ impl Terminal {
     }
 
     pub fn advance(&mut self, bytes: &[u8], scheme: TerminalColors) -> Vec<Vec<u8>> {
+        self.received_output |= !bytes.is_empty();
         self.parser.advance(&mut self.term, bytes);
         self.replies
             .try_iter()
@@ -151,6 +154,63 @@ impl Terminal {
             },
         );
         self.encode_input(&input).collect()
+    }
+
+    pub fn has_output(&self) -> bool {
+        self.received_output
+    }
+
+    pub fn show_disconnected(
+        &mut self,
+        ui: &mut egui::Ui,
+        error: &str,
+        allow_input: bool,
+        preferences: Preferences,
+    ) -> bool {
+        if let Some(id) = self.focus_id.take() {
+            ui.memory_mut(|memory| memory.surrender_focus(id));
+        }
+        self.has_focus = false;
+        let (rect, _) = ui.allocate_exact_size(ui.available_size(), egui::Sense::hover());
+        let color = |name| {
+            terminal_color(
+                Color::Named(name),
+                self.term.renderable_content().colors,
+                preferences.terminal_colors,
+            )
+        };
+        ui.painter()
+            .rect_filled(rect, 10.0, color(NamedColor::Background));
+        let width = (rect.width() - 24.0).clamp(1.0, 460.0);
+        let text = color(NamedColor::Foreground);
+        let message = ui.painter().layout(
+            error.to_owned(),
+            egui::TextStyle::Body.resolve(ui.style()),
+            text,
+            width,
+        );
+        let height = message.size().y
+            + ui.text_style_height(&egui::TextStyle::Body)
+            + ui.spacing().interact_size.y
+            + 2.0 * ui.spacing().item_spacing.y;
+        let content = egui::Rect::from_center_size(rect.center(), egui::vec2(width, height));
+        ui.scope_builder(
+            egui::UiBuilder::new()
+                .max_rect(content)
+                .layout(egui::Layout::top_down(egui::Align::Center)),
+            |ui| {
+                ui.set_clip_rect(ui.clip_rect().intersect(rect));
+                ui.label(
+                    egui::RichText::new("Sessão SSH desconectada")
+                        .strong()
+                        .color(text),
+                );
+                ui.label(message);
+                ui.add_enabled(allow_input, crate::design::primary(ui, "Reconectar"))
+                    .clicked()
+            },
+        )
+        .inner
     }
 
     pub fn encode_input<'a>(
