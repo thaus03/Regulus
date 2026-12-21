@@ -23,10 +23,14 @@ use windows_sys::Win32::{
         Threading::GetCurrentThreadId,
     },
     UI::{
-        Input::KeyboardAndMouse::{
-            GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
-            VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK, VK_PACKET,
-            VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
+        Input::{
+            KeyboardAndMouse::{
+                GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
+                VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK,
+                VK_PACKET, VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
+                VK_SHIFT, VK_TAB,
+            },
+            RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
         },
         WindowsAndMessaging::{
             CallNextHookEx, GA_ROOT, GetAncestor, GetForegroundWindow, GetMessageW,
@@ -209,6 +213,20 @@ impl Keyboard {
 
 impl SessionCapture {
     fn start(window: HWND, root: HWND, diagnostics: &Arc<Diagnostics>) -> Self {
+        // Raw keyboard registration suppresses the hook. No restore is needed:
+        // egui uses window keyboard events, and raw mouse registration is untouched.
+        let keyboard = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            dwFlags: RIDEV_REMOVE,
+            hwndTarget: ptr::null_mut(),
+        };
+        if unsafe { RegisterRawInputDevices(&keyboard, 1, size_of::<RAWINPUTDEVICE>() as u32) } == 0
+        {
+            let code = unsafe { GetLastError() };
+            *diagnostics.error.lock().unwrap() =
+                Some(format!("Remoção do teclado Raw Input (Win32 {code})."));
+        }
         let (send, pending) = mpsc::sync_channel(QUEUE_LIMIT);
         let overflow = Arc::new(AtomicBool::new(false));
         let worker = Arc::new(Worker::default());
@@ -753,6 +771,21 @@ mod tests {
         assert!(
             is_foreground(window.0),
             "The test window needs foreground focus"
+        );
+
+        let raw_keyboard = RAWINPUTDEVICE {
+            usUsagePage: 0x01,
+            usUsage: 0x06,
+            hwndTarget: window.0,
+            ..Default::default()
+        };
+        assert_ne!(
+            unsafe {
+                RegisterRawInputDevices(&raw_keyboard, 1, size_of::<RAWINPUTDEVICE>() as u32)
+            },
+            0,
+            "Raw keyboard registration failed (Win32 {})",
+            unsafe { GetLastError() }
         );
 
         let mut keyboard = Keyboard::default();
