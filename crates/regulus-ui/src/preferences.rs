@@ -30,6 +30,7 @@ pub struct Preferences {
     pub confirm_overwrite: bool,
     pub sftp_panel_width: Option<u16>,
     pub vault_timeout_minutes: u8,
+    pub allow_delete_used_credentials: bool,
 }
 
 impl Default for Preferences {
@@ -43,6 +44,7 @@ impl Default for Preferences {
             confirm_overwrite: true,
             sftp_panel_width: None,
             vault_timeout_minutes: 0,
+            allow_delete_used_credentials: false,
         }
     }
 }
@@ -93,6 +95,11 @@ impl Preferences {
         ui.weak("Desmarque para recusar sobrescritas.");
         ui.separator();
         ui.strong("Segurança");
+        ui.checkbox(
+            &mut self.allow_delete_used_credentials,
+            "Permitir excluir credenciais em uso",
+        );
+        ui.weak("Hosts vinculados passam a pedir a senha ao conectar.");
         ui.horizontal_wrapped(|ui| {
             ui.label("Bloqueio automático do cofre");
             ComboBox::from_id_salt("pref-vault-timeout")
@@ -250,6 +257,7 @@ mod tests {
         let path = dir.path().join("preferences.toml");
         let baseline = Preferences::load(&path).unwrap();
         assert!(baseline.copy_selection);
+        assert!(!baseline.allow_delete_used_credentials);
         assert_eq!(baseline.sftp_panel_width, None);
         assert_eq!(baseline.right_click, RightClick::Paste);
         let customized = Preferences {
@@ -261,6 +269,7 @@ mod tests {
             confirm_overwrite: false,
             sftp_panel_width: Some(385),
             vault_timeout_minutes: 15,
+            allow_delete_used_credentials: true,
         };
         customized.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), customized);

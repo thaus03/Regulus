@@ -489,6 +489,7 @@ fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, End
     make_key(&dir.join("user"), PASSPHRASE);
     let (server, port) = start_server(dir, username, next_hop, false);
     let endpoint = Endpoint {
+        prompt_for_password: false,
         settings: SshSettings {
             connection: ConnectionSettings {
                 host: "127.0.0.1".into(),
@@ -810,6 +811,7 @@ fn check_tunnels(via_jump: bool) {
     drop(reserved);
     let mut connection = client.connect_via(
         Endpoint {
+            prompt_for_password: false,
             settings: SshSettings {
                 connection: ConnectionSettings {
                     host: host(),

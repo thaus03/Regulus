@@ -306,10 +306,10 @@ pub fn duplicate(entry: &mut Entry) {
     }
 }
 
-pub fn credentials(entries: &[Entry], ids: &mut std::collections::BTreeSet<Uuid>) {
+pub fn private_credentials(entries: &[Entry], ids: &mut std::collections::BTreeSet<Uuid>) {
     for entry in entries {
         match entry {
-            Entry::Folder(folder) => credentials(&folder.entries, ids),
+            Entry::Folder(folder) => private_credentials(&folder.entries, ids),
             Entry::Session(session) => ids.extend(session.credential_id),
         }
     }
@@ -329,6 +329,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 name: "Banco de Dados".into(),
                 credential_id: None,
+                named_credential_id: None,
+                prompt_for_password: false,
                 target: SessionTarget::Ssh(SshSettings {
                     connection: ConnectionSettings {
                         host: "DB.Example.test".into(),

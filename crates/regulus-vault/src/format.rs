@@ -3,10 +3,11 @@ use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::AeadInPlac
 use regulus_core::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{Secrets, VaultError};
+use crate::{Contents, NamedCredential, Secrets, Unlocked, VaultError};
 
 const MAGIC: &[u8; 8] = b"REGVAULT";
-const VERSION: u8 = 1;
+pub(crate) const V1: u8 = 1;
+pub(crate) const V2: u8 = 2;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -51,10 +52,10 @@ impl Kdf {
         Ok(key)
     }
 
-    fn header(&self, nonce: &[u8; NONCE_LEN]) -> Vec<u8> {
+    fn header(&self, nonce: &[u8; NONCE_LEN], version: u8) -> Vec<u8> {
         let mut header = Vec::with_capacity(HEADER_LEN);
         header.extend_from_slice(MAGIC);
-        header.push(VERSION);
+        header.push(version);
         for value in [self.memory, self.time, self.lanes] {
             header.extend_from_slice(&value.to_le_bytes());
         }
@@ -64,10 +65,19 @@ impl Kdf {
     }
 }
 
-pub(crate) fn seal(kdf: &Kdf, key: &[u8; 32], secrets: &Secrets) -> Result<Vec<u8>, VaultError> {
+pub(crate) fn seal(
+    kdf: &Kdf,
+    key: &[u8; 32],
+    contents: &Contents,
+    version: u8,
+) -> Result<Vec<u8>, VaultError> {
     let nonce = random_array()?;
-    let mut output = kdf.header(&nonce);
-    let mut plaintext = encode_secrets(secrets)?;
+    let mut output = kdf.header(&nonce, version);
+    let mut plaintext = if version == V1 {
+        encode_secrets(&contents.private)?
+    } else {
+        encode_contents(contents)?
+    };
     let cipher = XChaCha20Poly1305::new(key.into());
     let tag = cipher
         .encrypt_in_place_detached(XNonce::from_slice(&nonce), &output, &mut plaintext)
@@ -77,11 +87,8 @@ pub(crate) fn seal(kdf: &Kdf, key: &[u8; 32], secrets: &Secrets) -> Result<Vec<u
     Ok(output)
 }
 
-pub(crate) fn open(
-    bytes: &[u8],
-    password: &str,
-) -> Result<(Kdf, Zeroizing<[u8; 32]>, Secrets), VaultError> {
-    if bytes.len() < HEADER_LEN + TAG_LEN || &bytes[..8] != MAGIC || bytes[8] != VERSION {
+pub(crate) fn open(bytes: &[u8], password: &str) -> Result<Unlocked, VaultError> {
+    if bytes.len() < HEADER_LEN + TAG_LEN || &bytes[..8] != MAGIC || !matches!(bytes[8], V1 | V2) {
         return Err(VaultError::InvalidFormat);
     }
     let (header, payload) = bytes.split_at(HEADER_LEN);
@@ -103,8 +110,115 @@ pub(crate) fn open(
             Tag::from_slice(tag),
         )
         .map_err(|_| VaultError::Authentication)?;
-    let secrets = decode_secrets(&plaintext)?;
-    Ok((kdf, key, secrets))
+    let version = header[8];
+    let contents = if version == V1 {
+        Contents {
+            private: decode_secrets(&plaintext)?,
+            ..Contents::default()
+        }
+    } else {
+        decode_contents(&plaintext)?
+    };
+    Ok(Unlocked {
+        kdf,
+        key,
+        contents,
+        version,
+    })
+}
+
+fn encode_contents(contents: &Contents) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+    let private = encode_secrets(&contents.private)?;
+    let length = contents
+        .named
+        .values()
+        .try_fold(
+            private
+                .len()
+                .checked_add(4)
+                .ok_or(VaultError::InvalidFormat)?,
+            |length, credential| {
+                credential_fields(credential)
+                    .into_iter()
+                    .try_fold(length.checked_add(16)?, |length, field| {
+                        length.checked_add(4)?.checked_add(field.len())
+                    })
+            },
+        )
+        .ok_or(VaultError::InvalidFormat)?;
+    let mut bytes = Zeroizing::new(Vec::with_capacity(length));
+    append_field(&mut bytes, &private)?;
+    for (id, credential) in &contents.named {
+        bytes.extend_from_slice(id.as_bytes());
+        for field in credential_fields(credential) {
+            append_field(&mut bytes, field.as_bytes())?;
+        }
+    }
+    Ok(bytes)
+}
+
+fn credential_fields(credential: &NamedCredential) -> [&str; 4] {
+    [
+        &credential.name,
+        &credential.username,
+        credential.domain.as_deref().unwrap_or(""),
+        &credential.password,
+    ]
+}
+
+fn append_field(bytes: &mut Vec<u8>, field: &[u8]) -> Result<(), VaultError> {
+    let size = u32::try_from(field.len()).map_err(|_| VaultError::InvalidFormat)?;
+    bytes.extend_from_slice(&size.to_le_bytes());
+    bytes.extend_from_slice(field);
+    Ok(())
+}
+
+fn take_field<'a>(bytes: &mut &'a [u8]) -> Result<&'a [u8], VaultError> {
+    let (size, rest) = bytes
+        .split_first_chunk::<4>()
+        .ok_or(VaultError::InvalidFormat)?;
+    let (field, rest) = rest
+        .split_at_checked(u32::from_le_bytes(*size) as usize)
+        .ok_or(VaultError::InvalidFormat)?;
+    *bytes = rest;
+    Ok(field)
+}
+
+fn take_text<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, VaultError> {
+    std::str::from_utf8(take_field(bytes)?).map_err(|_| VaultError::InvalidFormat)
+}
+
+fn decode_contents(mut bytes: &[u8]) -> Result<Contents, VaultError> {
+    let mut contents = Contents {
+        private: decode_secrets(take_field(&mut bytes)?)?,
+        ..Contents::default()
+    };
+    while !bytes.is_empty() {
+        let (id, rest) = bytes
+            .split_first_chunk::<16>()
+            .ok_or(VaultError::InvalidFormat)?;
+        bytes = rest;
+        let name = take_text(&mut bytes)?.to_owned();
+        let username = take_text(&mut bytes)?.to_owned();
+        let domain = take_text(&mut bytes)?;
+        let password = Zeroizing::new(take_text(&mut bytes)?.to_owned());
+        if contents
+            .named
+            .insert(
+                Uuid::from_bytes(*id),
+                NamedCredential {
+                    name,
+                    username,
+                    domain: (!domain.is_empty()).then(|| domain.to_owned()),
+                    password,
+                },
+            )
+            .is_some()
+        {
+            return Err(VaultError::InvalidFormat);
+        }
+    }
+    Ok(contents)
 }
 
 fn encode_secrets(secrets: &Secrets) -> Result<Zeroizing<Vec<u8>>, VaultError> {

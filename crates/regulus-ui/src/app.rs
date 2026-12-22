@@ -30,6 +30,7 @@ pub struct RegulusApp {
     config_path: Option<PathBuf>,
     vault: Option<Vault>,
     vault_dialog: Option<VaultDialog>,
+    credential_catalog: Option<crate::credentials::Catalog>,
     ssh_after_unlock: Option<Uuid>,
     dialog: Option<Dialog>,
     dialog_error: Option<String>,
@@ -484,10 +485,14 @@ impl RegulusApp {
                             if ui.button("Conectar").clicked() {
                                 action = Some(TreeAction::Connect(session.id));
                             }
-                            if let SessionTarget::Rdp(settings) = &session.target
+                            if matches!(session.target, SessionTarget::Rdp(_))
                                 && ui.button("Abrir no cliente do sistema").clicked()
                             {
-                                self.rdp.open_system_client(settings, &mut self.error);
+                                self.rdp.open_system_client(
+                                    session,
+                                    self.vault.as_ref(),
+                                    &mut self.error,
+                                );
                             }
                         });
                     }
@@ -613,7 +618,7 @@ impl RegulusApp {
                         })
                         .unwrap_or("Raiz");
                     let height = (ctx.content_rect().height() - 180.0).max(70.0);
-                    editor.show(ui, folder, &self.config.entries, height);
+                    editor.show(ui, folder, &self.config.entries, height, self.vault.as_ref());
                     "Salvar host"
                 }
                 Dialog::Import(step) => {
@@ -759,6 +764,9 @@ impl RegulusApp {
                     editor.show_session_error(&error);
                     error.message
                 })?;
+                if let Some(id) = session.named_credential_id {
+                    crate::credentials::lookup(self.vault.as_ref(), id)?;
+                }
                 let credential = editor.password().map(|password| (Uuid::new_v4(), password));
                 if let Some((id, _)) = credential {
                     session.credential_id = Some(id);
@@ -907,8 +915,8 @@ impl RegulusApp {
     fn store(&mut self, config: Config) -> Result<(), String> {
         let mut old_ids = BTreeSet::new();
         let mut new_ids = BTreeSet::new();
-        sessions::credentials(&self.config.entries, &mut old_ids);
-        sessions::credentials(&config.entries, &mut new_ids);
+        sessions::private_credentials(&self.config.entries, &mut old_ids);
+        sessions::private_credentials(&config.entries, &mut new_ids);
         let mut unreferenced = old_ids.difference(&new_ids).peekable();
         if unreferenced.peek().is_some() {
             self.unlocked_vault()?;
@@ -963,9 +971,17 @@ impl RegulusApp {
         ui.spacing_mut().button_padding.x = 10.0;
         ui.spacing_mut().item_spacing.y = 2.0;
         if let Some(vault) = &mut self.vault {
+            if vault_menu_item(ui, icons::VAULT, "Credenciais…").clicked() {
+                self.credential_catalog = Some(crate::credentials::Catalog::default());
+                if !vault.is_unlocked() {
+                    self.vault_dialog = Some(VaultDialog::default());
+                }
+                ui.close();
+            }
             if vault.is_unlocked() {
                 if vault_menu_item(ui, icons::LOCK_KEY, "Bloquear cofre").clicked() {
                     vault.lock();
+                    self.credential_catalog = None;
                     ui.close();
                 }
                 if vault_menu_item(ui, icons::KEY, "Trocar senha mestra…").clicked() {
@@ -985,6 +1001,62 @@ impl RegulusApp {
                 }
                 ui.close();
             }
+        }
+    }
+
+    fn show_credential_catalog(&mut self, ctx: &egui::Context) {
+        use crate::credentials::Action;
+        let Some(mut catalog) = self.credential_catalog.take() else {
+            return;
+        };
+        let Some(vault) = self.vault.as_ref().filter(|vault| vault.is_unlocked()) else {
+            return;
+        };
+        let result = match catalog.show(
+            ctx,
+            vault,
+            &self.config.entries,
+            self.preferences.allow_delete_used_credentials,
+        ) {
+            Some(Action::Close) => return,
+            Some(Action::Save(id, credential)) => Some(self.unlocked_vault().and_then(|vault| {
+                vault
+                    .set_named_credential(id, credential)
+                    .map_err(|error| error.to_string())
+            })),
+            Some(Action::Delete(id)) => Some(self.delete_named_credential(id)),
+            None => None,
+        };
+        if let Some(result) = result {
+            catalog.finish(result);
+        }
+        self.credential_catalog = Some(catalog);
+    }
+
+    fn delete_named_credential(&mut self, id: Uuid) -> Result<(), String> {
+        let hosts = crate::credentials::used_by(&self.config.entries, id);
+        if !hosts.is_empty() {
+            if !self.preferences.allow_delete_used_credentials {
+                return Err("Não é possível excluir uma credencial em uso.".into());
+            }
+            let credential = crate::credentials::lookup(self.vault.as_ref(), id)?;
+            let mut config = self.config.clone();
+            crate::credentials::detach(&mut config.entries, id, credential);
+            let previous = self.config.clone();
+            self.store(config)?;
+            if let Err(error) = self.unlocked_vault()?.remove_named_credential(id) {
+                return match self.store(previous) {
+                    Ok(()) => Err(error.to_string()),
+                    Err(restore) => Err(format!(
+                        "A credencial não foi excluída: {error}. Não foi possível restaurar os vínculos: {restore}"
+                    )),
+                };
+            }
+            Ok(())
+        } else {
+            self.unlocked_vault()?
+                .remove_named_credential(id)
+                .map_err(|error| error.to_string())
         }
     }
 
@@ -1189,6 +1261,7 @@ impl RegulusApp {
         if self.vault_deadline.is_some_and(|deadline| now >= deadline) {
             vault.lock();
             self.vault_dialog = None;
+            self.credential_catalog = None;
             self.vault_deadline = None;
             self.vault_repaint = None;
             return;
@@ -1296,6 +1369,7 @@ impl RegulusApp {
             self.vault.as_ref(),
             self.dialog.is_some()
                 || self.vault_dialog.is_some()
+                || self.credential_catalog.is_some()
                 || self.help.is_some()
                 || self.settings.is_some(),
         ) {
@@ -1306,6 +1380,7 @@ impl RegulusApp {
             ui,
             self.dialog.is_some()
                 || self.vault_dialog.is_some()
+                || self.credential_catalog.is_some()
                 || self.help.is_some()
                 || self.settings.is_some()
                 || self.rdp.blocks_shortcuts(),
@@ -1337,6 +1412,7 @@ impl RegulusApp {
             || self.help.is_some()
             || self.settings.is_some()
             || self.vault_dialog.is_some()
+            || self.credential_catalog.is_some()
             || self.ssh.blocks_shortcuts()
             || self.rdp.blocks_shortcuts()
             || ctx.memory(|memory| memory.top_modal_layer().is_some())
@@ -1415,8 +1491,12 @@ impl eframe::App for RegulusApp {
             self.show_dialog(ctx);
         }
         if self.dialog.is_none() && self.vault_dialog.is_none() {
-            self.show_help(ctx);
-            self.show_settings(ctx);
+            if self.credential_catalog.is_some() {
+                self.show_credential_catalog(ctx);
+            } else {
+                self.show_help(ctx);
+                self.show_settings(ctx);
+            }
         }
         if self.vault.as_ref().is_some_and(Vault::is_unlocked)
             && (!vault_was_unlocked
@@ -1429,6 +1509,7 @@ impl eframe::App for RegulusApp {
         }
         if self.vault_dialog.is_none()
             && self.dialog.is_none()
+            && self.credential_catalog.is_none()
             && self.help.is_none()
             && self.settings.is_none()
             && !self.rdp.prompt(ctx, &mut self.error)
@@ -1658,6 +1739,8 @@ mod tests {
             id: Uuid::new_v4(),
             name: name.into(),
             credential_id: None,
+            named_credential_id: None,
+            prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
                     host: "example.test".into(),
@@ -1673,6 +1756,89 @@ mod tests {
                 tunnels: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn deleting_used_credential_requires_opt_in_and_converts_hosts_to_password_prompt() {
+        use regulus_vault::NamedCredential;
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("master").unwrap();
+        vault
+            .set_named_credential(
+                id,
+                NamedCredential {
+                    name: "Produção".into(),
+                    username: "alice".into(),
+                    domain: Some("EXAMPLE".into()),
+                    password: zeroize::Zeroizing::new("shared secret".into()),
+                },
+            )
+            .unwrap();
+        let mut ssh = jump_session("Web", Vec::new());
+        ssh.named_credential_id = Some(id);
+        let rdp = Session {
+            id: Uuid::new_v4(),
+            name: "Desktop".into(),
+            credential_id: None,
+            named_credential_id: Some(id),
+            prompt_for_password: false,
+            target: SessionTarget::Rdp(regulus_core::RdpSettings {
+                connection: regulus_core::ConnectionSettings {
+                    host: "desktop.test".into(),
+                    port: 3389,
+                    username: None,
+                },
+                domain: Some("OVERRIDE".into()),
+            }),
+        };
+        let mut app = RegulusApp {
+            config_path: Some(dir.path().join("sessions.toml")),
+            vault: Some(vault),
+            ..RegulusApp::default()
+        };
+        let config = Config {
+            entries: vec![
+                Entry::Session(ssh),
+                Entry::Folder(Folder {
+                    id: Uuid::new_v4(),
+                    name: "Ops".into(),
+                    entries: vec![Entry::Session(rdp)],
+                }),
+            ],
+        };
+        app.store(config.clone()).unwrap();
+        assert_eq!(
+            crate::credentials::used_by(&app.config.entries, id),
+            ["Web", "Ops / Desktop"]
+        );
+        assert!(app.delete_named_credential(id).is_err());
+        assert_eq!(app.config, config);
+        app.store(Config::default()).unwrap();
+        assert!(crate::credentials::lookup(app.vault.as_ref(), id).is_ok());
+        app.store(config).unwrap();
+        app.preferences.allow_delete_used_credentials = true;
+        app.delete_named_credential(id).unwrap();
+        assert!(crate::credentials::lookup(app.vault.as_ref(), id).is_err());
+        let sessions = saved_sessions(&app.config.entries);
+        assert_eq!(sessions.len(), 2);
+        for session in sessions {
+            assert!(session.named_credential_id.is_none());
+            assert!(session.prompt_for_password);
+            assert_eq!(
+                session.target.connection().username.as_deref(),
+                Some("alice")
+            );
+            if let SessionTarget::Rdp(settings) = &session.target {
+                assert_eq!(settings.domain.as_deref(), Some("OVERRIDE"));
+            }
+        }
+        assert!(
+            !std::fs::read_to_string(app.config_path.unwrap())
+                .unwrap()
+                .contains("shared secret")
+        );
     }
 
     #[test]
