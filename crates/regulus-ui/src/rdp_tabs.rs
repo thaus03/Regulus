@@ -47,13 +47,18 @@ struct TabInput<'a> {
     native_window: windows_sys::Win32::Foundation::HWND,
 }
 
+struct PasswordPrompt {
+    secret: Zeroizing<String>,
+    resize_from: Option<Connection>,
+}
+
 struct Tab {
     id: Uuid,
     session: Session,
     alias: Option<String>,
     connection: Option<Connection>,
     certificate: Option<Certificate>,
-    password_prompt: Option<Zeroizing<String>>,
+    password_prompt: Option<PasswordPrompt>,
     status: String,
     error_details: Option<String>,
     connected: bool,
@@ -384,7 +389,7 @@ impl RdpTabs {
             .iter_mut()
             .find(|tab| tab.password_prompt.is_some())
         {
-            let secret = tab.password_prompt.as_mut().unwrap();
+            let secret = &mut tab.password_prompt.as_mut().unwrap().secret;
             let modal =
                 design::modal(ctx, egui::Id::new(("rdp-password", tab.id))).show(ctx, |ui| {
                     ui.heading("Senha RDP");
@@ -408,14 +413,14 @@ impl RdpTabs {
                 .inner
                 .or_else(|| modal.should_close().then_some(false))
             {
-                let secret = tab.password_prompt.take().unwrap();
+                let prompt = tab.password_prompt.take().unwrap();
                 if connect && let Some(client) = &self.client {
                     tab.connect_with_password(
                         ctx,
                         client,
                         settings(&tab.session).clone(),
-                        secret,
-                        None,
+                        prompt.secret,
+                        prompt.resize_from.as_ref(),
                     );
                 } else {
                     tab.status = "Conexão cancelada.".into();
@@ -574,7 +579,10 @@ impl Tab {
         self.error_details = None;
         if self.session.named_credential_id.is_none() && self.session.prompt_for_password {
             self.status = "Aguardando senha…".into();
-            self.password_prompt = Some(Zeroizing::default());
+            self.password_prompt = Some(PasswordPrompt {
+                secret: Zeroizing::default(),
+                resize_from: previous.filter(|_| resize_reconnect),
+            });
             return;
         }
         match effective_settings(&self.session, vault)
