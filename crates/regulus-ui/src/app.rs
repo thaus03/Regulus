@@ -570,6 +570,7 @@ impl RegulusApp {
             && !matches!(dialog, Dialog::Folder { .. } | Dialog::Import(_));
         let id = egui::Id::new("session_action");
         let importing = matches!(dialog, Dialog::Import(_));
+        let deleting = matches!(dialog, Dialog::Delete { .. });
         let modal = if matches!(dialog, Dialog::Session(_)) {
             design::modal_with_popups(ctx, id)
         } else if importing {
@@ -582,6 +583,8 @@ impl RegulusApp {
             if importing {
                 ui.set_width(ctx.content_rect().width().min(540.0) - 24.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
+            } else if deleting {
+                ui.set_width(ctx.content_rect().width().min(412.0) - 32.0);
             } else {
                 ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
             }
@@ -713,8 +716,13 @@ impl RegulusApp {
                 (save, cancel, vault)
             };
             let layout = egui::Layout::right_to_left(egui::Align::Center);
-            if importing {
-                let row = egui::vec2(ui.available_width(), 40.0);
+            if importing || deleting {
+                let height = if importing {
+                    40.0
+                } else {
+                    ui.spacing().interact_size.y
+                };
+                let row = egui::vec2(ui.available_width(), height);
                 ui.allocate_ui_with_layout(row, layout, actions).inner
             } else {
                 ui.with_layout(layout, actions).inner
@@ -1608,6 +1616,38 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 mod tests {
     use super::*;
     use regulus_core::{ConnectionSettings, RdpSettings, SshAuth, SshSettings};
+
+    #[test]
+    fn delete_confirmation_stays_compact() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            dialog: Some(Dialog::Delete {
+                id: Uuid::new_v4(),
+                name: "Servidor de teste".into(),
+            }),
+            ..Default::default()
+        };
+        for screen_size in [egui::vec2(960.0, 600.0), egui::vec2(480.0, 320.0)] {
+            let mut rect = None;
+            for _ in 0..2 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, screen_size)),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.show_dialog(ctx);
+                        rect = ctx
+                            .read_response(egui::Id::new("session_action"))
+                            .map(|r| r.rect);
+                    },
+                );
+            }
+            let rect = rect.expect("delete confirmation should be visible");
+            assert!(rect.height() < 160.0, "delete confirmation: {rect:?}");
+        }
+    }
 
     fn jump_session(name: &str, jump_hosts: Vec<Uuid>) -> Session {
         Session {
