@@ -19,6 +19,7 @@ mod tests {
     fn ssh_and_rdp_sessions_round_trip() {
         let config = Config {
             entries: vec![Entry::Folder(Folder {
+                default_credential_id: None,
                 id: Uuid::new_v4(),
                 name: "Infra".into(),
                 entries: vec![
@@ -27,6 +28,7 @@ mod tests {
                         name: "Servidor".into(),
                         credential_id: Some(Uuid::new_v4()),
                         named_credential_id: None,
+                        inherit_credential: false,
                         prompt_for_password: false,
                         target: SessionTarget::Ssh(SshSettings {
                             connection: ConnectionSettings {
@@ -65,6 +67,7 @@ mod tests {
                         }),
                     }),
                     Entry::Folder(Folder {
+                        default_credential_id: None,
                         id: Uuid::new_v4(),
                         name: "Remotos".into(),
                         entries: vec![Entry::Session(Session {
@@ -72,6 +75,7 @@ mod tests {
                             name: "Desktop".into(),
                             credential_id: None,
                             named_credential_id: None,
+                            inherit_credential: false,
                             prompt_for_password: false,
                             target: SessionTarget::Rdp(RdpSettings {
                                 connection: ConnectionSettings {
@@ -130,6 +134,7 @@ mod tests {
                 name: name.into(),
                 credential_id: None,
                 named_credential_id: None,
+                inherit_credential: false,
                 prompt_for_password: false,
                 target: SessionTarget::Ssh(SshSettings {
                     connection: ConnectionSettings {
@@ -154,6 +159,7 @@ mod tests {
         let config = Config {
             entries: vec![
                 Entry::Folder(Folder {
+                    default_credential_id: None,
                     id: Uuid::new_v4(),
                     name: "Infra".into(),
                     entries: vec![

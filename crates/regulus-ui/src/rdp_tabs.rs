@@ -150,6 +150,7 @@ impl RdpTabs {
         &mut self,
         ctx: &egui::Context,
         session: Session,
+        entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
     ) {
@@ -184,7 +185,7 @@ impl RdpTabs {
             clipboard_owner: ClipboardOwner::default(),
         };
         let client = self.client.get_or_insert_with(|| RdpClient::new(dir));
-        tab.start(ctx, client, vault, false);
+        tab.start(ctx, client, entries, vault, false);
         self.active = Some(tab.id);
         self.tabs.push(tab);
     }
@@ -283,7 +284,7 @@ impl RdpTabs {
                     {
                         let session = session.clone();
                         self.hide();
-                        self.open(ui.ctx(), session, vault, dir);
+                        self.open(ui.ctx(), session, entries, vault, dir);
                         return true;
                     }
                 }
@@ -292,7 +293,7 @@ impl RdpTabs {
                         match tab.refresh_session(entries) {
                             Ok(()) => {
                                 tab.release_input();
-                                tab.start(ui.ctx(), client, vault, false);
+                                tab.start(ui.ctx(), client, entries, vault, false);
                             }
                             Err(error) => tab.status = error,
                         }
@@ -355,10 +356,11 @@ impl RdpTabs {
     pub fn open_system_client(
         &mut self,
         session: &Session,
+        entries: &[Entry],
         vault: Option<&Vault>,
         error: &mut Option<String>,
     ) {
-        if let Err(err) = system_client_settings(session, vault).and_then(|settings| {
+        if let Err(err) = system_client_settings(session, entries, vault).and_then(|settings| {
             request_system_client(&settings, &mut self.system_client_confirmation)
                 .map_err(|error| error.to_string())
         }) {
@@ -511,9 +513,13 @@ fn settings(session: &Session) -> &RdpSettings {
     settings
 }
 
-fn effective_settings(session: &Session, vault: Option<&Vault>) -> Result<RdpSettings, String> {
+fn effective_settings(
+    session: &Session,
+    entries: &[Entry],
+    vault: Option<&Vault>,
+) -> Result<RdpSettings, String> {
     let mut settings = settings(session).clone();
-    if let Some(id) = session.named_credential_id {
+    if let Some((id, _)) = crate::credentials::reference(session, entries)? {
         let credential = crate::credentials::lookup(vault, id)?;
         settings.connection.username = Some(credential.username.clone());
         if settings.domain.is_none() {
@@ -523,18 +529,26 @@ fn effective_settings(session: &Session, vault: Option<&Vault>) -> Result<RdpSet
     Ok(settings)
 }
 
-fn system_client_settings(session: &Session, vault: Option<&Vault>) -> Result<RdpSettings, String> {
+fn system_client_settings(
+    session: &Session,
+    entries: &[Entry],
+    vault: Option<&Vault>,
+) -> Result<RdpSettings, String> {
     if session.named_credential_id.is_some() && !vault.is_some_and(Vault::is_unlocked) {
         let mut settings = settings(session).clone();
         settings.connection.username = None;
         Ok(settings)
     } else {
-        effective_settings(session, vault)
+        effective_settings(session, entries, vault)
     }
 }
 
-fn password(session: &Session, vault: Option<&Vault>) -> Result<Zeroizing<String>, String> {
-    if let Some(id) = session.named_credential_id {
+fn password(
+    session: &Session,
+    entries: &[Entry],
+    vault: Option<&Vault>,
+) -> Result<Zeroizing<String>, String> {
+    if let Some((id, _)) = crate::credentials::reference(session, entries)? {
         return Ok(crate::credentials::lookup(vault, id)?.password.clone());
     }
     let id = session
@@ -567,10 +581,14 @@ impl Tab {
         &mut self,
         ctx: &egui::Context,
         client: &RdpClient,
+        entries: &[Entry],
         vault: Option<&Vault>,
         resize_reconnect: bool,
     ) {
-        if self.session.named_credential_id.is_none() && self.session.prompt_for_password {
+        if !self.session.inherit_credential
+            && self.session.named_credential_id.is_none()
+            && self.session.prompt_for_password
+        {
             self.status = "Aguardando senha…".into();
             self.reconnect = false;
             self.requested = self.size;
@@ -582,8 +600,8 @@ impl Tab {
             return;
         }
         let previous = self.reset_for_connection();
-        match effective_settings(&self.session, vault)
-            .and_then(|settings| Ok((settings, password(&self.session, vault)?)))
+        match effective_settings(&self.session, entries, vault)
+            .and_then(|settings| Ok((settings, password(&self.session, entries, vault)?)))
         {
             Ok((settings, password)) => self.connect_with_password(
                 ctx,
@@ -802,7 +820,7 @@ impl Tab {
                 Some((_, Entry::Session(session)))
                     if matches!(session.target, SessionTarget::Rdp(_)) =>
                 {
-                    system_client_settings(session, vault).and_then(|settings| {
+                    system_client_settings(session, entries, vault).and_then(|settings| {
                         request_system_client(&settings, system_client_confirmation)
                             .map_err(|error| error.to_string())
                     })
@@ -858,7 +876,7 @@ impl Tab {
                 || vault.is_some_and(Vault::is_unlocked)
             {
                 self.size = size;
-                self.start(ui.ctx(), client, vault, self.reconnect && !restart);
+                self.start(ui.ctx(), client, entries, vault, self.reconnect && !restart);
             } else {
                 self.status = "Desbloqueie o cofre para reconectar na nova resolução.".into();
             }
@@ -1273,6 +1291,7 @@ mod tests {
                 name: "Desktop".into(),
                 credential_id: None,
                 named_credential_id: None,
+                inherit_credential: false,
                 prompt_for_password: false,
                 target: SessionTarget::Rdp(RdpSettings {
                     connection: ConnectionSettings {
@@ -1283,6 +1302,7 @@ mod tests {
                     domain: None,
                 }),
             },
+            &[],
             None,
             dir.path(),
         );
@@ -1291,7 +1311,7 @@ mod tests {
         tab.frame_size = Some(Size::new(1024, 768));
         tab.reconnect = true;
         tab.session.prompt_for_password = true;
-        tab.start(&ctx, tabs.client.as_ref().unwrap(), None, true);
+        tab.start(&ctx, tabs.client.as_ref().unwrap(), &[], None, true);
         assert!(tab.connected);
         assert_eq!(tab.frame_size, Some(Size::new(1024, 768)));
         assert!(!tab.reconnect);
@@ -1380,6 +1400,7 @@ mod tests {
                 name: "RDP".into(),
                 credential_id: None,
                 named_credential_id: None,
+                inherit_credential: false,
                 prompt_for_password: false,
                 target: SessionTarget::Rdp(RdpSettings {
                     connection: ConnectionSettings {
@@ -1390,7 +1411,7 @@ mod tests {
                     domain: None,
                 }),
             };
-            tabs.open(&ctx, session, None, dir.path());
+            tabs.open(&ctx, session, &[], None, dir.path());
             let tab = &mut tabs.tabs[0];
             tab.connected = true;
             tab.client_keyboard = None;
@@ -1627,6 +1648,7 @@ mod tests {
             name: "RDP".into(),
             credential_id: Some(Uuid::new_v4()),
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Rdp(RdpSettings {
                 connection: ConnectionSettings {
@@ -1639,7 +1661,13 @@ mod tests {
         };
         let dir = tempfile::tempdir().unwrap();
         let mut tabs = RdpTabs::default();
-        tabs.open(&egui::Context::default(), saved.clone(), None, dir.path());
+        tabs.open(
+            &egui::Context::default(),
+            saved.clone(),
+            &[],
+            None,
+            dir.path(),
+        );
         saved.credential_id = Some(Uuid::new_v4());
         let SessionTarget::Rdp(settings) = &mut saved.target else {
             unreachable!()
@@ -1675,6 +1703,7 @@ mod tests {
             name: "RDP".into(),
             credential_id: None,
             named_credential_id: Some(id),
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Rdp(RdpSettings {
                 connection: ConnectionSettings {
@@ -1685,7 +1714,7 @@ mod tests {
                 domain: None,
             }),
         };
-        let settings = effective_settings(&session, Some(&vault)).unwrap();
+        let settings = effective_settings(&session, &[], Some(&vault)).unwrap();
         assert_eq!(settings.connection.username.as_deref(), Some("alice"));
         assert_eq!(settings.domain.as_deref(), Some("DEFAULT"));
         let SessionTarget::Rdp(settings) = &mut session.target else {
@@ -1693,19 +1722,19 @@ mod tests {
         };
         settings.domain = Some("OVERRIDE".into());
         assert_eq!(
-            effective_settings(&session, Some(&vault))
+            effective_settings(&session, &[], Some(&vault))
                 .unwrap()
                 .domain
                 .as_deref(),
             Some("OVERRIDE")
         );
         assert_eq!(
-            password(&session, Some(&vault)).unwrap().as_str(),
+            password(&session, &[], Some(&vault)).unwrap().as_str(),
             "test secret"
         );
         vault.lock();
-        assert!(effective_settings(&session, Some(&vault)).is_err());
-        let external = system_client_settings(&session, Some(&vault)).unwrap();
+        assert!(effective_settings(&session, &[], Some(&vault)).is_err());
+        let external = system_client_settings(&session, &[], Some(&vault)).unwrap();
         assert_eq!(external.connection.host, "test.example");
         assert_eq!(external.connection.username, None);
         assert_eq!(external.domain.as_deref(), Some("OVERRIDE"));

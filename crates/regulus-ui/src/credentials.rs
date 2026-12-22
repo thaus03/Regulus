@@ -1,5 +1,5 @@
 use eframe::egui;
-use regulus_core::{Entry, SessionTarget, SshAuth, Uuid};
+use regulus_core::{Entry, Session, SessionTarget, SshAuth, Uuid};
 use regulus_vault::{NamedCredential, Vault};
 use zeroize::Zeroizing;
 
@@ -15,6 +15,70 @@ pub fn lookup(vault: Option<&Vault>, id: Uuid) -> Result<&NamedCredential, Strin
         .ok_or_else(|| "Credencial indisponível. Escolha outra no editor do host.".into())
 }
 
+pub fn inherited(entries: &[Entry], parent: Option<Uuid>) -> Result<(Uuid, String), String> {
+    fn visit(
+        entries: &[Entry],
+        parent: Uuid,
+        prefix: &str,
+        inherited: Option<(Uuid, String)>,
+    ) -> Option<Option<(Uuid, String)>> {
+        for entry in entries {
+            if let Entry::Folder(folder) = entry {
+                let path = if prefix.is_empty() {
+                    folder.name.clone()
+                } else {
+                    format!("{prefix} / {}", folder.name)
+                };
+                let effective = folder
+                    .default_credential_id
+                    .map(|id| (id, path.clone()))
+                    .or_else(|| inherited.clone());
+                if folder.id == parent {
+                    return Some(effective);
+                }
+                if let Some(found) = visit(&folder.entries, parent, &path, effective) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+    parent
+        .and_then(|parent| visit(entries, parent, "", None))
+        .flatten()
+        .ok_or_else(|| {
+            "Nenhuma credencial padrão foi definida nesta pasta ou nas pastas superiores.".into()
+        })
+}
+
+pub fn reference(
+    session: &Session,
+    entries: &[Entry],
+) -> Result<Option<(Uuid, Option<String>)>, String> {
+    if session.inherit_credential {
+        let parent =
+            crate::sessions::locate(entries, session.id, None).and_then(|(parent, _)| parent);
+        inherited(entries, parent).map(|(id, path)| Some((id, Some(path))))
+    } else {
+        Ok(session.named_credential_id.map(|id| (id, None)))
+    }
+}
+
+pub fn session_origin(vault: Option<&Vault>, session: &Session, entries: &[Entry]) -> String {
+    match reference(session, entries) {
+        Ok(Some((id, Some(path)))) => inherited_label(vault, id, &path),
+        Ok(reference) => origin(vault, reference.map(|(id, _)| id)),
+        Err(error) => error,
+    }
+}
+
+pub fn inherited_label(vault: Option<&Vault>, id: Uuid, path: &str) -> String {
+    match lookup(vault, id) {
+        Ok(credential) => format!("Herdada de: {path} → {}", credential.name),
+        Err(error) => format!("Herdada de: {path} — {error}"),
+    }
+}
+
 pub fn origin(vault: Option<&Vault>, id: Option<Uuid>) -> String {
     match id {
         None => "Autenticação própria".into(),
@@ -26,32 +90,63 @@ pub fn origin(vault: Option<&Vault>, id: Option<Uuid>) -> String {
 }
 
 pub fn used_by(entries: &[Entry], id: Uuid) -> Vec<String> {
-    fn visit(entries: &[Entry], id: Uuid, prefix: &str, used: &mut Vec<String>) {
+    fn visit(
+        entries: &[Entry],
+        id: Uuid,
+        prefix: &str,
+        inherited: Option<Uuid>,
+        used: &mut Vec<String>,
+    ) {
         for entry in entries {
             match entry {
-                Entry::Session(session) if session.named_credential_id == Some(id) => {
+                Entry::Session(session) if uses(session, inherited, id) => {
                     used.push(format!("{prefix}{}", session.name));
                 }
-                Entry::Folder(folder) => visit(
-                    &folder.entries,
-                    id,
-                    &format!("{prefix}{} / ", folder.name),
-                    used,
-                ),
+                Entry::Folder(folder) => {
+                    let path = format!("{prefix}{}", folder.name);
+                    if folder.default_credential_id == Some(id) {
+                        used.push(format!("{path} (pasta)"));
+                    }
+                    visit(
+                        &folder.entries,
+                        id,
+                        &format!("{path} / "),
+                        folder.default_credential_id.or(inherited),
+                        used,
+                    );
+                }
                 _ => {}
             }
         }
     }
     let mut used = Vec::new();
-    visit(entries, id, "", &mut used);
+    visit(entries, id, "", None, &mut used);
     used
 }
 
 pub fn detach(entries: &mut [Entry], id: Uuid, credential: &NamedCredential) {
+    detach_from(entries, id, credential, None);
+}
+
+fn uses(session: &Session, inherited: Option<Uuid>, id: Uuid) -> bool {
+    if session.inherit_credential {
+        inherited == Some(id)
+    } else {
+        session.named_credential_id == Some(id)
+    }
+}
+
+fn detach_from(
+    entries: &mut [Entry],
+    id: Uuid,
+    credential: &NamedCredential,
+    inherited: Option<Uuid>,
+) {
     for entry in entries {
         match entry {
-            Entry::Session(session) if session.named_credential_id == Some(id) => {
+            Entry::Session(session) if uses(session, inherited, id) => {
                 session.named_credential_id = None;
+                session.inherit_credential = false;
                 session.prompt_for_password = true;
                 match &mut session.target {
                     SessionTarget::Ssh(settings) => {
@@ -66,7 +161,13 @@ pub fn detach(entries: &mut [Entry], id: Uuid, credential: &NamedCredential) {
                     }
                 }
             }
-            Entry::Folder(folder) => detach(&mut folder.entries, id, credential),
+            Entry::Folder(folder) => {
+                let effective = folder.default_credential_id.or(inherited);
+                if folder.default_credential_id == Some(id) {
+                    folder.default_credential_id = None;
+                }
+                detach_from(&mut folder.entries, id, credential, effective);
+            }
             _ => {}
         }
     }
@@ -229,12 +330,12 @@ impl Catalog {
                     let blocked = !hosts.is_empty() && !allow_delete_used;
                     if blocked {
                         ui.heading("Credencial em uso");
-                        ui.label(format!("«{}» está em uso por {} host(s).", credential.name, hosts.len()));
+                        ui.label(format!("«{}» está em uso.", credential.name));
                         ui.label("Remova os vínculos ou permita a exclusão em Configurações → Segurança.");
                     } else {
                         ui.heading(format!("Excluir {}?", credential.name));
                         if !hosts.is_empty() {
-                            ui.label(format!("Em uso por {} host(s). Eles passarão a pedir a senha ao conectar.", hosts.len()));
+                            ui.label("O padrão das pastas listadas será removido. Os hosts listados passarão a pedir a senha ao conectar.");
                         }
                     }
                     if !hosts.is_empty() {
@@ -272,9 +373,80 @@ impl Catalog {
 
 fn show_hosts(ui: &mut egui::Ui, hosts: &[String]) {
     if hosts.is_empty() {
-        ui.weak("Nenhum host vinculado.");
+        ui.weak("Nenhum host ou pasta vinculada.");
     }
     for host in hosts {
         ui.label(host);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use regulus_core::{ConnectionSettings, Folder, RdpSettings};
+
+    #[test]
+    fn nearest_folder_wins_and_deletion_does_not_switch_affected_hosts_to_its_parent() {
+        let parent_id = Uuid::new_v4();
+        let folder_id = Uuid::new_v4();
+        let parent_default = Uuid::new_v4();
+        let child_default = Uuid::new_v4();
+        let host = Session {
+            id: Uuid::new_v4(),
+            name: "Web 01".into(),
+            named_credential_id: None,
+            inherit_credential: true,
+            credential_id: None,
+            prompt_for_password: false,
+            target: SessionTarget::Rdp(RdpSettings {
+                connection: ConnectionSettings {
+                    host: "web.example".into(),
+                    port: 3389,
+                    username: None,
+                },
+                domain: None,
+            }),
+        };
+        let mut entries = vec![Entry::Folder(Folder {
+            id: parent_id,
+            name: "Produção".into(),
+            default_credential_id: Some(parent_default),
+            entries: vec![Entry::Folder(Folder {
+                id: folder_id,
+                name: "Web".into(),
+                default_credential_id: Some(child_default),
+                entries: vec![Entry::Session(host.clone())],
+            })],
+        })];
+        assert_eq!(
+            reference(&host, &entries).unwrap(),
+            Some((child_default, Some("Produção / Web".into())))
+        );
+        assert_eq!(
+            used_by(&entries, child_default),
+            ["Produção / Web (pasta)", "Produção / Web / Web 01"]
+        );
+        assert_eq!(used_by(&entries, parent_default), ["Produção (pasta)"]);
+        detach(
+            &mut entries,
+            child_default,
+            &NamedCredential {
+                name: "web".into(),
+                username: "user".into(),
+                domain: None,
+                password: Zeroizing::new("not-a-real-secret".into()),
+            },
+        );
+        assert_eq!(
+            inherited(&entries, Some(folder_id)).unwrap(),
+            (parent_default, "Produção".into())
+        );
+        let Some((_, Entry::Session(detached))) = crate::sessions::locate(&entries, host.id, None)
+        else {
+            panic!("missing host")
+        };
+        assert!(!detached.inherit_credential);
+        assert!(detached.prompt_for_password);
+        assert_eq!(reference(detached, &entries).unwrap(), None);
     }
 }

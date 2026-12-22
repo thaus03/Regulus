@@ -287,6 +287,7 @@ fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
             name,
             credential_id: None,
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target,
         },
@@ -303,6 +304,7 @@ fn folder_entries<'a>(entries: &'a mut Vec<Entry>, path: &[String]) -> &'a mut V
         .position(|entry| matches!(entry, Entry::Folder(folder) if &folder.name == name))
         .unwrap_or_else(|| {
             entries.push(Entry::Folder(Folder {
+                default_credential_id: None,
                 id: Uuid::new_v4(),
                 name: name.clone(),
                 entries: Vec::new(),

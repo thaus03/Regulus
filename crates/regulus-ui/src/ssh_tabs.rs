@@ -258,13 +258,13 @@ impl Tab {
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|hop| {
-                endpoint(hop, vault).map_err(|mut error| {
+                endpoint(hop, entries, vault).map_err(|mut error| {
                     error.message = format!("Salto SSH «{}»: {}", hop.name, error.message);
                     error
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut destination = endpoint(&self.session, vault)?;
+        let mut destination = endpoint(&self.session, entries, vault)?;
         if multi_exec_active {
             destination.settings.startup_command = None;
         }
@@ -561,12 +561,17 @@ fn remote_tunnel_port_warning(requested: u16, reported: Option<u32>) -> Option<S
         .map(|port| format!("O servidor informou a porta {port}, diferente da solicitada."))
 }
 
-fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartError> {
+fn endpoint(
+    session: &Session,
+    entries: &[Entry],
+    vault: Option<&Vault>,
+) -> Result<Endpoint, StartError> {
     let SessionTarget::Ssh(settings) = &session.target else {
         return Err("A sessão não usa SSH.".to_owned().into());
     };
     let mut settings = settings.clone();
-    let password = if let Some(id) = session.named_credential_id {
+    let reference = crate::credentials::reference(session, entries)?;
+    let password = if let Some((id, _)) = reference {
         let vault = vault
             .filter(|vault| vault.is_unlocked())
             .ok_or_else(|| StartError {
@@ -605,7 +610,7 @@ fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartE
     Ok(Endpoint {
         settings,
         password,
-        prompt_for_password: session.named_credential_id.is_none() && session.prompt_for_password,
+        prompt_for_password: reference.is_none() && session.prompt_for_password,
     })
 }
 
@@ -1197,14 +1202,14 @@ mod tests {
             .unwrap()
             .try_into()
             .unwrap();
-        let resolved_hop = endpoint(hop, Some(&vault)).unwrap();
+        let resolved_hop = endpoint(hop, &[], Some(&vault)).unwrap();
         assert_eq!(
             resolved_hop.settings.connection.username.as_deref(),
             Some("hop")
         );
         assert_eq!(resolved_hop.password.unwrap().as_str(), "hop password");
         save(&mut vault, destination_id, "destination", "rotated");
-        let resolved = endpoint(&destination, Some(&vault)).unwrap();
+        let resolved = endpoint(&destination, &[], Some(&vault)).unwrap();
         assert_eq!(
             resolved.settings.connection.username.as_deref(),
             Some("destination")
@@ -1212,7 +1217,7 @@ mod tests {
         assert_eq!(resolved.password.unwrap().as_str(), "rotated");
         vault.lock();
         assert!(matches!(
-            endpoint(&destination, Some(&vault)),
+            endpoint(&destination, &[], Some(&vault)),
             Err(StartError { unlock: true, .. })
         ));
     }
@@ -1247,6 +1252,7 @@ mod tests {
                         name: format!("Host {index}"),
                         credential_id: None,
                         named_credential_id: None,
+                        inherit_credential: false,
                         prompt_for_password: false,
                         target: SessionTarget::Ssh(SshSettings {
                             connection: ConnectionSettings {
@@ -1642,6 +1648,7 @@ mod tests {
             name: "SSH".into(),
             credential_id: Some(Uuid::new_v4()),
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
@@ -1809,6 +1816,7 @@ mod tests {
             name: "SSH".into(),
             credential_id: None,
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
@@ -1866,6 +1874,7 @@ mod tests {
                     name: "SSH".into(),
                     credential_id: None,
                     named_credential_id: None,
+                    inherit_credential: false,
                     prompt_for_password: false,
                     target: SessionTarget::Ssh(SshSettings {
                         connection: ConnectionSettings {
@@ -1986,6 +1995,7 @@ mod tests {
             name: "SSH".into(),
             credential_id: Some(Uuid::new_v4()),
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {

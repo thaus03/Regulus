@@ -41,6 +41,8 @@ pub struct Folder {
     pub name: String,
     #[serde(default)]
     pub entries: Vec<Entry>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_credential_id: Option<Uuid>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -51,6 +53,8 @@ pub struct Session {
     pub credential_id: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub named_credential_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub inherit_credential: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub prompt_for_password: bool,
     pub target: SessionTarget,

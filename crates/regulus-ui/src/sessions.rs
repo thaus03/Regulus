@@ -323,6 +323,7 @@ mod tests {
     #[test]
     fn search_matches_names_hosts_and_ancestors() {
         let entry = Entry::Folder(Folder {
+            default_credential_id: None,
             id: Uuid::new_v4(),
             name: "Produção".into(),
             entries: vec![Entry::Session(Session {
@@ -330,6 +331,7 @@ mod tests {
                 name: "Banco de Dados".into(),
                 credential_id: None,
                 named_credential_id: None,
+                inherit_credential: false,
                 prompt_for_password: false,
                 target: SessionTarget::Ssh(SshSettings {
                     connection: ConnectionSettings {

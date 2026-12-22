@@ -68,6 +68,7 @@ enum Dialog {
         parent: Option<Uuid>,
         existing: Option<Uuid>,
         name: String,
+        default_credential_id: Option<Uuid>,
     },
     Delete {
         id: Uuid,
@@ -490,6 +491,7 @@ impl RegulusApp {
                             {
                                 self.rdp.open_system_client(
                                     session,
+                                    &self.config.entries,
                                     self.vault.as_ref(),
                                     &mut self.error,
                                 );
@@ -513,6 +515,7 @@ impl RegulusApp {
                     parent,
                     existing: None,
                     name: String::new(),
+                    default_credential_id: None,
                 });
             }
             TreeAction::Select(id) => self.selected = Some(id),
@@ -532,6 +535,7 @@ impl RegulusApp {
                         parent,
                         existing: Some(id),
                         name: folder.name.clone(),
+                        default_credential_id: folder.default_credential_id,
                     },
                 });
             }
@@ -691,7 +695,7 @@ impl RegulusApp {
                         }
                     }
                 }
-                Dialog::Folder { name, existing, .. } => {
+                Dialog::Folder { name, existing, default_credential_id, .. } => {
                     ui.heading(if existing.is_some() {
                         "Editar pasta"
                     } else {
@@ -699,6 +703,21 @@ impl RegulusApp {
                     });
                     ui.label("Nome");
                     ui.add(design::input(egui::TextEdit::singleline(name)));
+                    ui.label("Credencial padrão");
+                    let vault = self.vault.as_ref();
+                    let selected = default_credential_id.and_then(|id| crate::credentials::lookup(vault, id).ok());
+                    egui::ComboBox::from_id_salt("folder-credential")
+                        .selected_text(selected.map_or(if default_credential_id.is_some() { "Credencial do cofre" } else { "Sem padrão" }, |credential| credential.name.as_str()))
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(default_credential_id, None, "Sem padrão");
+                            if let Some(credentials) = vault.and_then(|vault| vault.named_credentials().ok()) {
+                                for (&id, credential) in credentials {
+                                    ui.selectable_value(default_credential_id, Some(id), &credential.name);
+                                }
+                            } else {
+                                ui.weak("Abra o cofre para escolher outra credencial.");
+                            }
+                        });
                     "Salvar"
                 }
                 Dialog::Delete { name, .. } => {
@@ -773,6 +792,13 @@ impl RegulusApp {
                 {
                     crate::credentials::lookup(self.vault.as_ref(), id)?;
                 }
+                if session.inherit_credential
+                    && !matches!(sessions::locate(&self.config.entries, session.id, None), Some((_, Entry::Session(previous))) if previous.inherit_credential && std::mem::discriminant(&previous.target) == std::mem::discriminant(&session.target))
+                {
+                    let (id, _) =
+                        crate::credentials::inherited(&self.config.entries, editor.parent)?;
+                    crate::credentials::lookup(self.vault.as_ref(), id)?;
+                }
                 let credential = editor.password().map(|password| (Uuid::new_v4(), password));
                 if let Some((id, _)) = credential {
                     session.credential_id = Some(id);
@@ -807,6 +833,7 @@ impl RegulusApp {
                 parent,
                 existing,
                 name,
+                default_credential_id,
             } => {
                 let name = name.trim();
                 if name.is_empty() {
@@ -818,9 +845,11 @@ impl RegulusApp {
                         siblings.iter_mut().find(|entry| entry.id() == *id)
                     {
                         folder.name = name.into();
+                        folder.default_credential_id = *default_credential_id;
                     }
                 } else {
                     siblings.push(Entry::Folder(Folder {
+                        default_credential_id: *default_credential_id,
                         id: Uuid::new_v4(),
                         name: name.into(),
                         entries: Vec::new(),
@@ -895,6 +924,7 @@ impl RegulusApp {
                 }
                 let id = Uuid::new_v4();
                 config.entries.push(Entry::Folder(Folder {
+                    default_credential_id: None,
                     id,
                     name: name.clone(),
                     entries: report.entries.clone(),
@@ -965,8 +995,13 @@ impl RegulusApp {
                 }
                 SessionTarget::Rdp(_) => {
                     self.ssh.hide();
-                    self.rdp
-                        .open(ctx, session.clone(), self.vault.as_ref(), dir);
+                    self.rdp.open(
+                        ctx,
+                        session.clone(),
+                        &self.config.entries,
+                        self.vault.as_ref(),
+                        dir,
+                    );
                 }
             }
         }
@@ -1746,6 +1781,7 @@ mod tests {
             name: name.into(),
             credential_id: None,
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
@@ -1815,6 +1851,7 @@ mod tests {
             name: "Desktop".into(),
             credential_id: None,
             named_credential_id: Some(id),
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Rdp(regulus_core::RdpSettings {
                 connection: regulus_core::ConnectionSettings {
@@ -1834,6 +1871,7 @@ mod tests {
             entries: vec![
                 Entry::Session(ssh),
                 Entry::Folder(Folder {
+                    default_credential_id: None,
                     id: Uuid::new_v4(),
                     name: "Ops".into(),
                     entries: vec![Entry::Session(rdp)],
@@ -1980,6 +2018,7 @@ mod tests {
         let outside = jump_session("Aplicação", vec![inside.id]);
         let indirect = jump_session("Relatórios", vec![outside.id]);
         let folder = Folder {
+            default_credential_id: None,
             id: Uuid::new_v4(),
             name: "Infraestrutura".into(),
             entries: vec![Entry::Session(jump.clone()), Entry::Session(inside)],
@@ -2191,6 +2230,7 @@ mod tests {
                 name: "Desktop".into(),
                 credential_id: None,
                 named_credential_id: None,
+                inherit_credential: false,
                 prompt_for_password: false,
                 target: SessionTarget::Rdp(RdpSettings {
                     connection: ConnectionSettings {
@@ -2306,6 +2346,7 @@ mod tests {
         let fixture = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../regulus-core/src/mobaxterm_fixture.mxtsessions");
         let existing = Entry::Folder(Folder {
+            default_credential_id: None,
             id: Uuid::new_v4(),
             name: "Importado do MobaXterm".into(),
             entries: Vec::new(),
