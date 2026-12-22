@@ -354,15 +354,26 @@ impl SessionEditor {
         let credential = ui
             .horizontal_top(|ui| {
                 ui.vertical(|ui| self.show_auth_method(ui, method_width));
-                (self.use_named_credential && !self.inherit_credential).then(|| {
-                    ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
-                        .inner
-                })
+                if self.inherit_credential {
+                    ui.vertical(|ui| {
+                        ui.weak("Origem da credencial");
+                        let origin = match self.inherited_origin(entries, vault) {
+                            Ok(origin) | Err(origin) => origin,
+                        };
+                        ui.add_sized(
+                            [ui.available_width(), ui.spacing().interact_size.y],
+                            egui::Label::new(origin).truncate().selectable(false),
+                        );
+                    });
+                    None
+                } else {
+                    self.use_named_credential.then(|| {
+                        ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
+                            .inner
+                    })
+                }
             })
             .inner;
-        if self.inherit_credential {
-            ui.weak(self.credential_origin(entries, vault));
-        }
         match credential {
             Some(Ok(Some(uses))) => {
                 ui.horizontal_wrapped(|ui| {
@@ -732,14 +743,8 @@ impl SessionEditor {
 
     fn credential_origin(&self, entries: &[Entry], vault: Option<&Vault>) -> String {
         if self.inherit_credential {
-            match crate::credentials::inherited(entries, self.parent) {
-                Ok((id, path)) => {
-                    match crate::credentials::lookup_for(vault, id, self.protocol == Protocol::Rdp)
-                    {
-                        Ok(credential) => format!("Herdada de: {path} → {}", credential.name),
-                        Err(error) => format!("Herdada de: {path} — {error}"),
-                    }
-                }
+            match self.inherited_origin(entries, vault) {
+                Ok(origin) => format!("Herdada de: {origin}"),
                 Err(error) => error,
             }
         } else {
@@ -749,6 +754,13 @@ impl SessionEditor {
                     .filter(|_| self.use_named_credential),
             )
         }
+    }
+
+    fn inherited_origin(&self, entries: &[Entry], vault: Option<&Vault>) -> Result<String, String> {
+        let (id, path) = crate::credentials::inherited(entries, self.parent)?;
+        crate::credentials::lookup_for(vault, id, self.protocol == Protocol::Rdp)
+            .map(|credential| format!("{path} → {}", credential.name))
+            .map_err(|error| format!("{path} — {error}"))
     }
 
     fn accepts_password(&self) -> bool {
@@ -1047,6 +1059,62 @@ mod tests {
         let (_, key) = frame(vec![]);
         frame(click(key.expect("Chave SSH appears in the open menu")));
         assert!(editor.auth == Auth::Key);
+    }
+
+    #[test]
+    fn inherited_origin_is_displayed_beside_the_authentication_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("master").unwrap();
+        let credential = Uuid::new_v4();
+        vault
+            .set_named_credential(
+                credential,
+                regulus_vault::NamedCredential {
+                    name: "prod-root".into(),
+                    username: "root".into(),
+                    domain: None,
+                    secret: regulus_vault::CredentialSecret::Password(Zeroizing::new(
+                        "demo".into(),
+                    )),
+                },
+            )
+            .unwrap();
+        let folder = Uuid::new_v4();
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: folder,
+            name: "Produção".into(),
+            entries: Vec::new(),
+            default_credential_id: Some(credential),
+        })];
+        for protocol in [Protocol::Ssh, Protocol::Rdp] {
+            let mut editor = SessionEditor::new(Some(folder), None);
+            editor.protocol = protocol;
+            editor.inherit_credential = true;
+            editor.use_named_credential = true;
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    editor.show_general(ui, &entries, Some(&vault));
+                });
+            });
+            let position = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let method = position("Método");
+            let origin = position("Origem da credencial");
+            assert!(origin.x > method.x);
+            assert!((origin.y - method.y).abs() < 1.0);
+            position("Produção → prod-root");
+        }
     }
 
     #[test]
