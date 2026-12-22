@@ -286,6 +286,8 @@ fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
             id: Uuid::new_v4(),
             name,
             credential_id: None,
+            named_credential_id: None,
+            prompt_for_password: false,
             target,
         },
         has_gateway,

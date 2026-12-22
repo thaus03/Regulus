@@ -49,6 +49,10 @@ pub struct Session {
     pub name: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credential_id: Option<Uuid>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub named_credential_id: Option<Uuid>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prompt_for_password: bool,
     pub target: SessionTarget,
 }
 

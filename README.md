@@ -56,6 +56,11 @@ O Regulus abre apenas uma instância por diretório de configuração. Uma segun
 
 O Regulus guarda `sessions.toml` e `vault.bin` no diretório de configuração do sistema (Linux: `$XDG_CONFIG_HOME/regulus` ou `~/.config/regulus`; Windows: `%APPDATA%\Regulus\Regulus\config`). O TOML guarda apenas a referência à credencial, nunca a senha. Preserve os dois arquivos em backups; sem a senha mestra não há recuperação do cofre.
 
+Em **Cofre → Credenciais**, cadastre uma senha compartilhada e selecione **Usar credencial…** nos hosts SSH ou RDP. A edição vale para as próximas conexões, inclusive para saltos SSH. A exclusão de uma credencial em uso é bloqueada por padrão; se você a permitir em **Configurações → Segurança**, os hosts afetados passam a pedir a senha ao conectar.
+
+Na primeira gravação de uma credencial compartilhada em um cofre antigo, o Regulus guarda o cofre anterior criptografado em `vault.v1.bak`, ao lado de `vault.bin`. Essa cópia usa a senha mestra vigente na conversão e não é atualizada depois, nem quando a senha mestra muda.
+Se você restaurar um cofre v1 e converter uma versão diferente dele, a nova cópia recebe um número, como `vault.v1.1.bak`, sem sobrescrever a anterior.
+
 Lembrar a senha mestra no cofre do sistema é opcional e vem desabilitado. Para habilitar a opção, execute:
 
 ```sh

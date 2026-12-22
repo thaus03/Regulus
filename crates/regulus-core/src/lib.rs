@@ -26,6 +26,8 @@ mod tests {
                         id: Uuid::new_v4(),
                         name: "Servidor".into(),
                         credential_id: Some(Uuid::new_v4()),
+                        named_credential_id: None,
+                        prompt_for_password: false,
                         target: SessionTarget::Ssh(SshSettings {
                             connection: ConnectionSettings {
                                 host: "ssh.example.test".into(),
@@ -69,6 +71,8 @@ mod tests {
                             id: Uuid::new_v4(),
                             name: "Desktop".into(),
                             credential_id: None,
+                            named_credential_id: None,
+                            prompt_for_password: false,
                             target: SessionTarget::Rdp(RdpSettings {
                                 connection: ConnectionSettings {
                                     host: "rdp.example.test".into(),
@@ -125,6 +129,8 @@ mod tests {
                 id: Uuid::new_v4(),
                 name: name.into(),
                 credential_id: None,
+                named_credential_id: None,
+                prompt_for_password: false,
                 target: SessionTarget::Ssh(SshSettings {
                     connection: ConnectionSettings {
                         host: format!("{name}.example.test"),

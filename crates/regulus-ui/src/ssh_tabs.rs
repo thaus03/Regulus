@@ -119,6 +119,12 @@ enum Prompt {
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
         secret: Zeroizing<String>,
     },
+    Password {
+        host: String,
+        username: String,
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+        secret: Zeroizing<String>,
+    },
 }
 
 impl Tab {
@@ -197,6 +203,18 @@ impl Tab {
                 Ok(Event::Passphrase { host, reply }) => {
                     self.prompt = Some(Prompt::Passphrase {
                         host,
+                        reply,
+                        secret: Zeroizing::default(),
+                    });
+                }
+                Ok(Event::Password {
+                    host,
+                    username,
+                    reply,
+                }) => {
+                    self.prompt = Some(Prompt::Password {
+                        host,
+                        username,
                         reply,
                         secret: Zeroizing::default(),
                     });
@@ -547,7 +565,26 @@ fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartE
     let SessionTarget::Ssh(settings) = &session.target else {
         return Err("A sessão não usa SSH.".to_owned().into());
     };
-    let password = if matches!(settings.auth, SshAuth::Password) {
+    let mut settings = settings.clone();
+    let password = if let Some(id) = session.named_credential_id {
+        let vault = vault
+            .filter(|vault| vault.is_unlocked())
+            .ok_or_else(|| StartError {
+                message: "Desbloqueie o cofre para usar a credencial.".into(),
+                unlock: vault.is_some_and(|vault| matches!(vault.exists(), Ok(true))),
+            })?;
+        let credential = vault
+            .named_credentials()
+            .map_err(|error| error.to_string())?
+            .get(&id)
+            .ok_or_else(|| {
+                "Credencial não encontrada no cofre. Edite o host para escolher outra autenticação."
+                    .to_owned()
+            })?;
+        settings.connection.username = Some(credential.username.clone());
+        settings.auth = SshAuth::Password;
+        Some(credential.password.clone())
+    } else if matches!(settings.auth, SshAuth::Password) && !session.prompt_for_password {
         let id = session
             .credential_id
             .ok_or_else(|| "Salve uma senha no cofre para esta sessão.".to_owned())?;
@@ -566,8 +603,9 @@ fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartE
         None
     };
     Ok(Endpoint {
-        settings: settings.clone(),
+        settings,
         password,
+        prompt_for_password: session.named_credential_id.is_none() && session.prompt_for_password,
     })
 }
 
@@ -791,8 +829,12 @@ impl SshTabs {
                         Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
                 }
                 TabAction::Duplicate => {
-                    if let Some(dir) = dir {
-                        let session = tab.session.clone();
+                    if let Some(dir) = dir
+                        && let Some((_, Entry::Session(session))) =
+                            sessions::locate(entries, tab.session.id, None)
+                        && matches!(session.target, SessionTarget::Ssh(_))
+                    {
+                        let session = session.clone();
                         self.open(ui.ctx(), session, entries, vault, dir);
                         selected = true;
                     }
@@ -1067,6 +1109,20 @@ impl SshTabs {
                     });
                     decision
                 }
+                Prompt::Password { host, username, secret, .. } => {
+                    ui.heading("Senha SSH");
+                    ui.label(format!("{username}@{host}"));
+                    password_field(ui, secret, "Não será gravada");
+                    ui.horizontal(|ui| {
+                        if ui.button("Cancelar").clicked() {
+                            Some(Trust::Reject)
+                        } else if ui.add_enabled(!secret.is_empty(), egui::Button::new("Conectar")).clicked() {
+                            Some(Trust::Once)
+                        } else {
+                            None
+                        }
+                    }).inner
+                }
             }
         });
         if let Some(decision) = modal
@@ -1077,7 +1133,8 @@ impl SshTabs {
                 Prompt::Host { reply, .. } => {
                     let _ = reply.send(decision);
                 }
-                Prompt::Passphrase { reply, secret, .. } => {
+                Prompt::Passphrase { reply, secret, .. }
+                | Prompt::Password { reply, secret, .. } => {
                     let _ = reply.send((!matches!(decision, Trust::Reject)).then_some(secret));
                 }
             }
@@ -1098,6 +1155,68 @@ fn multi_exec_amber(ui: &egui::Ui) -> egui::Color32 {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn named_password_is_resolved_per_ssh_hop_and_is_not_cached() {
+        use regulus_vault::NamedCredential;
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("master").unwrap();
+        let mut destination = multi_exec_tabs(1).tabs.remove(0).session;
+        let mut hop = destination.clone();
+        hop.id = Uuid::new_v4();
+        let destination_id = Uuid::new_v4();
+        let hop_id = Uuid::new_v4();
+        destination.named_credential_id = Some(destination_id);
+        hop.named_credential_id = Some(hop_id);
+        let save = |vault: &mut Vault, id, username: &str, password: &str| {
+            vault
+                .set_named_credential(
+                    id,
+                    NamedCredential {
+                        name: username.into(),
+                        username: username.into(),
+                        domain: None,
+                        password: Zeroizing::new(password.into()),
+                    },
+                )
+                .unwrap();
+        };
+        save(
+            &mut vault,
+            destination_id,
+            "destination",
+            "destination password",
+        );
+        save(&mut vault, hop_id, "hop", "hop password");
+        let SessionTarget::Ssh(settings) = &mut destination.target else {
+            unreachable!()
+        };
+        settings.jump_hosts = vec![hop.id];
+        let entries = [Entry::Session(hop)];
+        let [hop] = resolve_jump_hosts(&entries, &destination)
+            .unwrap()
+            .try_into()
+            .unwrap();
+        let resolved_hop = endpoint(hop, Some(&vault)).unwrap();
+        assert_eq!(
+            resolved_hop.settings.connection.username.as_deref(),
+            Some("hop")
+        );
+        assert_eq!(resolved_hop.password.unwrap().as_str(), "hop password");
+        save(&mut vault, destination_id, "destination", "rotated");
+        let resolved = endpoint(&destination, Some(&vault)).unwrap();
+        assert_eq!(
+            resolved.settings.connection.username.as_deref(),
+            Some("destination")
+        );
+        assert_eq!(resolved.password.unwrap().as_str(), "rotated");
+        vault.lock();
+        assert!(matches!(
+            endpoint(&destination, Some(&vault)),
+            Err(StartError { unlock: true, .. })
+        ));
+    }
+
     use super::*;
     use regulus_core::{ConnectionSettings, SshSettings};
 
@@ -1127,6 +1246,8 @@ mod tests {
                         id,
                         name: format!("Host {index}"),
                         credential_id: None,
+                        named_credential_id: None,
+                        prompt_for_password: false,
                         target: SessionTarget::Ssh(SshSettings {
                             connection: ConnectionSettings {
                                 host: "localhost".into(),
@@ -1520,6 +1641,8 @@ mod tests {
             id: Uuid::new_v4(),
             name: "SSH".into(),
             credential_id: Some(Uuid::new_v4()),
+            named_credential_id: None,
+            prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
                     host: "127.0.0.1".into(),
@@ -1685,6 +1808,8 @@ mod tests {
             id: Uuid::new_v4(),
             name: "SSH".into(),
             credential_id: None,
+            named_credential_id: None,
+            prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
                     host: "127.0.0.1".into(),
@@ -1740,6 +1865,8 @@ mod tests {
                     id,
                     name: "SSH".into(),
                     credential_id: None,
+                    named_credential_id: None,
+                    prompt_for_password: false,
                     target: SessionTarget::Ssh(SshSettings {
                         connection: ConnectionSettings {
                             host: "example.test".into(),
@@ -1858,6 +1985,8 @@ mod tests {
             id: Uuid::new_v4(),
             name: "SSH".into(),
             credential_id: Some(Uuid::new_v4()),
+            named_credential_id: None,
+            prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
                     host: "example.test".into(),

@@ -98,6 +98,11 @@ pub enum Event {
         host: String,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
     },
+    Password {
+        host: String,
+        username: String,
+        reply: oneshot::Sender<Option<Zeroizing<String>>>,
+    },
     Connected {
         compressed: bool,
     },
@@ -133,6 +138,7 @@ pub struct SshClient(Runtime);
 pub struct Endpoint {
     pub settings: SshSettings,
     pub password: Option<Zeroizing<String>>,
+    pub prompt_for_password: bool,
 }
 
 impl SshClient {
@@ -152,7 +158,11 @@ impl SshClient {
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Connection {
         self.connect_via(
-            Endpoint { settings, password },
+            Endpoint {
+                settings,
+                password,
+                prompt_for_password: false,
+            },
             Vec::new(),
             known_hosts,
             size,
@@ -366,7 +376,7 @@ async fn exchange(
     }
 }
 
-fn credentials(settings: &SshSettings, password: Option<&str>) -> Result<(), SshError> {
+fn credentials(settings: &SshSettings, has_password: bool) -> Result<(), SshError> {
     if settings
         .connection
         .username
@@ -375,7 +385,7 @@ fn credentials(settings: &SshSettings, password: Option<&str>) -> Result<(), Ssh
     {
         return Err(SshError::MissingUser);
     }
-    if matches!(settings.auth, SshAuth::Password) && password.is_none_or(str::is_empty) {
+    if matches!(settings.auth, SshAuth::Password) && !has_password {
         return Err(SshError::MissingPassword);
     }
     Ok(())
@@ -500,14 +510,21 @@ fn compression_preferences(enabled: bool) -> Cow<'static, [compression::Name]> {
 }
 
 async fn open_endpoint(
-    Endpoint { settings, password }: Endpoint,
+    Endpoint {
+        settings,
+        mut password,
+        prompt_for_password,
+    }: Endpoint,
     upstream: Option<&client::Handle<Handler>>,
     routes: tunnels::RemoteRoutes,
     paths: &KnownHosts,
     events: &Events,
 ) -> Result<(client::Handle<Handler>, Option<RootTransport>, bool), SshError> {
     let limit = Duration::from_secs(15);
-    credentials(&settings, password.as_ref().map(|value| value.as_str()))?;
+    credentials(
+        &settings,
+        prompt_for_password || password.as_ref().is_some_and(|secret| !secret.is_empty()),
+    )?;
     let address = settings.connection;
     let host = host_token(&address.host, address.port)?;
     let mut config = client::Config {
@@ -558,10 +575,26 @@ async fn open_endpoint(
         let (session, root) = timed_handshake(stream, config, handler, trust_state, limit).await?;
         (session, Some(root))
     };
+    let username = address.username.ok_or(SshError::MissingUser)?;
+    if prompt_for_password && matches!(settings.auth, SshAuth::Password) {
+        let (reply, receiver) = oneshot::channel();
+        events
+            .send(Event::Password {
+                host: host.clone(),
+                username: username.clone(),
+                reply,
+            })
+            .await?;
+        password = receiver
+            .await
+            .ok()
+            .flatten()
+            .filter(|secret| !secret.is_empty());
+    }
     authenticate(
         &mut session,
         &host,
-        &address.username.ok_or(SshError::MissingUser)?,
+        &username,
         settings.auth,
         password,
         events,
@@ -817,20 +850,20 @@ mod tests {
             tunnels: Vec::new(),
         };
         assert!(matches!(
-            credentials(&settings, None),
+            credentials(&settings, false),
             Err(SshError::MissingUser)
         ));
         settings.connection.username = Some("tester".into());
         assert!(matches!(
-            credentials(&settings, None),
+            credentials(&settings, false),
             Err(SshError::MissingPassword)
         ));
-        assert!(credentials(&settings, Some("test-password")).is_ok());
+        assert!(credentials(&settings, true).is_ok());
         settings.auth = SshAuth::Key {
             key_path: "id_ed25519".into(),
         };
-        assert!(credentials(&settings, None).is_ok());
+        assert!(credentials(&settings, false).is_ok());
         settings.auth = SshAuth::Agent;
-        assert!(credentials(&settings, None).is_ok());
+        assert!(credentials(&settings, false).is_ok());
     }
 }

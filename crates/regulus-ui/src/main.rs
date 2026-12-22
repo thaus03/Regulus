@@ -4,6 +4,7 @@
 )]
 
 mod app;
+mod credentials;
 mod design;
 mod editor;
 mod instance;

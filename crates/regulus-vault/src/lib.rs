@@ -2,7 +2,11 @@ mod format;
 #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
 mod keyring;
 
-use std::{collections::BTreeMap, fs, io, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    fs, io,
+    path::{Path, PathBuf},
+};
 
 use regulus_core::{Uuid, write_atomic};
 use zeroize::Zeroizing;
@@ -10,6 +14,19 @@ use zeroize::Zeroizing;
 use crate::format::Kdf;
 
 type Secrets = BTreeMap<Uuid, Zeroizing<String>>;
+
+pub struct NamedCredential {
+    pub name: String,
+    pub username: String,
+    pub domain: Option<String>,
+    pub password: Zeroizing<String>,
+}
+
+#[derive(Default)]
+struct Contents {
+    private: Secrets,
+    named: BTreeMap<Uuid, NamedCredential>,
+}
 
 #[derive(Debug, thiserror::Error)]
 pub enum VaultError {
@@ -39,7 +56,8 @@ pub struct Vault {
 struct Unlocked {
     kdf: Kdf,
     key: Zeroizing<[u8; 32]>,
-    secrets: Secrets,
+    contents: Contents,
+    version: u8,
 }
 
 impl Vault {
@@ -60,15 +78,24 @@ impl Vault {
 
     pub fn create(&mut self, password: &str) -> Result<(), VaultError> {
         let (kdf, key) = new_key(password)?;
-        let secrets = Secrets::new();
-        write_atomic(&self.path, &format::seal(&kdf, &key, &secrets)?, false)?;
-        self.unlocked = Some(Unlocked { kdf, key, secrets });
+        let contents = Contents::default();
+        let version = format::V2;
+        write_atomic(
+            &self.path,
+            &format::seal(&kdf, &key, &contents, version)?,
+            false,
+        )?;
+        self.unlocked = Some(Unlocked {
+            kdf,
+            key,
+            contents,
+            version,
+        });
         Ok(())
     }
 
     pub fn unlock(&mut self, password: &str) -> Result<(), VaultError> {
-        let (kdf, key, secrets) = format::open(&fs::read(&self.path)?, password)?;
-        self.unlocked = Some(Unlocked { kdf, key, secrets });
+        self.unlocked = Some(format::open(&fs::read(&self.path)?, password)?);
         Ok(())
     }
 
@@ -78,7 +105,11 @@ impl Vault {
 
     pub fn get_password(&self, id: Uuid) -> Result<Option<&str>, VaultError> {
         let state = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
-        Ok(state.secrets.get(&id).map(|secret| secret.as_str()))
+        Ok(state
+            .contents
+            .private
+            .get(&id)
+            .map(|secret| secret.as_str()))
     }
 
     pub fn set_password(
@@ -87,10 +118,13 @@ impl Vault {
         password: Zeroizing<String>,
     ) -> Result<(), VaultError> {
         let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
-        let previous = state.secrets.insert(id, password);
-        if let Err(error) = state.save(&self.path) {
-            state.secrets.remove(&id);
-            state.secrets.extend(previous.map(|secret| (id, secret)));
+        let previous = state.contents.private.insert(id, password);
+        if let Err(error) = state.save(&self.path, state.version) {
+            state.contents.private.remove(&id);
+            state
+                .contents
+                .private
+                .extend(previous.map(|secret| (id, secret)));
             return Err(error);
         }
         Ok(())
@@ -98,10 +132,10 @@ impl Vault {
 
     pub fn remove_password(&mut self, id: Uuid) -> Result<(), VaultError> {
         let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
-        if let Some(previous) = state.secrets.remove(&id)
-            && let Err(error) = state.save(&self.path)
+        if let Some(previous) = state.contents.private.remove(&id)
+            && let Err(error) = state.save(&self.path, state.version)
         {
-            state.secrets.insert(id, previous);
+            state.contents.private.insert(id, previous);
             return Err(error);
         }
         Ok(())
@@ -110,22 +144,81 @@ impl Vault {
     pub fn change_master_password(&mut self, password: &str) -> Result<(), VaultError> {
         let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
         let (kdf, key) = new_key(password)?;
-        write_atomic(&self.path, &format::seal(&kdf, &key, &state.secrets)?, true)?;
+        write_atomic(
+            &self.path,
+            &format::seal(&kdf, &key, &state.contents, state.version)?,
+            true,
+        )?;
         state.kdf = kdf;
         state.key = key;
+        Ok(())
+    }
+
+    pub fn named_credentials(&self) -> Result<&BTreeMap<Uuid, NamedCredential>, VaultError> {
+        let state = self.unlocked.as_ref().ok_or(VaultError::Locked)?;
+        Ok(&state.contents.named)
+    }
+
+    pub fn set_named_credential(
+        &mut self,
+        id: Uuid,
+        credential: NamedCredential,
+    ) -> Result<(), VaultError> {
+        let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
+        let previous = state.contents.named.insert(id, credential);
+        if let Err(error) = state.save(&self.path, format::V2) {
+            state.contents.named.remove(&id);
+            state
+                .contents
+                .named
+                .extend(previous.map(|credential| (id, credential)));
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn remove_named_credential(&mut self, id: Uuid) -> Result<(), VaultError> {
+        let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
+        if let Some(credential) = state.contents.named.remove(&id)
+            && let Err(error) = state.save(&self.path, format::V2)
+        {
+            state.contents.named.insert(id, credential);
+            return Err(error);
+        }
         Ok(())
     }
 }
 
 impl Unlocked {
-    fn save(&self, path: &std::path::Path) -> Result<(), VaultError> {
-        write_atomic(
-            path,
-            &format::seal(&self.kdf, &self.key, &self.secrets)?,
-            true,
-        )?;
+    fn save(&mut self, path: &Path, version: u8) -> Result<(), VaultError> {
+        let sealed = format::seal(&self.kdf, &self.key, &self.contents, version)?;
+        if self.version == format::V1 && version == format::V2 {
+            backup_v1(path, &fs::read(path)?)?;
+        }
+        write_atomic(path, &sealed, true)?;
+        self.version = version;
         Ok(())
     }
+}
+
+fn backup_v1(path: &Path, original: &[u8]) -> io::Result<()> {
+    for index in 0u64.. {
+        let extension = if index == 0 {
+            "v1.bak".into()
+        } else {
+            format!("v1.{index}.bak")
+        };
+        let backup = path.with_extension(extension);
+        match write_atomic(&backup, original, false) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(backup)? == original {
+                    return Ok(());
+                }
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 
 fn new_key(password: &str) -> Result<(Kdf, Zeroizing<[u8; 32]>), VaultError> {
@@ -140,6 +233,54 @@ fn new_key(password: &str) -> Result<(Kdf, Zeroizing<[u8; 32]>), VaultError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn named() -> NamedCredential {
+        NamedCredential {
+            name: "Produção".into(),
+            username: "root".into(),
+            domain: Some("EXAMPLE".into()),
+            password: Zeroizing::new("named secret".into()),
+        }
+    }
+
+    #[test]
+    fn migrates_v1_only_on_first_named_write_and_preserves_encrypted_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let backup = path.with_extension("v1.bak");
+        let id = Uuid::new_v4();
+        let (kdf, key) = new_key("master").unwrap();
+        let mut contents = Contents::default();
+        contents
+            .private
+            .insert(id, Zeroizing::new("private".into()));
+        let original = format::seal(&kdf, &key, &contents, format::V1).unwrap();
+        fs::write(&path, &original).unwrap();
+        let mut vault = Vault::new(path.clone());
+        vault.unlock("master").unwrap();
+        assert!(vault.named_credentials().unwrap().is_empty());
+        assert!(!backup.exists());
+
+        fs::create_dir(&backup).unwrap();
+        assert!(vault.set_named_credential(id, named()).is_err());
+        assert_eq!(fs::read(&path).unwrap(), original);
+        assert!(vault.named_credentials().unwrap().is_empty());
+        fs::remove_dir(&backup).unwrap();
+
+        vault.set_named_credential(id, named()).unwrap();
+        assert_eq!(fs::read(&backup).unwrap(), original);
+        vault.change_master_password("new master").unwrap();
+        vault.lock();
+        vault.unlock("new master").unwrap();
+        assert_eq!(vault.get_password(id).unwrap(), Some("private"));
+        let credentials = vault.named_credentials().unwrap();
+        assert_eq!(credentials[&id].domain.as_deref(), Some("EXAMPLE"));
+        assert_eq!(credentials[&id].password.as_str(), "named secret");
+        vault.remove_password(id).unwrap();
+        assert!(vault.named_credentials().unwrap().contains_key(&id));
+        vault.remove_named_credential(id).unwrap();
+        assert_eq!(fs::read(backup).unwrap(), original);
+    }
 
     #[test]
     fn stores_and_removes_credentials_after_unlock() {
@@ -174,6 +315,27 @@ mod tests {
         vault.lock();
         vault.unlock("senha mestra").unwrap();
         assert_eq!(vault.get_password(id).unwrap(), None);
+    }
+
+    #[test]
+    fn reconversion_after_rollback_and_password_change_keeps_both_v1_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let (kdf, key) = new_key("master").unwrap();
+        let first = format::seal(&kdf, &key, &Contents::default(), format::V1).unwrap();
+        fs::write(&path, &first).unwrap();
+        let mut vault = Vault::new(path.clone());
+        vault.unlock("master").unwrap();
+        vault.set_named_credential(Uuid::new_v4(), named()).unwrap();
+        vault.lock();
+        fs::copy(path.with_extension("v1.bak"), &path).unwrap();
+        vault.unlock("master").unwrap();
+        vault.change_master_password("new master").unwrap();
+        let second = fs::read(&path).unwrap();
+        assert_ne!(first, second);
+        vault.set_named_credential(Uuid::new_v4(), named()).unwrap();
+        assert_eq!(fs::read(path.with_extension("v1.bak")).unwrap(), first);
+        assert_eq!(fs::read(path.with_extension("v1.1.bak")).unwrap(), second);
     }
 
     #[test]
