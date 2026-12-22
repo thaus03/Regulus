@@ -193,19 +193,32 @@ impl Unlocked {
     fn save(&mut self, path: &Path, version: u8) -> Result<(), VaultError> {
         let sealed = format::seal(&self.kdf, &self.key, &self.contents, version)?;
         if self.version == format::V1 && version == format::V2 {
-            let backup = path.with_extension("v1.bak");
-            let original = fs::read(path)?;
-            match write_atomic(&backup, &original, false) {
-                Err(error)
-                    if error.kind() == io::ErrorKind::AlreadyExists
-                        && fs::read(&backup)? == original => {}
-                result => result?,
-            }
+            backup_v1(path, &fs::read(path)?)?;
         }
         write_atomic(path, &sealed, true)?;
         self.version = version;
         Ok(())
     }
+}
+
+fn backup_v1(path: &Path, original: &[u8]) -> io::Result<()> {
+    for index in 0u64.. {
+        let extension = if index == 0 {
+            "v1.bak".into()
+        } else {
+            format!("v1.{index}.bak")
+        };
+        let backup = path.with_extension(extension);
+        match write_atomic(&backup, original, false) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read(backup)? == original {
+                    return Ok(());
+                }
+            }
+            result => return result,
+        }
+    }
+    unreachable!()
 }
 
 fn new_key(password: &str) -> Result<(Kdf, Zeroizing<[u8; 32]>), VaultError> {
@@ -302,6 +315,27 @@ mod tests {
         vault.lock();
         vault.unlock("senha mestra").unwrap();
         assert_eq!(vault.get_password(id).unwrap(), None);
+    }
+
+    #[test]
+    fn reconversion_after_rollback_and_password_change_keeps_both_v1_backups() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let (kdf, key) = new_key("master").unwrap();
+        let first = format::seal(&kdf, &key, &Contents::default(), format::V1).unwrap();
+        fs::write(&path, &first).unwrap();
+        let mut vault = Vault::new(path.clone());
+        vault.unlock("master").unwrap();
+        vault.set_named_credential(Uuid::new_v4(), named()).unwrap();
+        vault.lock();
+        fs::copy(path.with_extension("v1.bak"), &path).unwrap();
+        vault.unlock("master").unwrap();
+        vault.change_master_password("new master").unwrap();
+        let second = fs::read(&path).unwrap();
+        assert_ne!(first, second);
+        vault.set_named_credential(Uuid::new_v4(), named()).unwrap();
+        assert_eq!(fs::read(path.with_extension("v1.bak")).unwrap(), first);
+        assert_eq!(fs::read(path.with_extension("v1.1.bak")).unwrap(), second);
     }
 
     #[test]
