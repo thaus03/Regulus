@@ -24,6 +24,15 @@ enum Auth {
     Agent,
 }
 
+fn auth_method_label(method: Option<Auth>) -> &'static str {
+    match method {
+        Some(Auth::Password) => "Senha",
+        Some(Auth::Key) => "Chave SSH",
+        Some(Auth::Agent) => "Agente SSH",
+        None => "Credencial do cofre",
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum EditorTab {
     General,
@@ -327,18 +336,33 @@ impl SessionEditor {
         }
         ui.separator();
         ui.strong("Autenticação");
-        design::segmented(
-            ui,
-            &mut self.use_named_credential,
-            &[(false, "Autenticação própria"), (true, "Usar credencial…")],
-        );
-        if self.use_named_credential {
-            self.show_credential_selector(ui, entries, vault);
-        } else if self.protocol == Protocol::Ssh {
-            self.show_auth(ui);
-            if self.auth == Auth::Key {
-                text_field(ui, "Caminho da chave", &mut self.key_path, width);
+        let method_width = (width - ui.spacing().item_spacing.x) * 0.4;
+        let credential = ui
+            .horizontal_top(|ui| {
+                ui.vertical(|ui| self.show_auth_method(ui, method_width));
+                self.use_named_credential.then(|| {
+                    ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
+                        .inner
+                })
+            })
+            .inner;
+        match credential {
+            Some(Ok(Some(uses))) => {
+                ui.horizontal_wrapped(|ui| {
+                    ui.weak(format!(
+                        "{}  A senha é lida do cofre ao conectar.",
+                        icons::VAULT
+                    ));
+                    ui.weak(format!("·  Usada por {uses} host(s)"));
+                });
             }
+            Some(Err(message)) => {
+                ui.weak(message);
+            }
+            _ => {}
+        }
+        if !self.use_named_credential && self.protocol == Protocol::Ssh && self.auth == Auth::Key {
+            text_field(ui, "Caminho da chave", &mut self.key_path, width);
         }
         if self.accepts_password() {
             ui.weak("Senha (opcional)");
@@ -386,16 +410,18 @@ impl SessionEditor {
         ui: &mut egui::Ui,
         entries: &[Entry],
         vault: Option<&Vault>,
-    ) {
+    ) -> Result<Option<usize>, &'static str> {
         let Some(credentials) = vault.and_then(|vault| vault.named_credentials().ok()) else {
-            ui.weak("Abra o cofre para consultar ou escolher uma credencial.");
-            return;
+            return Err("Abra o cofre para consultar ou escolher uma credencial.");
         };
         let selected = self.named_credential_id.and_then(|id| credentials.get(&id));
         let label = |credential: &regulus_vault::NamedCredential| {
             format!("{} ({} · senha)", credential.name, credential.username)
         };
+        ui.weak("Credencial");
         egui::ComboBox::from_id_salt("named-credential")
+            .width(ui.available_width())
+            .truncate()
             .selected_text(selected.map_or_else(
                 || {
                     if self.named_credential_id.is_some() {
@@ -411,17 +437,13 @@ impl SessionEditor {
                     ui.selectable_value(&mut self.named_credential_id, Some(id), label(credential));
                 }
             });
-        if let Some(id) = self
+        if credentials.is_empty() {
+            return Err("Crie uma credencial em Cofre → Credenciais.");
+        }
+        Ok(self
             .named_credential_id
             .filter(|id| credentials.contains_key(id))
-        {
-            ui.weak(format!(
-                "Usada por {} host(s)",
-                crate::credentials::used_by(entries, id).len()
-            ));
-        } else if credentials.is_empty() {
-            ui.weak("Crie uma credencial em Cofre → Credenciais.");
-        }
+            .map(|id| crate::credentials::used_by(entries, id).len()))
     }
 
     fn show_jump_hosts(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
@@ -620,16 +642,43 @@ impl SessionEditor {
         });
     }
 
-    fn show_auth(&mut self, ui: &mut egui::Ui) -> egui::Response {
-        design::segmented(
-            ui,
-            &mut self.auth,
-            &[
-                (Auth::Password, "Senha"),
-                (Auth::Key, "Chave"),
-                (Auth::Agent, "Agente SSH"),
-            ],
-        )
+    fn show_auth_method(&mut self, ui: &mut egui::Ui, width: f32) -> egui::Response {
+        let mut method =
+            (!self.use_named_credential).then_some(if self.protocol == Protocol::Ssh {
+                self.auth
+            } else {
+                Auth::Password
+            });
+        let original = method;
+        ui.weak("Método");
+        let response = egui::ComboBox::from_id_salt("auth-method")
+            .width(width)
+            .selected_text(auth_method_label(method))
+            .show_ui(ui, |ui| {
+                let methods: &[_] = if self.protocol == Protocol::Ssh {
+                    &[
+                        Some(Auth::Password),
+                        Some(Auth::Key),
+                        Some(Auth::Agent),
+                        None,
+                    ]
+                } else {
+                    &[Some(Auth::Password), None]
+                };
+                for &option in methods {
+                    ui.selectable_value(&mut method, option, auth_method_label(option));
+                }
+            })
+            .response;
+        if method != original {
+            self.use_named_credential = method.is_none();
+            if self.protocol == Protocol::Ssh
+                && let Some(auth) = method
+            {
+                self.auth = auth;
+            }
+        }
+        response
     }
 
     fn accepts_password(&self) -> bool {
@@ -881,13 +930,13 @@ mod tests {
     }
 
     #[test]
-    fn authentication_segment_changes_selection_without_closing_the_modal() {
+    fn authentication_menu_selects_a_key_without_closing_the_modal() {
         let ctx = egui::Context::default();
         let modal_id = egui::Id::new("session_action");
         let mut editor = SessionEditor::new(None, None);
-        let mut frame = |events, raise_modal| {
-            let mut response = None;
-            let _ = ctx.run(
+        let mut frame = |events| {
+            let mut trigger = egui::Pos2::ZERO;
+            let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
@@ -897,33 +946,35 @@ mod tests {
                     ..Default::default()
                 },
                 |ctx| {
-                    let modal = egui::Modal::new(modal_id).show(ctx, |ui| editor.show_auth(ui));
-                    if raise_modal {
-                        ctx.move_to_top(modal.response.layer_id);
-                    }
-                    response = Some((modal.inner.rect, modal.should_close()));
+                    let modal = design::modal_with_popups(ctx, modal_id)
+                        .show(ctx, |ui| editor.show_auth_method(ui, 176.0));
+                    ctx.move_to_top(modal.response.layer_id);
+                    assert!(!modal.should_close());
+                    trigger = modal.inner.rect.center();
                 },
             );
-            response.unwrap()
+            let key = output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == "Chave SSH" => {
+                    Some(text.pos + text.galley.size() / 2.0)
+                }
+                _ => None,
+            });
+            (trigger, key)
         };
-        frame(vec![], false);
-        let rect = frame(vec![], true).0;
-        let pos = egui::pos2(rect.left() + 103.0, rect.center().y);
-        for pressed in [true, false] {
-            let (_, closed) = frame(
-                vec![
-                    egui::Event::PointerMoved(pos),
-                    egui::Event::PointerButton {
-                        pos,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-                false,
-            );
-            assert!(!closed);
-        }
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        frame(vec![]);
+        let (trigger, _) = frame(vec![]);
+        frame(click(trigger));
+        let (_, key) = frame(vec![]);
+        frame(click(key.expect("Chave SSH appears in the open menu")));
         assert!(editor.auth == Auth::Key);
     }
 
