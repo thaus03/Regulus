@@ -847,11 +847,23 @@ impl RegulusApp {
                 if name.is_empty() {
                     return Err("Informe o nome da pasta.".into());
                 }
+                let clears_last_default = default_credential_id.is_none()
+                    && crate::credentials::inherited(&config.entries, *parent).is_err();
                 let siblings = session_children(&mut config, *parent)?;
                 if let Some(id) = existing {
                     if let Some(Entry::Folder(folder)) =
                         siblings.iter_mut().find(|entry| entry.id() == *id)
                     {
+                        if clears_last_default && folder.default_credential_id.is_some() {
+                            let mut affected = Vec::new();
+                            collect_folder_inheritors(&folder.entries, "", &mut affected);
+                            if !affected.is_empty() {
+                                return Err(format!(
+                                    "Não é possível remover o padrão sem deixar estes hosts sem credencial: {}.",
+                                    affected.join(", ")
+                                ));
+                            }
+                        }
                         folder.name = name.into();
                         folder.default_credential_id = *default_credential_id;
                     }
@@ -1609,6 +1621,24 @@ fn session_children(config: &mut Config, parent: Option<Uuid>) -> Result<&mut Ve
         .ok_or_else(|| "A pasta não está mais disponível.".into())
 }
 
+fn collect_folder_inheritors(entries: &[Entry], prefix: &str, hosts: &mut Vec<String>) {
+    for entry in entries {
+        match entry {
+            Entry::Folder(folder) if folder.default_credential_id.is_none() => {
+                collect_folder_inheritors(
+                    &folder.entries,
+                    &format!("{prefix}{} / ", folder.name),
+                    hosts,
+                );
+            }
+            Entry::Session(session) if session.inherit_credential => {
+                hosts.push(format!("{prefix}{}", session.name));
+            }
+            _ => {}
+        }
+    }
+}
+
 fn saved_sessions(entries: &[Entry]) -> Vec<&Session> {
     let mut pending = vec![entries.iter()];
     let mut sessions = Vec::new();
@@ -1832,6 +1862,70 @@ mod tests {
         session.named_credential_id = Some(Uuid::new_v4());
         let mut dialog = Dialog::Session(Box::new(SessionEditor::new(None, Some(&session))));
         assert!(app.submit_dialog(&mut dialog).is_err());
+    }
+
+    #[test]
+    fn clearing_folder_default_preserves_inherited_hosts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut host = jump_session("Web 01", Vec::new());
+        host.inherit_credential = true;
+        let parent = Uuid::new_v4();
+        let folder = Uuid::new_v4();
+        let child = Uuid::new_v4();
+        let credential = Uuid::new_v4();
+        let mut app = RegulusApp {
+            config: Config {
+                entries: vec![Entry::Folder(Folder {
+                    id: parent,
+                    name: "Produção".into(),
+                    default_credential_id: None,
+                    entries: vec![Entry::Folder(Folder {
+                        id: folder,
+                        name: "Web".into(),
+                        default_credential_id: Some(credential),
+                        entries: vec![Entry::Folder(Folder {
+                            id: child,
+                            name: "Front".into(),
+                            default_credential_id: None,
+                            entries: vec![Entry::Session(host.clone())],
+                        })],
+                    })],
+                })],
+            },
+            config_path: Some(dir.path().join("sessions.toml")),
+            ..Default::default()
+        };
+        let mut clear = Dialog::Folder {
+            parent: Some(parent),
+            existing: Some(folder),
+            name: "Web".into(),
+            default_credential_id: None,
+        };
+        assert!(
+            app.submit_dialog(&mut clear)
+                .unwrap_err()
+                .contains("Front / Web 01")
+        );
+        assert_eq!(
+            crate::credentials::reference(&host, &app.config.entries)
+                .unwrap()
+                .unwrap()
+                .0,
+            credential
+        );
+
+        let mut clear_parent = Dialog::Folder {
+            parent: None,
+            existing: Some(parent),
+            name: "Produção".into(),
+            default_credential_id: Some(credential),
+        };
+        assert!(app.submit_dialog(&mut clear_parent).unwrap());
+        assert!(app.submit_dialog(&mut clear).unwrap());
+        assert_eq!(
+            crate::credentials::reference(&host, &app.config.entries).unwrap(),
+            Some((credential, Some("Produção".into())))
+        );
     }
 
     #[test]
