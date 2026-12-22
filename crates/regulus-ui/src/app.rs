@@ -613,13 +613,7 @@ impl RegulusApp {
                         })
                         .unwrap_or("Raiz");
                     let height = (ctx.content_rect().height() - 180.0).max(70.0);
-                    egui::ScrollArea::vertical()
-                        .max_height(height)
-                        .min_scrolled_height(height)
-                        .show(ui, |ui| {
-                            editor.show(ui, folder, &self.config.entries);
-                            ui.add_space(8.0);
-                        });
+                    editor.show(ui, folder, &self.config.entries, height);
                     "Salvar host"
                 }
                 Dialog::Import(step) => {
@@ -758,10 +752,13 @@ impl RegulusApp {
         let mut config = self.config.clone();
         let mut new_credential = None;
         let mut selected = self.selected;
-        match &*dialog {
+        match dialog {
             Dialog::Import(_) => unreachable!(),
             Dialog::Session(editor) => {
-                let mut session = editor.session()?;
+                let mut session = editor.session().map_err(|error| {
+                    editor.show_session_error(&error);
+                    error.message
+                })?;
                 let credential = editor.password().map(|password| (Uuid::new_v4(), password));
                 if let Some((id, _)) = credential {
                     session.credential_id = Some(id);
@@ -781,6 +778,7 @@ impl RegulusApp {
                             Entry::Folder(_) => None,
                         });
                     if !previous.is_some_and(|previous| error.same_issue(&previous)) {
+                        editor.show_jump_error();
                         return Err(format!("Rota SSH de «{}» inválida: {error}", session.name));
                     }
                 }
