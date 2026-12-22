@@ -1,5 +1,5 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -28,6 +28,7 @@ pub struct RdpTabs {
     active: Option<Uuid>,
     rename: Option<(Uuid, String)>,
     system_client_confirmation: Option<RdpSettings>,
+    portable_dir: Option<PathBuf>,
     #[cfg(windows)]
     native_window: windows_sys::Win32::Foundation::HWND,
 }
@@ -130,6 +131,13 @@ fn local_clipboard_text() -> Result<Option<String>, arboard::Error> {
 }
 
 impl RdpTabs {
+    pub fn new(portable_dir: Option<&Path>) -> Self {
+        Self {
+            portable_dir: portable_dir.map(Path::to_path_buf),
+            ..Self::default()
+        }
+    }
+
     pub fn open(
         &mut self,
         ctx: &egui::Context,
@@ -338,7 +346,8 @@ impl RdpTabs {
     pub fn prompt(&mut self, ctx: &egui::Context, error: &mut Option<String>) -> bool {
         if self.system_client_confirmation.is_some() {
             if let Some(settings) = confirm_system_client(ctx, &mut self.system_client_confirmation)
-                && let Err(err) = regulus_rdp::launch_system_client(&settings)
+                && let Err(err) =
+                    regulus_rdp::launch_system_client(&settings, self.portable_dir.as_deref())
             {
                 *error = Some(err.to_string());
             }
@@ -394,7 +403,7 @@ fn request_system_client(
         *confirmation = Some(settings.clone());
         Ok(())
     } else {
-        regulus_rdp::launch_system_client(settings)
+        regulus_rdp::launch_system_client(settings, None)
     }
 }
 

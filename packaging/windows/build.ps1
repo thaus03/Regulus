@@ -1,6 +1,7 @@
 param(
     [Parameter(Mandatory)] [string] $Version,
-    [Parameter(Mandatory)] [string] $OutputDirectory
+    [Parameter(Mandatory)] [string] $OutputDirectory,
+    [switch] $PortableZip
 )
 
 $ErrorActionPreference = 'Stop'
@@ -27,6 +28,20 @@ try {
     wix build -arch x64 -d "Version=$Version" -d "RegulusExe=$binary" -d "LicensePath=$license" -d "IconPath=$icon" `
         -out $msi (Join-Path $PSScriptRoot 'regulus.wxs')
     if ($LASTEXITCODE -ne 0) { throw 'WiX build failed' }
+
+    if ($PortableZip) {
+        Add-Type -AssemblyName System.IO.Compression.FileSystem
+        $zip = Join-Path $output "Regulus-$Version-x86_64-portable.zip"
+        if (Test-Path -LiteralPath $zip) { Remove-Item -LiteralPath $zip }
+        $archive = [System.IO.Compression.ZipFile]::Open($zip, [System.IO.Compression.ZipArchiveMode]::Create)
+        try {
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $binary, 'regulus.exe')
+            [void]($archive.CreateEntry('portable'))
+            [void][System.IO.Compression.ZipFileExtensions]::CreateEntryFromFile($archive, $license, 'LICENSE')
+        } finally {
+            $archive.Dispose()
+        }
+    }
 } finally {
     Pop-Location
 }

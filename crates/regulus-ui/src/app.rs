@@ -25,6 +25,7 @@ use crate::{
 
 #[derive(Default)]
 pub struct RegulusApp {
+    portable: bool,
     config: Config,
     config_path: Option<PathBuf>,
     vault: Option<Vault>,
@@ -136,8 +137,12 @@ fn search_id() -> egui::Id {
 }
 
 impl RegulusApp {
-    pub fn load(dir: &Path, ctx: &egui::Context) -> Self {
-        let mut app = Self::default();
+    pub fn load(dir: &Path, portable: bool, ctx: &egui::Context) -> Self {
+        let mut app = Self {
+            portable,
+            rdp: RdpTabs::new(portable.then_some(dir)),
+            ..Self::default()
+        };
         let path = dir.join("sessions.toml");
         match Config::load(&path) {
             Ok(config) => {
@@ -974,7 +979,9 @@ impl RegulusApp {
                 ui.close();
             }
             #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
-            if vault_menu_item(ui, icons::KEY, "Esquecer senha lembrada").clicked() {
+            if !self.portable
+                && vault_menu_item(ui, icons::KEY, "Esquecer senha lembrada").clicked()
+            {
                 if let Err(error) = vault.forget_master_password() {
                     self.error = Some(error.to_string());
                 }
@@ -1396,7 +1403,7 @@ impl eframe::App for RegulusApp {
         if let Some(dialog) = &mut self.vault_dialog
             && let Some(vault) = &mut self.vault
         {
-            if dialog.show(ctx, vault, &mut self.error) {
+            if dialog.show(ctx, vault, &mut self.error, self.portable) {
                 self.vault_dialog = None;
                 if let Some(id) = self.ssh_after_unlock.take()
                     && vault.is_unlocked()

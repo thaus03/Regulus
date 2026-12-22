@@ -55,15 +55,21 @@ fn freerdp_args(settings: &RdpSettings) -> Vec<String> {
     args
 }
 
-pub fn launch_system_client(settings: &RdpSettings) -> Result<(), RdpError> {
+pub fn launch_system_client(
+    settings: &RdpSettings,
+    portable_dir: Option<&std::path::Path>,
+) -> Result<(), RdpError> {
     #[cfg(windows)]
     {
         use std::io::Write as _;
         let failed = |_| RdpError::new("Não foi possível preparar o arquivo temporário do mstsc.");
-        let mut file = tempfile::Builder::new()
-            .suffix(".rdp")
-            .tempfile()
-            .map_err(failed)?;
+        let mut builder = tempfile::Builder::new();
+        builder.suffix(".rdp");
+        let mut file = match portable_dir {
+            Some(dir) => builder.tempfile_in(dir),
+            None => builder.tempfile(),
+        }
+        .map_err(failed)?;
         let data: Vec<_> = std::iter::once(0xfeff)
             .chain(windows_profile(settings).encode_utf16())
             .flat_map(u16::to_le_bytes)
@@ -82,6 +88,7 @@ pub fn launch_system_client(settings: &RdpSettings) -> Result<(), RdpError> {
     }
     #[cfg(target_os = "linux")]
     {
+        let _ = portable_dir;
         let args = freerdp_args(settings);
         for executable in [
             "xfreerdp",
@@ -110,7 +117,7 @@ pub fn launch_system_client(settings: &RdpSettings) -> Result<(), RdpError> {
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = settings;
+        let _ = (settings, portable_dir);
         Err(RdpError::new(
             "Cliente RDP do sistema não disponível nesta plataforma.",
         ))
