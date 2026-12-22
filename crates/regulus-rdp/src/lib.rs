@@ -1,8 +1,10 @@
 mod clipboard;
+mod diagnostic;
 mod fallback;
 mod trust;
 
 use std::{
+    io::Write as _,
     path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -52,8 +54,33 @@ type Result<T> = std::result::Result<T, RdpError>;
 type Transport = TokioFramed<TlsStream<TcpStream>>;
 
 #[derive(Debug, thiserror::Error)]
-#[error("{0}")]
-pub struct RdpError(pub(crate) &'static str);
+#[error("{message}")]
+pub struct RdpError {
+    message: &'static str,
+    details: Option<String>,
+}
+
+impl RdpError {
+    const fn new(message: &'static str) -> Self {
+        Self {
+            message,
+            details: None,
+        }
+    }
+
+    fn at(mut self, phase: &str) -> Self {
+        self.details = Some(phase.into());
+        self
+    }
+
+    fn caused_by(self, phase: &str, cause: &(dyn std::error::Error + 'static)) -> Self {
+        self.at(&format!("{phase}: {}", diagnostic::cause_chain(cause)))
+    }
+
+    pub fn details(&self) -> Option<&str> {
+        self.details.as_deref()
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Size {
@@ -94,7 +121,7 @@ pub enum Event {
     },
     Clipboard(String),
     ClipboardUnavailable(&'static str),
-    Closed(String),
+    Closed(Option<RdpError>),
 }
 
 pub enum Command {
@@ -172,9 +199,10 @@ impl CertificateApproval {
         if let (Some(saved), Some(temporary)) = (&saved, temporary)
             && saved != temporary
         {
-            return Err(RdpError(
-                "O certificado RDP mudou. A conexão foi bloqueada.",
-            ));
+            return Err(
+                RdpError::new("O certificado RDP mudou. A conexão foi bloqueada.")
+                    .at("Confiança do certificado"),
+            );
         }
         Ok(saved.or_else(|| temporary.cloned()))
     }
@@ -236,10 +264,11 @@ impl RdpClient {
                     .enable_all()
                     .build()
                 else {
-                    notify(
+                    close(
                         &tx,
                         &wake,
-                        Event::Closed("Não foi possível inicializar o runtime RDP.".into()),
+                        Err(RdpError::new("Não foi possível inicializar o runtime RDP.")
+                            .at("Inicialização do cliente")),
                     );
                     return;
                 };
@@ -251,13 +280,11 @@ impl RdpClient {
                     run(framed, result, rx, &tx, &frames_tx, &wake, keyboard_layout).await
                 };
                 runtime.block_on(async {
-                tokio::select! {
-                    _ = cancel_rx => {},
-                    result = session => notify(&tx, &wake, Event::Closed(result.err().map_or_else(
-                        || "Sessão RDP encerrada.".into(), |error| error.to_string(),
-                    ))),
-                }
-            });
+                    tokio::select! {
+                        _ = cancel_rx => {},
+                        result = session => close(&tx, &wake, result),
+                    }
+                });
             })?;
         Ok(Connection {
             events,
@@ -273,6 +300,14 @@ fn notify(tx: &mpsc::UnboundedSender<Event>, wake: &impl Fn(), event: Event) {
     if tx.send(event).is_ok() {
         wake();
     }
+}
+
+fn close(tx: &mpsc::UnboundedSender<Event>, wake: &impl Fn(), result: Result<()>) {
+    let error = result.err();
+    if let Some(details) = error.as_ref().and_then(RdpError::details) {
+        let _ = writeln!(std::io::stderr(), "RDP: {details}");
+    }
+    notify(tx, wake, Event::Closed(error));
 }
 
 #[allow(deprecated)]
@@ -374,19 +409,21 @@ async fn establish(
     let host = rdp_host(&settings.connection.host);
     let port = settings.connection.port;
     let endpoint = &approval.endpoint;
-    let pin = pins
-        .lock()
-        .await
-        .get(endpoint)
-        .map_err(|_| RdpError("Não foi possível ler os certificados RDP salvos."))?;
+    let pin = pins.lock().await.get(endpoint).map_err(|_| {
+        RdpError::new("Não foi possível ler os certificados RDP salvos.")
+            .at("Confiança do certificado")
+    })?;
     let pin = approval.effective_pin(pin)?;
     let tcp = timeout(NETWORK_TIMEOUT, TcpStream::connect((host, port)))
         .await
-        .map_err(|_| RdpError("Tempo limite ao conectar ao servidor RDP."))?
-        .map_err(|_| RdpError("Não foi possível conectar ao servidor RDP."))?;
-    let local = tcp
-        .local_addr()
-        .map_err(|_| RdpError("Endereço local RDP indisponível."))?;
+        .map_err(|_| RdpError::new("Tempo limite ao conectar ao servidor RDP.").at("Conexão TCP"))?
+        .map_err(|error| {
+            RdpError::new("Não foi possível conectar ao servidor RDP.")
+                .caused_by("Conexão TCP", &error)
+        })?;
+    let local = tcp.local_addr().map_err(|error| {
+        RdpError::new("Endereço local RDP indisponível.").caused_by("Conexão TCP", &error)
+    })?;
     let config = connector_config(&settings, size, keyboard_layout);
     let mut connector = ClientConnector::new(config.clone(), local);
     connector.attach_static_channel(CliprdrClient::new(Box::new(Clipboard::default())));
@@ -398,19 +435,22 @@ async fn establish(
         NETWORK_TIMEOUT,
         ironrdp_tokio::connect_begin(&mut framed, &mut connector),
     )
-    .await
-    .map_err(|_| RdpError("Tempo limite na negociação RDP."))?
-    .map_err(|_| RdpError("O servidor não negociou RDP com TLS e NLA/CredSSP."))?;
+    .await;
+    let negotiation_error = || RdpError::new("O servidor não negociou RDP com TLS e NLA/CredSSP.");
+    let negotiation_phase = || format!("Negociação RDP / {}", connector.state().name());
+    let begin = begin
+        .map_err(|_| RdpError::new("Tempo limite na negociação RDP.").at(&negotiation_phase()))?
+        .map_err(|error| negotiation_error().caused_by(&negotiation_phase(), &error))?;
     if !matches!(connector.state, ClientConnectorState::EnhancedSecurityUpgrade { selected_protocol, .. }
         if matches!(selected_protocol, SecurityProtocol::HYBRID | SecurityProtocol::HYBRID_EX))
     {
-        return Err(RdpError(
-            "O servidor não negociou RDP com TLS e NLA/CredSSP.",
-        ));
+        return Err(negotiation_error().at(&negotiation_phase()));
     }
     let (tcp, leftover) = framed.into_inner();
     if !leftover.is_empty() {
-        return Err(RdpError("Dados inesperados antes da negociação TLS."));
+        return Err(
+            RdpError::new("Dados inesperados antes da negociação TLS.").at("Negociação RDP")
+        );
     }
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = Arc::new(Verifier {
@@ -420,40 +460,43 @@ async fn establish(
     });
     let tls_config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .map_err(|_| RdpError("Configuração TLS indisponível."))?
+        .map_err(|_| RdpError::new("Configuração TLS indisponível.").at("Configuração TLS"))?
         .dangerous()
         .with_custom_certificate_verifier(verifier.clone())
         .with_no_client_auth();
     let server_name = ServerName::try_from(host.to_owned())
-        .map_err(|_| RdpError("Nome de servidor RDP inválido."))?;
+        .map_err(|_| RdpError::new("Nome de servidor RDP inválido.").at("Configuração TLS"))?;
     let tls = timeout(
         NETWORK_TIMEOUT,
         TlsConnector::from(Arc::new(tls_config)).connect(server_name, tcp),
     )
     .await
-    .map_err(|_| RdpError("Tempo limite na negociação TLS."))?
-    .map_err(|_| {
+    .map_err(|_| RdpError::new("Tempo limite na negociação TLS.").at("Handshake TLS"))?
+    .map_err(|error| {
         if verifier.changed() {
-            RdpError("O certificado RDP mudou. A conexão foi bloqueada.")
+            RdpError::new("O certificado RDP mudou. A conexão foi bloqueada.")
         } else {
-            RdpError("Falha na verificação TLS do servidor RDP.")
+            RdpError::new("Falha na verificação TLS do servidor RDP.")
         }
+        .caused_by("Handshake TLS", &error)
     })?;
     let cert = tls
         .get_ref()
         .1
         .peer_certificates()
         .and_then(|certs| certs.first())
-        .ok_or(RdpError("O servidor não apresentou um certificado TLS."))?;
+        .ok_or_else(|| {
+            RdpError::new("O servidor não apresentou um certificado TLS.").at("Certificado TLS")
+        })?;
     let fingerprint = fingerprint(cert.as_ref());
     let cert = x509_cert::Certificate::from_der(cert.as_ref())
-        .map_err(|_| RdpError("Certificado RDP inválido."))?;
+        .map_err(|_| RdpError::new("Certificado RDP inválido.").at("Certificado TLS"))?;
     let key = cert
         .tbs_certificate
         .subject_public_key_info
         .subject_public_key
         .as_bytes()
-        .ok_or(RdpError("Chave pública TLS inválida."))?
+        .ok_or_else(|| RdpError::new("Chave pública TLS inválida.").at("Certificado TLS"))?
         .to_vec();
     let choice = if verifier.pin.is_none() {
         let (reply, choice) = oneshot::channel();
@@ -466,11 +509,9 @@ async fn establish(
                 reply,
             },
         );
-        Some(
-            choice
-                .await
-                .map_err(|_| RdpError("Certificado RDP não aceito."))?,
-        )
+        Some(choice.await.map_err(|_| {
+            RdpError::new("Certificado RDP não aceito.").at("Confiança do certificado")
+        })?)
     } else {
         None
     };
@@ -482,7 +523,8 @@ async fn establish(
             matches!(choice, Some(Trust::Always)),
         )
         .map_err(|_| {
-            RdpError("Não foi possível confirmar o certificado RDP. Ele pode ter mudado.")
+            RdpError::new("Não foi possível confirmar o certificado RDP. Ele pode ter mudado.")
+                .at("Confiança do certificado")
         })?;
     if matches!(choice, Some(Trust::Once)) {
         let _ = approval.fingerprint.set(fingerprint);
@@ -493,6 +535,8 @@ async fn establish(
     };
     drop(password);
     let upgraded = ironrdp_tokio::mark_as_upgraded(begin, &mut connector);
+    let initial_state = connector.state().name();
+    let finalize_phase = || format!("Finalização RDP / estado inicial: {initial_state}");
     let mut framed = TokioFramed::new(tls);
     let mut result = timeout(
         NETWORK_TIMEOUT,
@@ -507,15 +551,18 @@ async fn establish(
         ),
     )
     .await
-    .map_err(|_| RdpError("Tempo limite durante a autenticação RDP."))?
+    .map_err(|_| RdpError::new("Tempo limite durante a autenticação RDP.").at(&finalize_phase()))?
     .and_then(connector::ConnectionOutcome::into_connected)
-    .map_err(|_| RdpError("Falha na autenticação NLA ou na inicialização da sessão RDP."))?;
+    .map_err(|error| {
+        RdpError::new("Falha na autenticação NLA ou na inicialização da sessão RDP.")
+            .caused_by(&finalize_phase(), &error)
+    })?;
     result.activation_factory =
         ConnectionActivationFactory::new(config, result.io_channel_id, result.user_channel_id);
     Ok((framed, result))
 }
 
-const SESSION_ERROR: RdpError = RdpError("Falha no protocolo da sessão RDP.");
+const SESSION_ERROR: RdpError = RdpError::new("Falha no protocolo da sessão RDP.");
 
 async fn run(
     mut framed: Transport,
@@ -577,19 +624,19 @@ async fn run(
                     }
                 }
                 Some(Command::PasteRemote(modifiers)) => paste_keys(&mut stage, &mut image, &mut input, modifiers, paste_key)?,
-                Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|_| SESSION_ERROR)?,
+                Some(Command::Input(operations)) => stage.process_fastpath_input(&mut image, &input.apply(operations)).map_err(|error| SESSION_ERROR.caused_by("Entrada Fast-Path", &error))?,
                 Some(Command::SynchronizeKeyboard(locks)) => {
                     let keys = lock_sync.events(&input, locks);
-                    stage.process_fastpath_input(&mut image, &keys).map_err(|_| SESSION_ERROR)?
+                    stage.process_fastpath_input(&mut image, &keys).map_err(|error| SESSION_ERROR.caused_by("Sincronização do teclado", &error))?
                 }
                 Some(Command::ReleaseInput) => {
                     lock_sync.reset();
-                    stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|_| SESSION_ERROR)?
+                    stage.process_fastpath_input(&mut image, &input.release_all()).map_err(|error| SESSION_ERROR.caused_by("Liberação de teclas", &error))?
                 }
             },
             packet = framed.read_pdu() => {
-                let (action, data) = packet.map_err(|_| RdpError("O servidor RDP fechou a conexão."))?;
-                stage.process(&mut image, action, &data, framed.last_read_at()).map_err(|_| SESSION_ERROR)?
+                let (action, data) = packet.map_err(|error| RdpError::new("O servidor RDP fechou a conexão.").caused_by("Leitura de PDU", &error))?;
+                stage.process(&mut image, action, &data, framed.last_read_at()).map_err(|error| SESSION_ERROR.caused_by("Processamento de PDU na sessão ativa", &error))?
             }
             () = tokio::time::sleep_until(clipboard.pending_paste.map_or_else(Instant::now, |paste| paste.deadline)), if clipboard.pending_paste.is_some() => {
                 clipboard.pending_paste = None;
@@ -616,7 +663,7 @@ async fn run(
                         reactivate(&mut framed, &mut stage, &result.activation_factory),
                     )
                     .await
-                    .map_err(|_| SESSION_ERROR)??;
+                    .map_err(|_| SESSION_ERROR.at("Reativação: tempo limite"))??;
                     dirty = true;
                 }
                 _ => {}
@@ -707,7 +754,7 @@ fn paste_keys(
 ) -> Result<Vec<ActiveStageOutput>> {
     stage
         .process_fastpath_input(image, paste_key_events(input, modifiers, key).as_ref())
-        .map_err(|_| SESSION_ERROR)
+        .map_err(|error| SESSION_ERROR.caused_by("Colar: entrada Fast-Path", &error))
 }
 
 fn paste_key_events(
@@ -749,7 +796,7 @@ fn paste_key_events(
 
 fn new_image(size: DesktopSize) -> Result<DecodedImage> {
     if size.width == 0 || size.height == 0 || size.width > 8192 || size.height > 4320 {
-        return Err(RdpError("Resolução RDP inválida."));
+        return Err(RdpError::new("Resolução RDP inválida.").at("Inicialização da imagem"));
     }
     Ok(DecodedImage::new(
         PixelFormat::RgbA32,
@@ -761,8 +808,8 @@ fn new_image(size: DesktopSize) -> Result<DecodedImage> {
 async fn write(framed: &mut Transport, frame: &[u8]) -> Result<()> {
     timeout(NETWORK_TIMEOUT, framed.write_all(frame))
         .await
-        .map_err(|_| SESSION_ERROR)?
-        .map_err(|_| SESSION_ERROR)
+        .map_err(|_| SESSION_ERROR.at("Envio de PDU: tempo limite"))?
+        .map_err(|error| SESSION_ERROR.caused_by("Envio de PDU", &error))
 }
 
 async fn reactivate(
@@ -773,9 +820,10 @@ async fn reactivate(
     let mut activation = factory.create();
     let mut buf = WriteBuf::new();
     while !activation.state().is_terminal() {
+        let state = activation.state().name();
         ironrdp_tokio::single_sequence_step(framed, &mut activation, &mut buf)
             .await
-            .map_err(|_| SESSION_ERROR)?;
+            .map_err(|error| SESSION_ERROR.caused_by(&format!("Reativação / {state}"), &error))?;
     }
     let ConnectionActivationState::Finalized {
         desktop_size,
@@ -786,7 +834,7 @@ async fn reactivate(
         ..
     } = activation.connection_activation_state()
     else {
-        return Err(SESSION_ERROR);
+        return Err(SESSION_ERROR.at("Reativação: estado final inesperado"));
     };
     if !stage.reactivate(
         factory.io_channel_id(),
@@ -796,7 +844,7 @@ async fn reactivate(
         pointer_software_rendering,
         static_channel_chunk_size,
     ) {
-        return Err(SESSION_ERROR);
+        return Err(SESSION_ERROR.at("Reativação da sessão ativa"));
     }
     new_image(desktop_size)
 }
@@ -815,14 +863,18 @@ async fn set_clipboard(
         return Ok(Some(reason));
     }
     let messages = channel
-        .ok_or(SESSION_ERROR)?
+        .ok_or_else(|| SESSION_ERROR.at("Área de transferência: canal indisponível"))?
         .initiate_copy(&clipboard::FORMATS)
-        .map_err(|_| SESSION_ERROR)?;
+        .map_err(|error| {
+            SESSION_ERROR.caused_by("Área de transferência: anunciar formatos", &error)
+        })?;
     write(
         framed,
         &stage
             .process_svc_processor_messages(messages)
-            .map_err(|_| SESSION_ERROR)?,
+            .map_err(|error| {
+                SESSION_ERROR.caused_by("Área de transferência: canal virtual", &error)
+            })?,
     )
     .await?;
     clipboard.advertised(Some(text), paste);
@@ -847,7 +899,7 @@ async fn drain_clipboard(
     for action in std::mem::take(&mut backend.actions) {
         let channel = stage
             .get_svc_processor_mut::<CliprdrClient>()
-            .ok_or(SESSION_ERROR)?;
+            .ok_or_else(|| SESSION_ERROR.at("Área de transferência: canal indisponível"))?;
         let messages = match action {
             ClipboardAction::Advertise => {
                 local.advertised(None, None);
@@ -903,12 +955,16 @@ async fn drain_clipboard(
                 channel.initiate_paste(clipboard::TEXT)
             }
         }
-        .map_err(|_| SESSION_ERROR)?;
+        .map_err(|error| {
+            SESSION_ERROR.caused_by("Área de transferência: processar ação", &error)
+        })?;
         write(
             framed,
             &stage
                 .process_svc_processor_messages(messages)
-                .map_err(|_| SESSION_ERROR)?,
+                .map_err(|error| {
+                    SESSION_ERROR.caused_by("Área de transferência: canal virtual", &error)
+                })?,
         )
         .await?;
     }
@@ -922,6 +978,35 @@ mod tests {
         client::danger::ServerCertVerifier,
         pki_types::{CertificateDer, UnixTime},
     };
+
+    #[test]
+    fn closed_event_preserves_redacted_diagnostic_and_user_message() {
+        let inner = connector::ConnectorError::new(
+            "sensitive context",
+            connector::ConnectorErrorKind::Reason("sensitive reason".into()),
+        )
+        .with_source(std::io::Error::other("sensitive I/O cause"));
+        let outer = ironrdp::session::SessionError::new(
+            "sensitive session context",
+            ironrdp::session::SessionErrorKind::Custom,
+        )
+        .with_source(inner);
+        let (tx, mut events) = mpsc::unbounded_channel();
+        close(
+            &tx,
+            &|| {},
+            Err(SESSION_ERROR.caused_by("Processamento de PDU", &outer)),
+        );
+        let Event::Closed(Some(error)) = events.try_recv().unwrap() else {
+            panic!("expected closed event with an error");
+        };
+        assert_eq!(error.to_string(), "Falha no protocolo da sessão RDP.");
+        let details = error.details().unwrap();
+        assert!(details.starts_with("Processamento de PDU: IronRDP session: Custom"));
+        assert!(details.contains(" → IronRDP connector: Reason"));
+        assert!(details.ends_with(" → I/O: Other"));
+        assert!(!details.contains("sensitive"));
+    }
 
     #[test]
     fn resize_reuses_only_the_same_endpoints_temporary_certificate() {
@@ -1273,7 +1358,7 @@ mod smoke {
                     reply.send(Trust::Always).ok().unwrap();
                     match connection.events.recv().await {
                         Some(Event::Connected) => {}
-                        Some(Event::Closed(error)) => panic!("{error}"),
+                        Some(Event::Closed(Some(error))) => panic!("{error}"),
                         _ => panic!("Expected an active session"),
                     }
                     assert_eq!(
