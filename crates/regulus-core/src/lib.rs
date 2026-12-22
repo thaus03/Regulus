@@ -37,6 +37,7 @@ mod tests {
                             },
                             keepalive_seconds: 45,
                             compression: true,
+                            startup_command: Some("tmux attach || tmux".into()),
                             remote_monitor: true,
                             jump_hosts: Vec::new(),
                             tunnels: vec![
@@ -84,7 +85,17 @@ mod tests {
 
         let encoded = config.to_toml().unwrap();
         assert_eq!(Config::from_toml(&encoded).unwrap(), config);
-        let legacy = Config::from_toml(&encoded.replace("remote_monitor = true", "")).unwrap();
+        let legacy = Config::from_toml(
+            &encoded
+                .lines()
+                .filter(|line| {
+                    !line.starts_with("startup_command") && !line.starts_with("compression")
+                })
+                .collect::<Vec<_>>()
+                .join("\n")
+                .replace("remote_monitor = true", ""),
+        )
+        .unwrap();
         let Entry::Folder(folder) = &legacy.entries[0] else {
             panic!("expected folder")
         };
@@ -95,6 +106,8 @@ mod tests {
             panic!("expected SSH")
         };
         assert!(!settings.remote_monitor);
+        assert!(!settings.compression);
+        assert!(settings.startup_command.is_none());
 
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("test/config.toml");
@@ -121,6 +134,7 @@ mod tests {
                     auth: SshAuth::Agent,
                     keepalive_seconds: default_ssh_keepalive(),
                     compression: false,
+                    startup_command: None,
                     jump_hosts,
                     remote_monitor: false,
                     tunnels: Vec::new(),

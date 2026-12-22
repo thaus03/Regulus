@@ -58,6 +58,7 @@ pub struct SessionEditor {
     key_path: String,
     keepalive: String,
     compression: bool,
+    startup_command: String,
     remote_monitor: bool,
     jump_hosts: Vec<Uuid>,
     tunnels: Vec<SshTunnel>,
@@ -85,6 +86,7 @@ impl SessionEditor {
             key_path: String::new(),
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
             compression: false,
+            startup_command: String::new(),
             remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
@@ -108,6 +110,7 @@ impl SessionEditor {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
                     editor.compression = settings.compression;
+                    editor.startup_command = settings.startup_command.clone().unwrap_or_default();
                     editor.remote_monitor = settings.remote_monitor;
                     editor.jump_hosts.clone_from(&settings.jump_hosts);
                     editor.tunnels.clone_from(&settings.tunnels);
@@ -312,6 +315,8 @@ impl SessionEditor {
             ui.weak("Use 0 para desativar o keepalive.");
             ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
             ui.checkbox(&mut self.compression, "Compressão SSH");
+            text_field(ui, "Executar comando", &mut self.startup_command, width);
+            ui.weak("Não inclua senhas ou outros segredos: o comando é salvo em texto simples.");
         }
     }
 
@@ -556,6 +561,7 @@ impl SessionEditor {
                     tunnels: self.tunnels.clone(),
                     keepalive_seconds,
                     compression: self.compression,
+                    startup_command: optional_field(&self.startup_command),
                     auth,
                 })
             }
@@ -633,6 +639,29 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn startup_command_is_optional_and_only_saved_for_ssh() {
+        let mut editor = SessionEditor::new(None, None);
+        editor.name = "Web 01".into();
+        editor.host = "example.test".into();
+        let SessionTarget::Ssh(settings) = editor.session().unwrap().target else {
+            panic!("expected SSH");
+        };
+        assert_eq!(settings.startup_command, None);
+
+        editor.startup_command = "  tmux attach || tmux  ".into();
+        let session = editor.session().unwrap();
+        assert_eq!(
+            SessionEditor::new(None, Some(&session)).startup_command,
+            "tmux attach || tmux"
+        );
+        editor.protocol = Protocol::Rdp;
+        assert!(matches!(
+            editor.session().unwrap().target,
+            SessionTarget::Rdp(_)
+        ));
+    }
 
     #[test]
     fn correcting_a_tunnel_field_keeps_keyboard_focus() {
@@ -761,6 +790,7 @@ mod tests {
                 },
                 keepalive_seconds: 30,
                 compression: false,
+                startup_command: None,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),

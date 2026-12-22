@@ -68,6 +68,8 @@ pub struct SshSettings {
     pub keepalive_seconds: u16,
     #[serde(default)]
     pub compression: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub startup_command: Option<String>,
     #[serde(default)]
     pub remote_monitor: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
