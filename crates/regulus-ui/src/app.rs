@@ -580,7 +580,8 @@ impl RegulusApp {
         let id = egui::Id::new("session_action");
         let importing = matches!(dialog, Dialog::Import(_));
         let deleting = matches!(dialog, Dialog::Delete { .. });
-        let modal = if matches!(dialog, Dialog::Session(_)) {
+        let editing_host = matches!(dialog, Dialog::Session(_));
+        let modal = if editing_host {
             design::modal_with_popups(ctx, id)
         } else if importing {
             design::modal(ctx, id)
@@ -719,7 +720,7 @@ impl RegulusApp {
                 (save, cancel, vault)
             };
             let layout = egui::Layout::right_to_left(egui::Align::Center);
-            if importing || deleting {
+            if importing || deleting || editing_host {
                 let height = if importing {
                     40.0
                 } else {
@@ -2178,6 +2179,77 @@ mod tests {
         assert!(app.rdp.active().is_none() && app.rdp.blocks_shortcuts());
         workspace_frame(&ctx, &mut app, vec![]);
         assert_eq!(ctx.zoom_factor(), 1.0);
+    }
+
+    #[test]
+    fn host_editor_fits_its_contents_and_keeps_actions_visible_on_short_windows() {
+        for (protocol, height) in [("SSH", 900.0_f32), ("RDP", 900.0), ("SSH", 320.0)] {
+            let ctx = egui::Context::default();
+            design::install(&ctx);
+            let session = (protocol == "RDP").then(|| Session {
+                id: Uuid::new_v4(),
+                name: "Desktop".into(),
+                credential_id: None,
+                named_credential_id: None,
+                prompt_for_password: false,
+                target: SessionTarget::Rdp(RdpSettings {
+                    connection: ConnectionSettings {
+                        host: "desktop.test".into(),
+                        port: 3389,
+                        username: None,
+                    },
+                    domain: None,
+                }),
+            });
+            let mut app = RegulusApp {
+                dialog: Some(Dialog::Session(Box::new(SessionEditor::new(
+                    None,
+                    session.as_ref(),
+                )))),
+                ..Default::default()
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, height));
+            for frame in 0..2 {
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| app.show_dialog(ctx),
+                );
+                if frame == 0 {
+                    continue;
+                }
+                let modal = ctx
+                    .memory(|memory| memory.area_rect(egui::Id::new("session_action")))
+                    .unwrap();
+                let action_y = |label: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text().contains(label) => {
+                                Some(text.galley.rect.translate(text.pos.to_vec2()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| panic!("{protocol}: missing {label} at {height}"))
+                };
+                for action in ["Salvar host", "Cancelar"] {
+                    assert!(
+                        screen.contains_rect(action_y(action)),
+                        "{protocol}: {action} is not visible at {height}"
+                    );
+                }
+                if height > 320.0 {
+                    assert!(modal.height() < height - 100.0, "{protocol}: {modal:?}");
+                    assert!(
+                        modal.bottom() - action_y("Salvar host").bottom() < 36.0,
+                        "{protocol}"
+                    );
+                }
+            }
+        }
     }
 
     #[test]
