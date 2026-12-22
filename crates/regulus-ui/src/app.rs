@@ -787,17 +787,25 @@ impl RegulusApp {
                 if let Some(id) = session.named_credential_id
                     && !matches!(
                         sessions::locate(&self.config.entries, session.id, None),
-                        Some((_, Entry::Session(previous))) if previous.named_credential_id == Some(id)
+                        Some((_, Entry::Session(previous))) if previous.named_credential_id == Some(id) && std::mem::discriminant(&previous.target) == std::mem::discriminant(&session.target)
                     )
                 {
-                    crate::credentials::lookup(self.vault.as_ref(), id)?;
+                    crate::credentials::lookup_for(
+                        self.vault.as_ref(),
+                        id,
+                        matches!(session.target, SessionTarget::Rdp(_)),
+                    )?;
                 }
                 if session.inherit_credential
                     && !matches!(sessions::locate(&self.config.entries, session.id, None), Some((_, Entry::Session(previous))) if previous.inherit_credential && std::mem::discriminant(&previous.target) == std::mem::discriminant(&session.target))
                 {
                     let (id, _) =
                         crate::credentials::inherited(&self.config.entries, editor.parent)?;
-                    crate::credentials::lookup(self.vault.as_ref(), id)?;
+                    crate::credentials::lookup_for(
+                        self.vault.as_ref(),
+                        id,
+                        matches!(session.target, SessionTarget::Rdp(_)),
+                    )?;
                 }
                 let credential = editor.password().map(|password| (Uuid::new_v4(), password));
                 if let Some((id, _)) = credential {
@@ -1840,7 +1848,9 @@ mod tests {
                     name: "Produção".into(),
                     username: "alice".into(),
                     domain: Some("EXAMPLE".into()),
-                    password: zeroize::Zeroizing::new("shared secret".into()),
+                    secret: regulus_vault::CredentialSecret::Password(zeroize::Zeroizing::new(
+                        "shared secret".into(),
+                    )),
                 },
             )
             .unwrap();

@@ -489,6 +489,7 @@ fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, End
     make_key(&dir.join("user"), PASSPHRASE);
     let (server, port) = start_server(dir, username, next_hop, false);
     let endpoint = Endpoint {
+        shared_key: None,
         prompt_for_password: false,
         settings: SshSettings {
             connection: ConnectionSettings {
@@ -576,6 +577,45 @@ fn localhost_runs_startup_command_on_every_connection_and_keeps_shell_open() {
         assert!(connection.input(b"printf '\\nregulus-%s\\n' interactive\r".to_vec()));
         wait_for_line(&mut connection, "regulus-interactive");
     }
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_authenticates_with_shared_key_without_the_original_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, mut endpoint) = jump_fixture(dir.path(), &username(), None);
+    let path = dir.path().join("user");
+    endpoint.shared_key = Some(regulus_ssh::SharedKey {
+        private_key: Zeroizing::new(fs::read_to_string(&path).unwrap()),
+        passphrase: Some(Zeroizing::new(PASSPHRASE.into())),
+    });
+    fs::remove_file(path).unwrap();
+    endpoint.settings.auth = SshAuth::Password;
+    let client = SshClient::new().unwrap();
+    let mut connection = client.connect_via(
+        endpoint,
+        Vec::new(),
+        KnownHosts {
+            openssh: None,
+            regulus: dir.path().join("known_hosts"),
+        },
+        Size::default(),
+        || {},
+    );
+    match next(&mut connection) {
+        Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Once).is_ok()),
+        _ => panic!("expected host verification"),
+    }
+    loop {
+        match next(&mut connection) {
+            Event::Connected { .. } => break,
+            Event::Output(_) => {}
+            Event::Closed(result) => panic!("failed opening shell: {result:?}"),
+            _ => panic!("unexpected prompt for a key already held in memory"),
+        }
+    }
+    assert!(connection.input(b"printf '\\nregulus-%s\\n' shared-key\r".to_vec()));
+    wait_for_line(&mut connection, "regulus-shared-key");
 }
 
 #[test]
@@ -811,6 +851,7 @@ fn check_tunnels(via_jump: bool) {
     drop(reserved);
     let mut connection = client.connect_via(
         Endpoint {
+            shared_key: None,
             prompt_for_password: false,
             settings: SshSettings {
                 connection: ConnectionSettings {

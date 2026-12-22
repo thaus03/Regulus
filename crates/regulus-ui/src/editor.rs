@@ -300,7 +300,9 @@ impl SessionEditor {
         if self.use_named_credential {
             let mut username = self
                 .credential_id(entries)
-                .and_then(|id| crate::credentials::lookup(vault, id).ok())
+                .and_then(|id| {
+                    crate::credentials::lookup_for(vault, id, self.protocol == Protocol::Rdp).ok()
+                })
                 .map_or("—", |credential| credential.username.as_str());
             ui.vertical(|ui| {
                 ui.weak("Usuário da credencial");
@@ -340,7 +342,7 @@ impl SessionEditor {
             if self.use_named_credential {
                 let domain = self
                     .credential_id(entries)
-                    .and_then(|id| crate::credentials::lookup(vault, id).ok())
+                    .and_then(|id| crate::credentials::rdp_credential(vault, id).ok())
                     .and_then(|credential| credential.domain.as_deref())
                     .unwrap_or("nenhum");
                 ui.weak(format!("Em branco usa o domínio da credencial: {domain}."));
@@ -365,10 +367,10 @@ impl SessionEditor {
             Some(Ok(Some(uses))) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!(
-                        "{}  A senha é lida do cofre ao conectar.",
+                        "{}  O segredo é lido do cofre ao conectar.",
                         icons::VAULT
                     ));
-                    ui.weak(format!("·  Usada por {uses} host(s)"));
+                    ui.weak(format!("·  {uses} vínculo(s)"));
                 });
             }
             Some(Err(message)) => {
@@ -429,9 +431,24 @@ impl SessionEditor {
         let Some(credentials) = vault.and_then(|vault| vault.named_credentials().ok()) else {
             return Err("Abra o cofre para consultar ou escolher uma credencial.");
         };
-        let selected = self.named_credential_id.and_then(|id| credentials.get(&id));
+        let compatible = |credential: &regulus_vault::NamedCredential| {
+            self.protocol == Protocol::Ssh
+                || matches!(
+                    credential.secret,
+                    regulus_vault::CredentialSecret::Password(_)
+                )
+        };
+        let selected = self
+            .named_credential_id
+            .and_then(|id| credentials.get(&id))
+            .filter(|credential| compatible(credential));
         let label = |credential: &regulus_vault::NamedCredential| {
-            format!("{} ({} · senha)", credential.name, credential.username)
+            format!(
+                "{} ({} · {})",
+                credential.name,
+                credential.username,
+                credential.secret.kind()
+            )
         };
         ui.weak("Credencial");
         egui::ComboBox::from_id_salt("named-credential")
@@ -449,10 +466,23 @@ impl SessionEditor {
             ))
             .show_ui(ui, |ui| {
                 for (&id, credential) in credentials {
-                    ui.selectable_value(&mut self.named_credential_id, Some(id), label(credential));
+                    if compatible(credential) {
+                        ui.selectable_value(
+                            &mut self.named_credential_id,
+                            Some(id),
+                            label(credential),
+                        );
+                    }
                 }
             });
-        if credentials.is_empty() {
+        if self
+            .named_credential_id
+            .and_then(|id| credentials.get(&id))
+            .is_some_and(|credential| !compatible(credential))
+        {
+            return Err(crate::credentials::RDP_KEY_ERROR);
+        }
+        if !credentials.values().any(compatible) {
             return Err("Crie uma credencial em Cofre → Credenciais.");
         }
         Ok(self
@@ -703,7 +733,13 @@ impl SessionEditor {
     fn credential_origin(&self, entries: &[Entry], vault: Option<&Vault>) -> String {
         if self.inherit_credential {
             match crate::credentials::inherited(entries, self.parent) {
-                Ok((id, path)) => crate::credentials::inherited_label(vault, id, &path),
+                Ok((id, path)) => {
+                    match crate::credentials::lookup_for(vault, id, self.protocol == Protocol::Rdp)
+                    {
+                        Ok(credential) => format!("Herdada de: {path} → {}", credential.name),
+                        Err(error) => format!("Herdada de: {path} — {error}"),
+                    }
+                }
                 Err(error) => error,
             }
         } else {

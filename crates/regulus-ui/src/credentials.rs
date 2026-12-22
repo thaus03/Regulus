@@ -1,6 +1,8 @@
+use std::{fs::File, io::Read};
+
 use eframe::egui;
 use regulus_core::{Entry, Session, SessionTarget, SshAuth, Uuid};
-use regulus_vault::{NamedCredential, Vault};
+use regulus_vault::{CredentialSecret, NamedCredential, Vault};
 use zeroize::Zeroizing;
 
 use crate::{design, secret_input::password_field};
@@ -13,6 +15,26 @@ pub fn lookup(vault: Option<&Vault>, id: Uuid) -> Result<&NamedCredential, Strin
         .map_err(|error| error.to_string())?
         .get(&id)
         .ok_or_else(|| "Credencial indisponível. Escolha outra no editor do host.".into())
+}
+
+pub const RDP_KEY_ERROR: &str =
+    "Esta credencial contém uma chave SSH. O RDP exige uma credencial de senha.";
+
+pub fn rdp_credential(vault: Option<&Vault>, id: Uuid) -> Result<&NamedCredential, String> {
+    let credential = lookup(vault, id)?;
+    if matches!(credential.secret, CredentialSecret::Password(_)) {
+        Ok(credential)
+    } else {
+        Err(RDP_KEY_ERROR.into())
+    }
+}
+
+pub fn lookup_for(vault: Option<&Vault>, id: Uuid, rdp: bool) -> Result<&NamedCredential, String> {
+    if rdp {
+        rdp_credential(vault, id)
+    } else {
+        lookup(vault, id)
+    }
 }
 
 pub fn inherited(entries: &[Entry], parent: Option<Uuid>) -> Result<(Uuid, String), String> {
@@ -195,6 +217,41 @@ struct Draft {
     username: String,
     domain: String,
     password: Zeroizing<String>,
+    ssh_key: bool,
+    key_path: String,
+    passphrase: Zeroizing<String>,
+}
+
+impl Draft {
+    fn secret(&self, previous: Option<&NamedCredential>) -> Result<CredentialSecret, String> {
+        if self.ssh_key && !self.key_path.trim().is_empty() {
+            const MAX_KEY_SIZE: usize = 64 * 1024;
+            let mut bytes = Zeroizing::new(Vec::with_capacity(MAX_KEY_SIZE + 1));
+            File::open(self.key_path.trim())
+                .and_then(|file| file.take((MAX_KEY_SIZE + 1) as u64).read_to_end(&mut bytes))
+                .map_err(|_| "Não foi possível ler o arquivo de chave privada SSH.")?;
+            if bytes.len() > MAX_KEY_SIZE {
+                return Err("Arquivo de chave privada SSH grande demais.".into());
+            }
+            let private_key = std::str::from_utf8(&bytes)
+                .map_err(|_| "Formato de chave privada SSH inválido.")?;
+            let key = regulus_ssh::SharedKey {
+                private_key: Zeroizing::new(private_key.to_owned()),
+                passphrase: (!self.passphrase.is_empty()).then(|| self.passphrase.clone()),
+            };
+            key.validate().map_err(|error| error.to_string())?;
+            return Ok(CredentialSecret::SshKey {
+                private_key: key.private_key,
+                passphrase: key.passphrase,
+            });
+        }
+        if !self.ssh_key && !self.password.is_empty() {
+            return Ok(CredentialSecret::Password(self.password.clone()));
+        }
+        previous
+            .map(|credential| credential.secret.clone())
+            .ok_or_else(|| "Informe o segredo da credencial.".into())
+    }
 }
 
 pub enum Action {
@@ -243,7 +300,7 @@ impl Catalog {
                                 for (&id, credential) in credentials {
                                     let count = used_by(entries, id).len();
                                     ui.selectable_value(&mut self.selected, Some(id),
-                                        format!("{} · {} · Senha · {count}", credential.name, credential.username));
+                                        format!("{} · {} · {} · {count}", credential.name, credential.username, credential.secret.kind()));
                                 }
                                 if credentials.is_empty() {
                                     ui.weak("Nenhuma credencial cadastrada.");
@@ -255,7 +312,11 @@ impl Catalog {
                                     let credential = &credentials[&id];
                                     ui.heading(&credential.name);
                                     ui.label(format!("Usuário: {}", credential.username));
-                                    ui.label(format!("Domínio RDP: {}", credential.domain.as_deref().unwrap_or("—")));
+                                    if matches!(credential.secret, CredentialSecret::Password(_)) {
+                                        ui.label(format!("Domínio RDP: {}", credential.domain.as_deref().unwrap_or("—")));
+                                    } else {
+                                        ui.label("Tipo: chave SSH");
+                                    }
                                     ui.separator();
                                     ui.strong("Usada por");
                                     show_hosts(ui, &used_by(entries, id));
@@ -275,6 +336,7 @@ impl Catalog {
                                     name: credential.name.clone(),
                                     username: credential.username.clone(),
                                     domain: credential.domain.clone().unwrap_or_default(),
+                                    ssh_key: matches!(credential.secret, CredentialSecret::SshKey { .. }),
                                     ..Draft::default()
                                 });
                             }
@@ -291,27 +353,47 @@ impl Catalog {
                     ui.text_edit_singleline(&mut draft.name);
                     ui.label("Usuário");
                     ui.text_edit_singleline(&mut draft.username);
-                    ui.label("Domínio RDP (opcional)");
-                    ui.text_edit_singleline(&mut draft.domain);
-                    ui.label("Senha");
                     let previous = draft.id.and_then(|id| credentials.get(&id));
-                    password_field(ui, &mut draft.password, if previous.is_some() {
-                        "Em branco para manter"
-                    } else { "Informe uma senha" });
+                    if previous.is_none() {
+                        ui.label("Tipo");
+                        egui::ComboBox::from_id_salt("credential-kind")
+                            .selected_text(if draft.ssh_key { "Chave SSH" } else { "Senha" })
+                            .show_ui(ui, |ui| {
+                                ui.selectable_value(&mut draft.ssh_key, false, "Senha");
+                                ui.selectable_value(&mut draft.ssh_key, true, "Chave SSH");
+                            });
+                    }
+                    if draft.ssh_key {
+                        ui.label("Arquivo de chave privada SSH");
+                        ui.text_edit_singleline(&mut draft.key_path);
+                        ui.weak(if previous.is_some() { "Deixe o caminho em branco para manter a chave e a passphrase atuais." } else { "O Regulus lê o arquivo e guarda a chave apenas no cofre." });
+                        ui.add_enabled_ui(!draft.key_path.trim().is_empty(), |ui| {
+                            ui.label("Passphrase da chave (opcional)");
+                            password_field(ui, &mut draft.passphrase, "");
+                        });
+                    } else {
+                        ui.label("Domínio RDP (opcional)");
+                        ui.text_edit_singleline(&mut draft.domain);
+                        ui.label("Senha");
+                        password_field(ui, &mut draft.password, if previous.is_some() {
+                            "Em branco para manter"
+                        } else { "Informe uma senha" });
+                    }
                     let valid = !draft.name.trim().is_empty() && !draft.username.trim().is_empty()
-                        && (previous.is_some() || !draft.password.is_empty());
+                        && (previous.is_some() || if draft.ssh_key { !draft.key_path.trim().is_empty() } else { !draft.password.is_empty() });
                     ui.separator();
                     let cancel = ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui.add_enabled(valid, design::primary(ui, "Salvar")).clicked() {
                             let id = draft.id.unwrap_or_else(Uuid::new_v4);
                             self.selected = Some(id);
-                            action = Some(Action::Save(id, NamedCredential {
-                                name: draft.name.trim().into(), username: draft.username.trim().into(),
-                                domain: (!draft.domain.trim().is_empty()).then(|| draft.domain.trim().into()),
-                                password: if draft.password.is_empty() {
-                                    previous.unwrap().password.clone()
-                                } else { draft.password.clone() },
-                            }));
+                            match draft.secret(previous) {
+                                Ok(secret) => action = Some(Action::Save(id, NamedCredential {
+                                    name: draft.name.trim().into(), username: draft.username.trim().into(),
+                                    domain: (!draft.ssh_key && !draft.domain.trim().is_empty()).then(|| draft.domain.trim().into()),
+                                    secret,
+                                })),
+                                Err(error) => self.error = Some(error),
+                            }
                         }
                         ui.button("Cancelar").clicked()
                     }).inner;
@@ -434,7 +516,9 @@ mod tests {
                 name: "web".into(),
                 username: "user".into(),
                 domain: None,
-                password: Zeroizing::new("not-a-real-secret".into()),
+                secret: regulus_vault::CredentialSecret::Password(Zeroizing::new(
+                    "not-a-real-secret".into(),
+                )),
             },
         );
         assert_eq!(

@@ -38,6 +38,8 @@ pub enum SshError {
     InvalidHost,
     #[error("A sessão SSH não tem uma senha disponível no cofre.")]
     MissingPassword,
+    #[error("Chave privada SSH inválida ou passphrase incorreta.")]
+    InvalidSharedKey,
     #[error("O servidor recusou a autenticação SSH.")]
     Authentication,
     #[error("Tempo limite durante o handshake SSH.")]
@@ -138,7 +140,27 @@ pub struct SshClient(Runtime);
 pub struct Endpoint {
     pub settings: SshSettings,
     pub password: Option<Zeroizing<String>>,
+    pub shared_key: Option<SharedKey>,
     pub prompt_for_password: bool,
+}
+
+pub struct SharedKey {
+    pub private_key: Zeroizing<String>,
+    pub passphrase: Option<Zeroizing<String>>,
+}
+
+impl SharedKey {
+    fn decode(&self) -> Result<keys::PrivateKey, SshError> {
+        keys::decode_secret_key(
+            self.private_key.trim(),
+            self.passphrase.as_ref().map(|secret| secret.as_str()),
+        )
+        .map_err(|_| SshError::InvalidSharedKey)
+    }
+
+    pub fn validate(&self) -> Result<(), SshError> {
+        self.decode().map(drop)
+    }
 }
 
 impl SshClient {
@@ -161,6 +183,7 @@ impl SshClient {
             Endpoint {
                 settings,
                 password,
+                shared_key: None,
                 prompt_for_password: false,
             },
             Vec::new(),
@@ -420,58 +443,66 @@ async fn authenticate(
     username: &str,
     auth: SshAuth,
     password: Option<Zeroizing<String>>,
+    shared_key: Option<SharedKey>,
     events: &Events,
 ) -> Result<(), SshError> {
-    let accepted = match auth {
-        SshAuth::Password => {
-            let password = password.ok_or(SshError::MissingPassword)?;
-            session
-                .authenticate_password(username, password.as_str())
-                .await?
-                .success()
-        }
-        SshAuth::Key { key_path } => {
-            let key = match keys::load_secret_key(&key_path, None) {
-                Ok(key) => key,
-                Err(keys::Error::KeyIsEncrypted) => {
-                    let (reply, receiver) = oneshot::channel();
-                    events
-                        .send(Event::Passphrase {
-                            host: host.into(),
-                            reply,
-                        })
-                        .await?;
-                    let passphrase = receiver.await.ok().flatten().ok_or(SshError::Cancelled)?;
-                    keys::load_secret_key(&key_path, Some(passphrase.as_str()))?
-                }
-                Err(error) => return Err(error.into()),
-            };
-            let hash = session.best_supported_rsa_hash().await?.flatten();
-            session
-                .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
-                .await?
-                .success()
-        }
-        SshAuth::Agent => {
-            #[cfg(unix)]
-            {
-                authenticate_agent(session, username, AgentClient::connect_env().await?).await?
+    let accepted = if let Some(shared_key) = shared_key {
+        let key = shared_key.decode()?;
+        drop(shared_key);
+        authenticate_key(session, username, key).await?
+    } else {
+        match auth {
+            SshAuth::Password => {
+                let password = password.ok_or(SshError::MissingPassword)?;
+                session
+                    .authenticate_password(username, password.as_str())
+                    .await?
+                    .success()
             }
-            #[cfg(windows)]
-            {
-                let socket = std::env::var_os("SSH_AUTH_SOCK")
-                    .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
-                match AgentClient::connect_named_pipe(socket).await {
-                    Ok(agent) => authenticate_agent(session, username, agent).await?,
-                    Err(_) => {
-                        authenticate_agent(session, username, AgentClient::connect_pageant().await?)
+            SshAuth::Key { key_path } => {
+                let key = match keys::load_secret_key(&key_path, None) {
+                    Ok(key) => key,
+                    Err(keys::Error::KeyIsEncrypted) => {
+                        let (reply, receiver) = oneshot::channel();
+                        events
+                            .send(Event::Passphrase {
+                                host: host.into(),
+                                reply,
+                            })
+                            .await?;
+                        let passphrase =
+                            receiver.await.ok().flatten().ok_or(SshError::Cancelled)?;
+                        keys::load_secret_key(&key_path, Some(passphrase.as_str()))?
+                    }
+                    Err(error) => return Err(error.into()),
+                };
+                authenticate_key(session, username, key).await?
+            }
+            SshAuth::Agent => {
+                #[cfg(unix)]
+                {
+                    authenticate_agent(session, username, AgentClient::connect_env().await?).await?
+                }
+                #[cfg(windows)]
+                {
+                    let socket = std::env::var_os("SSH_AUTH_SOCK")
+                        .unwrap_or_else(|| r"\\.\pipe\openssh-ssh-agent".into());
+                    match AgentClient::connect_named_pipe(socket).await {
+                        Ok(agent) => authenticate_agent(session, username, agent).await?,
+                        Err(_) => {
+                            authenticate_agent(
+                                session,
+                                username,
+                                AgentClient::connect_pageant().await?,
+                            )
                             .await?
+                        }
                     }
                 }
-            }
-            #[cfg(not(any(unix, windows)))]
-            {
-                false
+                #[cfg(not(any(unix, windows)))]
+                {
+                    false
+                }
             }
         }
     };
@@ -480,6 +511,18 @@ async fn authenticate(
     } else {
         Err(SshError::Authentication)
     }
+}
+
+async fn authenticate_key(
+    session: &mut client::Handle<Handler>,
+    username: &str,
+    key: keys::PrivateKey,
+) -> Result<bool, SshError> {
+    let hash = session.best_supported_rsa_hash().await?.flatten();
+    Ok(session
+        .authenticate_publickey(username, PrivateKeyWithHashAlg::new(Arc::new(key), hash))
+        .await?
+        .success())
 }
 
 async fn await_terminal_request(
@@ -513,6 +556,7 @@ async fn open_endpoint(
     Endpoint {
         settings,
         mut password,
+        shared_key,
         prompt_for_password,
     }: Endpoint,
     upstream: Option<&client::Handle<Handler>>,
@@ -523,7 +567,9 @@ async fn open_endpoint(
     let limit = Duration::from_secs(15);
     credentials(
         &settings,
-        prompt_for_password || password.as_ref().is_some_and(|secret| !secret.is_empty()),
+        shared_key.is_some()
+            || prompt_for_password
+            || password.as_ref().is_some_and(|secret| !secret.is_empty()),
     )?;
     let address = settings.connection;
     let host = host_token(&address.host, address.port)?;
@@ -576,7 +622,7 @@ async fn open_endpoint(
         (session, Some(root))
     };
     let username = address.username.ok_or(SshError::MissingUser)?;
-    if prompt_for_password && matches!(settings.auth, SshAuth::Password) {
+    if shared_key.is_none() && prompt_for_password && matches!(settings.auth, SshAuth::Password) {
         let (reply, receiver) = oneshot::channel();
         events
             .send(Event::Password {
@@ -597,6 +643,7 @@ async fn open_endpoint(
         &username,
         settings.auth,
         password,
+        shared_key,
         events,
     )
     .await?;

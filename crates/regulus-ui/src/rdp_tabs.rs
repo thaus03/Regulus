@@ -520,7 +520,7 @@ fn effective_settings(
 ) -> Result<RdpSettings, String> {
     let mut settings = settings(session).clone();
     if let Some((id, _)) = crate::credentials::reference(session, entries)? {
-        let credential = crate::credentials::lookup(vault, id)?;
+        let credential = crate::credentials::rdp_credential(vault, id)?;
         settings.connection.username = Some(credential.username.clone());
         if settings.domain.is_none() {
             settings.domain.clone_from(&credential.domain);
@@ -549,7 +549,10 @@ fn password(
     vault: Option<&Vault>,
 ) -> Result<Zeroizing<String>, String> {
     if let Some((id, _)) = crate::credentials::reference(session, entries)? {
-        return Ok(crate::credentials::lookup(vault, id)?.password.clone());
+        return match &crate::credentials::rdp_credential(vault, id)?.secret {
+            regulus_vault::CredentialSecret::Password(password) => Ok(password.clone()),
+            _ => Err(crate::credentials::RDP_KEY_ERROR.into()),
+        };
     }
     let id = session
         .credential_id
@@ -1694,7 +1697,9 @@ mod tests {
                     name: "Desktop".into(),
                     username: "alice".into(),
                     domain: Some("DEFAULT".into()),
-                    password: Zeroizing::new("test secret".into()),
+                    secret: regulus_vault::CredentialSecret::Password(Zeroizing::new(
+                        "test secret".into(),
+                    )),
                 },
             )
             .unwrap();
@@ -1738,5 +1743,37 @@ mod tests {
         assert_eq!(external.connection.host, "test.example");
         assert_eq!(external.connection.username, None);
         assert_eq!(external.domain.as_deref(), Some("OVERRIDE"));
+        vault.unlock("master").unwrap();
+        let key_id = Uuid::new_v4();
+        vault
+            .set_named_credential(
+                key_id,
+                regulus_vault::NamedCredential {
+                    name: "SSH".into(),
+                    username: "bob".into(),
+                    domain: None,
+                    secret: regulus_vault::CredentialSecret::SshKey {
+                        private_key: Zeroizing::new("synthetic key".into()),
+                        passphrase: None,
+                    },
+                },
+            )
+            .unwrap();
+        session.named_credential_id = None;
+        session.inherit_credential = true;
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: Uuid::new_v4(),
+            name: "Production".into(),
+            default_credential_id: Some(key_id),
+            entries: vec![Entry::Session(session.clone())],
+        })];
+        assert_eq!(
+            effective_settings(&session, &entries, Some(&vault)).unwrap_err(),
+            crate::credentials::RDP_KEY_ERROR
+        );
+        assert_eq!(
+            password(&session, &entries, Some(&vault)).unwrap_err(),
+            crate::credentials::RDP_KEY_ERROR
+        );
     }
 }

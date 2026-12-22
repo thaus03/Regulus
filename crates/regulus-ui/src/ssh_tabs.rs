@@ -571,6 +571,7 @@ fn endpoint(
     };
     let mut settings = settings.clone();
     let reference = crate::credentials::reference(session, entries)?;
+    let mut shared_key = None;
     let password = if let Some((id, _)) = reference {
         let vault = vault
             .filter(|vault| vault.is_unlocked())
@@ -588,7 +589,19 @@ fn endpoint(
             })?;
         settings.connection.username = Some(credential.username.clone());
         settings.auth = SshAuth::Password;
-        Some(credential.password.clone())
+        match &credential.secret {
+            regulus_vault::CredentialSecret::Password(password) => Some(password.clone()),
+            regulus_vault::CredentialSecret::SshKey {
+                private_key,
+                passphrase,
+            } => {
+                shared_key = Some(regulus_ssh::SharedKey {
+                    private_key: private_key.clone(),
+                    passphrase: passphrase.clone(),
+                });
+                None
+            }
+        }
     } else if matches!(settings.auth, SshAuth::Password) && !session.prompt_for_password {
         let id = session
             .credential_id
@@ -610,6 +623,7 @@ fn endpoint(
     Ok(Endpoint {
         settings,
         password,
+        shared_key,
         prompt_for_password: reference.is_none() && session.prompt_for_password,
     })
 }
@@ -1172,7 +1186,8 @@ mod tests {
         let destination_id = Uuid::new_v4();
         let hop_id = Uuid::new_v4();
         destination.named_credential_id = Some(destination_id);
-        hop.named_credential_id = Some(hop_id);
+        hop.named_credential_id = None;
+        hop.inherit_credential = true;
         let save = |vault: &mut Vault, id, username: &str, password: &str| {
             vault
                 .set_named_credential(
@@ -1181,7 +1196,9 @@ mod tests {
                         name: username.into(),
                         username: username.into(),
                         domain: None,
-                        password: Zeroizing::new(password.into()),
+                        secret: regulus_vault::CredentialSecret::Password(Zeroizing::new(
+                            password.into(),
+                        )),
                     },
                 )
                 .unwrap();
@@ -1197,17 +1214,43 @@ mod tests {
             unreachable!()
         };
         settings.jump_hosts = vec![hop.id];
-        let entries = [Entry::Session(hop)];
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: Uuid::new_v4(),
+            name: "Bastions".into(),
+            entries: vec![Entry::Session(hop)],
+            default_credential_id: Some(hop_id),
+        })];
         let [hop] = resolve_jump_hosts(&entries, &destination)
             .unwrap()
             .try_into()
             .unwrap();
-        let resolved_hop = endpoint(hop, &[], Some(&vault)).unwrap();
+        let resolved_hop = endpoint(hop, &entries, Some(&vault)).unwrap();
         assert_eq!(
             resolved_hop.settings.connection.username.as_deref(),
             Some("hop")
         );
         assert_eq!(resolved_hop.password.unwrap().as_str(), "hop password");
+        vault
+            .set_named_credential(
+                hop_id,
+                NamedCredential {
+                    name: "hop".into(),
+                    username: "key-user".into(),
+                    domain: None,
+                    secret: regulus_vault::CredentialSecret::SshKey {
+                        private_key: Zeroizing::new("synthetic key".into()),
+                        passphrase: None,
+                    },
+                },
+            )
+            .unwrap();
+        let resolved_hop = endpoint(hop, &entries, Some(&vault)).unwrap();
+        assert_eq!(
+            resolved_hop.settings.connection.username.as_deref(),
+            Some("key-user")
+        );
+        assert!(resolved_hop.password.is_none());
+        assert!(resolved_hop.shared_key.is_some());
         save(&mut vault, destination_id, "destination", "rotated");
         let resolved = endpoint(&destination, &[], Some(&vault)).unwrap();
         assert_eq!(
