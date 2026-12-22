@@ -534,7 +534,9 @@ fn system_client_settings(
     entries: &[Entry],
     vault: Option<&Vault>,
 ) -> Result<RdpSettings, String> {
-    if session.named_credential_id.is_some() && !vault.is_some_and(Vault::is_unlocked) {
+    if (session.named_credential_id.is_some() || session.inherit_credential)
+        && !vault.is_some_and(Vault::is_unlocked)
+    {
         let mut settings = settings(session).clone();
         settings.connection.username = None;
         Ok(settings)
@@ -1682,6 +1684,40 @@ mod tests {
             .unwrap();
         assert_eq!(tab.session, saved);
         assert!(tab.refresh_session(&[]).is_err());
+    }
+
+    #[test]
+    fn inherited_rdp_can_open_system_client_while_the_vault_is_locked() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault = Vault::new(dir.path().join("vault.bin"));
+        let session = Session {
+            id: Uuid::new_v4(),
+            name: "RDP herdado".into(),
+            credential_id: None,
+            named_credential_id: None,
+            inherit_credential: true,
+            prompt_for_password: false,
+            target: SessionTarget::Rdp(RdpSettings {
+                connection: ConnectionSettings {
+                    host: "desktop.example".into(),
+                    port: 3390,
+                    username: Some("stale-user".into()),
+                },
+                domain: Some("OVERRIDE".into()),
+            }),
+        };
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: Uuid::new_v4(),
+            name: "Desktop".into(),
+            default_credential_id: Some(Uuid::new_v4()),
+            entries: vec![Entry::Session(session.clone())],
+        })];
+        assert!(effective_settings(&session, &entries, Some(&vault)).is_err());
+        let external = system_client_settings(&session, &entries, Some(&vault)).unwrap();
+        assert_eq!(external.connection.host, "desktop.example");
+        assert_eq!(external.connection.port, 3390);
+        assert_eq!(external.connection.username, None);
+        assert_eq!(external.domain.as_deref(), Some("OVERRIDE"));
     }
 
     #[test]
