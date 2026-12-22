@@ -581,6 +581,7 @@ async fn run(
     files: files::Commands,
 ) -> Result<Option<u32>, SshError> {
     let remote_monitor = destination.settings.remote_monitor;
+    let startup_command = destination.settings.startup_command.take();
     let (routes, incoming) = tunnels::remote_routes();
     let tunnel_rules = std::mem::take(&mut destination.settings.tunnels);
     let mut chain = Vec::with_capacity(jumps.len());
@@ -625,6 +626,11 @@ async fn run(
     await_terminal_request(&mut channel, "PTY", events).await?;
     channel.request_shell(true).await?;
     await_terminal_request(&mut channel, "shell", events).await?;
+    if let Some(command) = startup_command.filter(|command| !command.trim().is_empty()) {
+        let mut input = command.into_bytes();
+        input.push(b'\r');
+        channel.data_bytes(input).await?;
+    }
     events.send(Event::Connected { compressed }).await?;
     let session = Arc::new(session);
     let mut exit = None;
@@ -805,6 +811,7 @@ mod tests {
             auth: SshAuth::Password,
             keepalive_seconds: 30,
             compression: false,
+            startup_command: None,
             remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),

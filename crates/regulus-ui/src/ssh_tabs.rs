@@ -234,6 +234,7 @@ impl Tab {
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
+        multi_exec_active: bool,
     ) -> Result<(), StartError> {
         let jumps = resolve_jump_hosts(entries, &self.session)
             .map_err(|error| error.to_string())?
@@ -245,7 +246,10 @@ impl Tab {
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let destination = endpoint(&self.session, vault)?;
+        let mut destination = endpoint(&self.session, vault)?;
+        if multi_exec_active {
+            destination.settings.startup_command = None;
+        }
         let tunnel_count = destination.settings.tunnels.len();
         let known_hosts = KnownHosts {
             openssh: env::home_dir().map(|path| path.join(".ssh").join("known_hosts")),
@@ -583,7 +587,14 @@ impl SshTabs {
             if self.client.is_none() {
                 self.client = Some(SshClient::new().map_err(|error| error.to_string())?);
             }
-            tab.start(ctx, self.client.as_ref().unwrap(), entries, vault, dir)
+            tab.start(
+                ctx,
+                self.client.as_ref().unwrap(),
+                entries,
+                vault,
+                dir,
+                self.multi_exec.is_some(),
+            )
         })();
         self.focus = true;
         match result {
@@ -1125,6 +1136,7 @@ mod tests {
                             auth: SshAuth::Agent,
                             keepalive_seconds: 30,
                             compression: false,
+                            startup_command: None,
                             remote_monitor: false,
                             jump_hosts: Vec::new(),
                             tunnels: Vec::new(),
@@ -1517,6 +1529,7 @@ mod tests {
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
                 compression: false,
+                startup_command: None,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
@@ -1681,6 +1694,7 @@ mod tests {
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
                 compression: false,
+                startup_command: None,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
@@ -1700,7 +1714,8 @@ mod tests {
             reconnect_error: None,
             tunnel_status: Vec::new(),
         };
-        tab.start(&ui, &client, &[], None, dir.path()).unwrap();
+        tab.start(&ui, &client, &[], None, dir.path(), false)
+            .unwrap();
         tab.status = Status::Connected { compressed: false };
         tab.files = FilePanel::with_pending_overwrite();
         assert!(tab.files.has_dialog());
@@ -1708,7 +1723,8 @@ mod tests {
             settings.connection.host = "127.0.0.2".into();
         }
         tab.refresh_session(&[Entry::Session(saved)]).unwrap();
-        tab.start(&ui, &client, &[], None, dir.path()).unwrap();
+        tab.start(&ui, &client, &[], None, dir.path(), false)
+            .unwrap();
         assert!(!tab.files.has_dialog());
         assert!(tab.files.open);
     }
@@ -1733,6 +1749,7 @@ mod tests {
                         auth: SshAuth::Password,
                         keepalive_seconds: 30,
                         compression: false,
+                        startup_command: None,
                         remote_monitor: false,
                         jump_hosts: Vec::new(),
                         tunnels: Vec::new(),
@@ -1850,6 +1867,7 @@ mod tests {
                 auth: SshAuth::Password,
                 keepalive_seconds: 30,
                 compression: false,
+                startup_command: None,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),

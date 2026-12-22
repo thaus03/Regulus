@@ -1667,6 +1667,7 @@ mod tests {
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
                 compression: false,
+                startup_command: None,
                 jump_hosts,
                 remote_monitor: false,
                 tunnels: Vec::new(),

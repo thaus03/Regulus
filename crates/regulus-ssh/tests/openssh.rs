@@ -380,6 +380,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
         },
         keepalive_seconds: 30,
         compression: true,
+        startup_command: None,
         remote_monitor: true,
         jump_hosts: Vec::new(),
         tunnels: Vec::new(),
@@ -499,6 +500,7 @@ fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, End
             },
             keepalive_seconds: 30,
             compression: false,
+            startup_command: None,
             jump_hosts: Vec::new(),
             remote_monitor: false,
             tunnels: Vec::new(),
@@ -529,6 +531,49 @@ fn accept_jump(connection: &mut Connection, port: u16) {
             panic!("connection closed before authenticating {expected}: {result:?}")
         }
         _ => panic!("expected passphrase for {expected}"),
+    }
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_runs_startup_command_on_every_connection_and_keeps_shell_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let (_server, mut destination) = jump_fixture(dir.path(), &username(), None);
+    destination.settings.startup_command = Some("printf '\\nregulus-%s\\n' startup".into());
+    let paths = KnownHosts {
+        openssh: None,
+        regulus: dir.path().join("known_hosts"),
+    };
+    let client = SshClient::new().unwrap();
+    for _ in 0..2 {
+        let mut connection = client.connect(
+            destination.settings.clone(),
+            None,
+            paths.clone(),
+            Size::default(),
+            || {},
+        );
+        match next(&mut connection) {
+            Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Once).is_ok()),
+            _ => panic!("expected host verification"),
+        }
+        match next(&mut connection) {
+            Event::Passphrase { reply, .. } => {
+                assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok());
+            }
+            _ => panic!("expected encrypted key prompt"),
+        }
+        loop {
+            match next(&mut connection) {
+                Event::Connected { .. } => break,
+                Event::Output(_) => {}
+                Event::Closed(result) => panic!("failed opening shell: {result:?}"),
+                _ => panic!("unexpected event opening shell"),
+            }
+        }
+        wait_for_line(&mut connection, "regulus-startup");
+        assert!(connection.input(b"printf '\\nregulus-%s\\n' interactive\r".to_vec()));
+        wait_for_line(&mut connection, "regulus-interactive");
     }
 }
 
@@ -776,6 +821,7 @@ fn check_tunnels(via_jump: bool) {
                 },
                 keepalive_seconds: 30,
                 compression: true,
+                startup_command: None,
                 jump_hosts: Vec::new(),
                 remote_monitor: via_jump,
                 tunnels: rules
