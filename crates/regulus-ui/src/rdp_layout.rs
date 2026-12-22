@@ -5,13 +5,15 @@ const US: u32 = 0x0409;
 pub struct ClientKeyboard {
     pub layout: u32,
     #[cfg(target_os = "linux")]
+    abnt2: bool,
+    #[cfg(target_os = "linux")]
     x11: Option<linux::Keyboard>,
 }
 
 impl ClientKeyboard {
     #[cfg(target_os = "linux")]
     pub fn is_abnt2(&self) -> bool {
-        self.x11.is_some() && self.layout == 0x0001_0416
+        self.abnt2
     }
 
     pub fn locks(&self) -> Option<KeyboardLocks> {
@@ -42,12 +44,11 @@ impl ClientKeyboard {
         #[cfg(target_os = "linux")]
         {
             let x11 = linux::Keyboard::open();
-            let layout = x11
+            let (layout, abnt2) = x11
                 .as_ref()
                 .and_then(linux::Keyboard::layout)
-                .or_else(linux::locale_layout)
-                .unwrap_or(US);
-            Self { layout, x11 }
+                .unwrap_or_else(|| (linux::locale_layout().unwrap_or(US), false));
+            Self { layout, abnt2, x11 }
         }
         #[cfg(windows)]
         {
@@ -189,7 +190,7 @@ mod linux {
             })
         }
 
-        pub fn layout(&self) -> Option<u32> {
+        pub fn layout(&self) -> Option<(u32, bool)> {
             let atom = self
                 .connection
                 .intern_atom(true, b"_XKB_RULES_NAMES")
@@ -244,7 +245,7 @@ mod linux {
         }
     }
 
-    fn rules_layout(names: &str, group: usize) -> Option<u32> {
+    fn rules_layout(names: &str, group: usize) -> Option<(u32, bool)> {
         let mut fields = names.split('\0').skip(2);
         let layout = fields.next()?.split(',').nth(group)?;
         let variant = fields
@@ -253,7 +254,8 @@ mod linux {
             .split(',')
             .nth(group)
             .unwrap_or("");
-        xkb_layout(layout, variant)
+        let abnt2 = layout == "br" && matches!(variant, "" | "abnt2" | "nodeadkeys");
+        Some((xkb_layout(layout, variant)?, abnt2))
     }
 
     fn xkb_layout(layout: &str, variant: &str) -> Option<u32> {
@@ -318,16 +320,24 @@ mod linux {
         #[test]
         fn selects_the_active_xkb_group_and_variant() {
             let rules = "evdev\0pc105\0us,pt\0intl,\0\0";
-            assert_eq!(rules_layout(rules, 0), Some(0x0002_0409));
-            assert_eq!(rules_layout(rules, 1), Some(0x0816));
+            assert_eq!(rules_layout(rules, 0), Some((0x0002_0409, false)));
+            assert_eq!(rules_layout(rules, 1), Some((0x0816, false)));
             assert_eq!(rules_layout(rules, 2), None);
         }
 
         #[test]
         fn selects_abnt2_after_the_active_xkb_group_changes() {
             let rules = "evdev\0pc105\0us,br\0intl,abnt2\0\0";
-            assert_eq!(rules_layout(rules, 0), Some(0x0002_0409));
-            assert_eq!(rules_layout(rules, 1), Some(0x0001_0416));
+            assert_eq!(rules_layout(rules, 0), Some((0x0002_0409, false)));
+            assert_eq!(rules_layout(rules, 1), Some((0x0001_0416, true)));
+        }
+
+        #[test]
+        fn brazilian_dvorak_is_not_a_standard_abnt2_keymap() {
+            let rules = "evdev\0abnt2\0br,br,br\0dvorak,,nodeadkeys\0\0";
+            assert_eq!(rules_layout(rules, 0), Some((0x0001_0416, false)));
+            assert_eq!(rules_layout(rules, 1), Some((0x0001_0416, true)));
+            assert_eq!(rules_layout(rules, 2), Some((0x0001_0416, true)));
         }
 
         #[test]
