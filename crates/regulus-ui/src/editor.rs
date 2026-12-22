@@ -203,15 +203,12 @@ impl SessionEditor {
         egui::ScrollArea::vertical()
             .id_salt(self.tab as u8)
             .max_height(height)
-            .min_scrolled_height(height)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                match self.tab {
-                    EditorTab::General => self.show_general(ui, entries, vault),
-                    EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
-                    EditorTab::Tunnels => self.show_tunnels(ui, vault),
-                }
-                ui.add_space(8.0);
+            .min_scrolled_height(0.0)
+            .auto_shrink([false, true])
+            .show(ui, |ui| match self.tab {
+                EditorTab::General => self.show_general(ui, entries, vault),
+                EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
+                EditorTab::Tunnels => self.show_tunnels(ui, vault),
             });
     }
 
@@ -369,10 +366,16 @@ impl SessionEditor {
         if self.protocol == Protocol::Ssh {
             ui.separator();
             ui.strong("Opções da sessão");
-            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
-            ui.weak("Use 0 para desativar o keepalive.");
-            ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
-            ui.checkbox(&mut self.compression, "Compressão SSH");
+            ui.horizontal_wrapped(|ui| {
+                ui.vertical(|ui| {
+                    text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
+                    ui.weak("Use 0 para desativar o keepalive.");
+                });
+                ui.vertical(|ui| {
+                    ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
+                    ui.checkbox(&mut self.compression, "Compressão SSH");
+                });
+            });
             text_field(ui, "Executar comando", &mut self.startup_command, width);
             ui.weak("Não inclua senhas ou outros segredos: o comando é salvo em texto simples.");
         }
