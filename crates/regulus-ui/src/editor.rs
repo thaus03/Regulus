@@ -23,6 +23,28 @@ enum Auth {
     Agent,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum EditorTab {
+    General,
+    JumpHosts,
+    Tunnels,
+}
+
+#[derive(Debug)]
+pub(super) struct EditorError {
+    tab: EditorTab,
+    pub message: &'static str,
+}
+
+impl EditorError {
+    fn general(message: &'static str) -> Self {
+        Self {
+            tab: EditorTab::General,
+            message,
+        }
+    }
+}
+
 pub struct SessionEditor {
     pub parent: Option<Uuid>,
     pub existing: Option<Uuid>,
@@ -39,6 +61,9 @@ pub struct SessionEditor {
     jump_hosts: Vec<Uuid>,
     tunnels: Vec<SshTunnel>,
     protocol: Protocol,
+    tab: EditorTab,
+    jump_error: bool,
+    show_validation: bool,
     auth: Auth,
     password: Zeroizing<String>,
     forget_password: bool,
@@ -62,6 +87,9 @@ impl SessionEditor {
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
             protocol: Protocol::Ssh,
+            tab: EditorTab::General,
+            jump_error: false,
+            show_validation: false,
             auth: Auth::Password,
             password: Zeroizing::default(),
             forget_password: false,
@@ -107,7 +135,8 @@ impl SessionEditor {
         }
     }
 
-    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str, entries: &[Entry]) {
+    pub fn show(&mut self, ui: &mut egui::Ui, folder: &str, entries: &[Entry], height: f32) {
+        let top = ui.next_widget_position().y;
         let mut protocol = self.protocol;
         ui.horizontal_wrapped(|ui| {
             design::segmented(
@@ -129,33 +158,125 @@ impl SessionEditor {
                 .into();
             }
             self.protocol = protocol;
+            self.tab = EditorTab::General;
+            self.jump_error = false;
+            self.show_validation = false;
         }
 
+        if protocol == Protocol::Ssh {
+            let width = ui.available_width();
+            let spacing = ui.spacing().item_spacing.x;
+            let host_width = (width - spacing * 2.0) * 0.48;
+            let port_width = (width - spacing * 2.0) * 0.15;
+            let user_width = width - spacing * 2.0 - host_width - port_width;
+            ui.horizontal(|ui| {
+                text_field(ui, "Host", &mut self.host, host_width);
+                text_field(ui, "Usuário (opcional)", &mut self.username, user_width);
+                text_field(ui, "Porta", &mut self.port, port_width);
+            });
+            self.show_tabs(ui);
+        }
+        let height = (height - (ui.next_widget_position().y - top)).max(36.0);
+        egui::ScrollArea::vertical()
+            .id_salt(self.tab as u8)
+            .max_height(height)
+            .min_scrolled_height(height)
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                match self.tab {
+                    EditorTab::General => self.show_general(ui),
+                    EditorTab::JumpHosts => self.show_jump_hosts(ui, entries),
+                    EditorTab::Tunnels => self.show_tunnels(ui),
+                }
+                ui.add_space(8.0);
+            });
+    }
+
+    fn show_tabs(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            for (tab, label) in self.tabs() {
+                let marked = self.tab_has_error(tab);
+                let label = if marked {
+                    egui::RichText::new(format!("{label}  ·  Erro"))
+                        .color(ui.visuals().error_fg_color)
+                } else {
+                    egui::RichText::new(label)
+                };
+                if ui
+                    .add(egui::Button::new(label).selected(self.tab == tab))
+                    .clicked()
+                {
+                    self.tab = tab;
+                }
+            }
+        });
+    }
+
+    fn tabs(&self) -> [(EditorTab, String); 3] {
+        let counted = |label: &str, count| {
+            if count == 0 {
+                label.to_owned()
+            } else {
+                format!("{label} ({count})")
+            }
+        };
+        [
+            (EditorTab::General, "Geral".into()),
+            (
+                EditorTab::JumpHosts,
+                counted("Jump hosts", self.jump_hosts.len()),
+            ),
+            (EditorTab::Tunnels, counted("Túneis", self.tunnels.len())),
+        ]
+    }
+
+    pub(super) fn show_session_error(&mut self, error: &EditorError) {
+        self.show_validation = true;
+        self.tab = error.tab;
+    }
+
+    pub(super) fn show_jump_error(&mut self) {
+        if self.protocol == Protocol::Ssh {
+            self.jump_error = true;
+            self.tab = EditorTab::JumpHosts;
+        }
+    }
+
+    fn tab_has_error(&self, tab: EditorTab) -> bool {
+        match tab {
+            EditorTab::General => {
+                self.show_validation
+                    && (self.validate_connection().is_err() || self.ssh_options().is_err())
+            }
+            EditorTab::JumpHosts => self.jump_error,
+            EditorTab::Tunnels => {
+                self.show_validation && self.tunnels.iter().any(|tunnel| tunnel.validate().is_err())
+            }
+        }
+    }
+
+    fn show_general(&mut self, ui: &mut egui::Ui) {
         ui.separator();
-        ui.strong("Conexão");
         let width = ui.available_width();
+        if self.protocol == Protocol::Rdp {
+            ui.strong("Conexão");
+        }
         text_field(ui, "Nome", &mut self.name, width);
         let wide = (width - ui.spacing().item_spacing.x) * 0.67;
         let narrow = width - wide - ui.spacing().item_spacing.x;
-        ui.horizontal(|ui| {
-            text_field(ui, "Host", &mut self.host, wide);
-            text_field(ui, "Porta", &mut self.port, narrow);
-        });
-        ui.horizontal(|ui| {
-            text_field(ui, "Usuário (opcional)", &mut self.username, wide);
-            if protocol == Protocol::Rdp {
+        if self.protocol == Protocol::Rdp {
+            ui.horizontal(|ui| {
+                text_field(ui, "Host", &mut self.host, wide);
+                text_field(ui, "Porta", &mut self.port, narrow);
+            });
+            ui.horizontal(|ui| {
+                text_field(ui, "Usuário (opcional)", &mut self.username, wide);
                 text_field(ui, "Domínio (opcional)", &mut self.domain, narrow);
-            } else {
-                text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
-            }
-        });
-        if protocol == Protocol::Ssh {
-            ui.weak("Use 0 para desativar o keepalive.");
-            ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
+            });
         }
         ui.separator();
         ui.strong("Autenticação");
-        if protocol == Protocol::Ssh {
+        if self.protocol == Protocol::Ssh {
             self.show_auth(ui);
             if self.auth == Auth::Key {
                 text_field(ui, "Caminho da chave", &mut self.key_path, width);
@@ -181,9 +302,12 @@ impl SessionEditor {
         if self.original_credential.is_some() && self.accepts_password() {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
         }
-        if protocol == Protocol::Ssh {
-            self.show_jump_hosts(ui, entries);
-            self.show_tunnels(ui);
+        if self.protocol == Protocol::Ssh {
+            ui.separator();
+            ui.strong("Opções da sessão");
+            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
+            ui.weak("Use 0 para desativar o keepalive.");
+            ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
         }
     }
 
@@ -225,8 +349,10 @@ impl SessionEditor {
         }
         if let Some(index) = remove {
             self.jump_hosts.remove(index);
+            self.jump_error = false;
         } else if let Some((a, b)) = swap {
             self.jump_hosts.swap(a, b);
+            self.jump_error = false;
         }
         let mut choices = choices
             .into_iter()
@@ -256,6 +382,9 @@ impl SessionEditor {
                 }
             });
         self.jump_hosts.extend(add);
+        if add.is_some() {
+            self.jump_error = false;
+        }
     }
 
     fn show_tunnels(&mut self, ui: &mut egui::Ui) {
@@ -265,6 +394,10 @@ impl SessionEditor {
         let mut remove = None;
         for (index, tunnel) in self.tunnels.iter_mut().enumerate() {
             ui.push_id(index, |ui| {
+                let validation = self
+                    .show_validation
+                    .then(|| tunnel.validate().err())
+                    .flatten();
                 ui.horizontal_wrapped(|ui| {
                     let label = match tunnel.kind {
                         SshTunnelKind::Local { .. } => "-L · Local",
@@ -273,7 +406,10 @@ impl SessionEditor {
                     };
                     ui.strong(label);
                     ui.label("Porta de escuta");
-                    ui.add(egui::DragValue::new(&mut tunnel.listen_port).range(1..=u16::MAX));
+                    let invalid = validation.is_some() && tunnel.listen_port == 0;
+                    invalid_input_style(ui, invalid, |ui| {
+                        ui.add(egui::DragValue::new(&mut tunnel.listen_port).range(1..=u16::MAX));
+                    });
                     if ui.button("Remover").clicked() {
                         remove = Some(index);
                     }
@@ -283,12 +419,23 @@ impl SessionEditor {
                 {
                     let width = ui.available_width();
                     ui.horizontal_wrapped(|ui| {
-                        text_field(ui, "Host de destino", host, (width * 0.65).max(1.0));
-                        ui.vertical(|ui| {
-                            ui.weak("Porta de destino");
-                            ui.add(egui::DragValue::new(port).range(1..=u16::MAX));
+                        let invalid_host = validation.is_some()
+                            && (host.is_empty()
+                                || host.chars().any(|c| c.is_whitespace() || c.is_control()));
+                        invalid_input_style(ui, invalid_host, |ui| {
+                            text_field(ui, "Host de destino", host, (width * 0.65).max(1.0));
+                        });
+                        let invalid_port = validation.is_some() && *port == 0;
+                        invalid_input_style(ui, invalid_port, |ui| {
+                            ui.vertical(|ui| {
+                                ui.weak("Porta de destino");
+                                ui.add(egui::DragValue::new(port).range(1..=u16::MAX));
+                            });
                         });
                     });
+                }
+                if let Some(message) = validation {
+                    ui.colored_label(ui.visuals().error_fg_color, message);
                 }
                 ui.add_space(4.0);
             });
@@ -342,10 +489,9 @@ impl SessionEditor {
         self.protocol == Protocol::Rdp || self.auth == Auth::Password
     }
 
-    pub fn session(&self) -> Result<Session, &'static str> {
-        let name = self.name.trim();
+    fn validate_connection(&self) -> Result<ConnectionSettings, &'static str> {
         let host = self.host.trim();
-        if name.is_empty() || host.is_empty() {
+        if self.name.trim().is_empty() || host.is_empty() {
             return Err("Preencha o nome e o host.");
         }
         if host.chars().any(char::is_whitespace) {
@@ -358,40 +504,56 @@ impl SessionEditor {
             .ok()
             .filter(|port| *port > 0)
             .ok_or("A porta deve estar entre 1 e 65535.")?;
-        let connection = ConnectionSettings {
+        Ok(ConnectionSettings {
             host: host.into(),
             port,
             username: optional_field(&self.username),
+        })
+    }
+
+    fn ssh_options(&self) -> Result<(u16, SshAuth), &'static str> {
+        let keepalive = self
+            .keepalive
+            .trim()
+            .parse()
+            .map_err(|_| "Informe um keepalive entre 0 e 65535 segundos.")?;
+        let auth = match self.auth {
+            Auth::Password => SshAuth::Password,
+            Auth::Agent => SshAuth::Agent,
+            Auth::Key => {
+                if self.key_path.trim().is_empty() {
+                    return Err("Informe o caminho da chave.");
+                }
+                SshAuth::Key {
+                    key_path: self.key_path.trim().into(),
+                }
+            }
         };
+        Ok((keepalive, auth))
+    }
+
+    pub(super) fn session(&self) -> Result<Session, EditorError> {
+        let connection = self.validate_connection().map_err(EditorError::general)?;
         if self.protocol == Protocol::Ssh {
             for tunnel in &self.tunnels {
-                tunnel.validate()?;
+                tunnel.validate().map_err(|message| EditorError {
+                    tab: EditorTab::Tunnels,
+                    message,
+                })?;
             }
         }
         let target = match self.protocol {
-            Protocol::Ssh => SessionTarget::Ssh(SshSettings {
-                connection,
-                remote_monitor: self.remote_monitor,
-                jump_hosts: self.jump_hosts.clone(),
-                tunnels: self.tunnels.clone(),
-                keepalive_seconds: self
-                    .keepalive
-                    .trim()
-                    .parse()
-                    .map_err(|_| "Informe um keepalive entre 0 e 65535 segundos.")?,
-                auth: match self.auth {
-                    Auth::Password => SshAuth::Password,
-                    Auth::Agent => SshAuth::Agent,
-                    Auth::Key => {
-                        if self.key_path.trim().is_empty() {
-                            return Err("Informe o caminho da chave.");
-                        }
-                        SshAuth::Key {
-                            key_path: self.key_path.trim().into(),
-                        }
-                    }
-                },
-            }),
+            Protocol::Ssh => {
+                let (keepalive_seconds, auth) = self.ssh_options().map_err(EditorError::general)?;
+                SessionTarget::Ssh(SshSettings {
+                    connection,
+                    remote_monitor: self.remote_monitor,
+                    jump_hosts: self.jump_hosts.clone(),
+                    tunnels: self.tunnels.clone(),
+                    keepalive_seconds,
+                    auth,
+                })
+            }
             Protocol::Rdp => SessionTarget::Rdp(RdpSettings {
                 connection,
                 domain: optional_field(&self.domain),
@@ -404,7 +566,7 @@ impl SessionEditor {
         };
         Ok(Session {
             id: self.existing.unwrap_or_else(Uuid::new_v4),
-            name: name.into(),
+            name: self.name.trim().into(),
             credential_id: if retains_credential && !self.forget_password {
                 self.original_credential
             } else {
@@ -443,6 +605,21 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
     });
 }
 
+fn invalid_input_style(ui: &mut egui::Ui, invalid: bool, show: impl FnOnce(&mut egui::Ui)) {
+    ui.scope(|ui| {
+        if invalid {
+            let visuals = ui.visuals_mut();
+            let error = visuals.error_fg_color;
+            visuals.override_text_color = Some(error);
+            let stroke = egui::Stroke::new(1.0_f32, error);
+            visuals.widgets.inactive.bg_stroke = stroke;
+            visuals.widgets.hovered.bg_stroke = stroke;
+            visuals.selection.stroke = stroke;
+        }
+        show(ui);
+    });
+}
+
 fn optional_field(value: &str) -> Option<String> {
     let value = value.trim();
     (!value.is_empty()).then(|| value.to_owned())
@@ -451,6 +628,68 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correcting_a_tunnel_field_keeps_keyboard_focus() {
+        let ctx = egui::Context::default();
+        let mut host = String::new();
+        let mut focused_id = None;
+        for invalid in [true, false] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    invalid_input_style(ui, invalid, |ui| {
+                        let response = ui.text_edit_singleline(&mut host);
+                        if invalid {
+                            response.request_focus();
+                            focused_id = Some(response.id);
+                        } else {
+                            assert_eq!(Some(response.id), focused_id);
+                            assert!(response.has_focus());
+                        }
+                    });
+                });
+            });
+            host.push('a');
+        }
+    }
+
+    #[test]
+    fn tunnel_validation_selects_and_marks_its_tab_until_corrected() {
+        let mut editor = SessionEditor::new(None, None);
+        editor.name = "Web 01".into();
+        editor.host = "example.test".into();
+        editor.jump_hosts = vec![Uuid::new_v4(), Uuid::new_v4()];
+        assert_eq!(editor.tabs()[2].1, "Túneis");
+        editor.tunnels.push(SshTunnel {
+            listen_port: 8443,
+            kind: SshTunnelKind::Remote {
+                host: String::new(),
+                port: 443,
+            },
+        });
+        assert_eq!(editor.tabs()[1].1, "Jump hosts (2)");
+        assert_eq!(editor.tabs()[2].1, "Túneis (1)");
+
+        let error = editor.session().unwrap_err();
+        editor.show_session_error(&error);
+        assert_eq!(editor.tab, EditorTab::Tunnels);
+        assert!(editor.tab_has_error(EditorTab::Tunnels));
+        assert!(!editor.tab_has_error(EditorTab::General));
+
+        let SshTunnelKind::Remote { host, .. } = &mut editor.tunnels[0].kind else {
+            unreachable!()
+        };
+        *host = "127.0.0.1".into();
+        assert!(!editor.tab_has_error(EditorTab::Tunnels));
+        assert!(editor.session().is_ok());
+
+        editor.tab = EditorTab::JumpHosts;
+        editor.port = "0".into();
+        let error = editor.session().unwrap_err();
+        editor.show_session_error(&error);
+        assert_eq!(editor.tab, EditorTab::General);
+        assert!(editor.tab_has_error(EditorTab::General));
+    }
 
     #[test]
     fn authentication_segment_changes_selection_without_closing_the_modal() {
