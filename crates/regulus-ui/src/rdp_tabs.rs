@@ -44,6 +44,7 @@ struct Tab {
     connection: Option<Connection>,
     certificate: Option<Certificate>,
     status: String,
+    error_details: Option<String>,
     connected: bool,
     texture: Option<egui::TextureHandle>,
     frame_size: Option<Size>,
@@ -137,6 +138,7 @@ impl RdpTabs {
             connection: None,
             certificate: None,
             status: String::new(),
+            error_details: None,
             connected: false,
             texture: None,
             frame_size: None,
@@ -417,6 +419,7 @@ impl Tab {
         self.input_active = false;
         self.requested = self.size;
         self.status = "Conectando…".into();
+        self.error_details = None;
         let ctx = ctx.clone();
         match password(&self.session, vault).and_then(|password| {
             client
@@ -466,8 +469,13 @@ impl Tab {
                 }
                 Event::Clipboard(text) => self.clipboard = Some(text),
                 Event::ClipboardUnavailable(reason) => self.status = reason.into(),
-                Event::Closed(status) => {
-                    self.status = status;
+                Event::Closed(error) => {
+                    self.error_details = error
+                        .as_ref()
+                        .and_then(regulus_rdp::RdpError::details)
+                        .map(str::to_owned);
+                    self.status = error
+                        .map_or_else(|| "Sessão RDP encerrada.".into(), |error| error.to_string());
                     closed = true;
                 }
             }
@@ -557,6 +565,9 @@ impl Tab {
         let focus_canvas = false;
         ui.horizontal(|ui| {
             ui.label(&self.status);
+            if let Some(details) = &self.error_details {
+                ui.label("Detalhes").on_hover_text(details);
+            }
             restart = self.connection.is_none() && ui.button("Reconectar").clicked();
             fallback = ui.button("Abrir no cliente do sistema").clicked();
             if self.connected && allow_input {

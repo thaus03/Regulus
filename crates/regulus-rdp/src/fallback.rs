@@ -59,7 +59,7 @@ pub fn launch_system_client(settings: &RdpSettings) -> Result<(), RdpError> {
     #[cfg(windows)]
     {
         use std::io::Write as _;
-        let failed = |_| RdpError("Não foi possível preparar o arquivo temporário do mstsc.");
+        let failed = |_| RdpError::new("Não foi possível preparar o arquivo temporário do mstsc.");
         let mut file = tempfile::Builder::new()
             .suffix(".rdp")
             .tempfile()
@@ -73,7 +73,7 @@ pub fn launch_system_client(settings: &RdpSettings) -> Result<(), RdpError> {
         let mut child = Command::new("mstsc.exe")
             .arg(&path)
             .spawn()
-            .map_err(|_| RdpError("Não foi possível abrir o mstsc."))?;
+            .map_err(|_| RdpError::new("Não foi possível abrir o mstsc."))?;
         std::thread::spawn(move || {
             let _ = child.wait();
             drop(path);
@@ -103,15 +103,15 @@ pub fn launch_system_client(settings: &RdpSettings) -> Result<(), RdpError> {
                     return Ok(());
                 }
                 Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(RdpError("Não foi possível abrir o FreeRDP.")),
+                Err(_) => return Err(RdpError::new("Não foi possível abrir o FreeRDP.")),
             }
         }
-        Err(RdpError("Nenhum cliente FreeRDP foi encontrado."))
+        Err(RdpError::new("Nenhum cliente FreeRDP foi encontrado."))
     }
     #[cfg(not(any(windows, target_os = "linux")))]
     {
         let _ = settings;
-        Err(RdpError(
+        Err(RdpError::new(
             "Cliente RDP do sistema não disponível nesta plataforma.",
         ))
     }
