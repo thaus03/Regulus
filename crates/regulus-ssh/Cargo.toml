@@ -10,7 +10,7 @@ scp = []
 [dependencies]
 regulus-core.workspace = true
 thiserror.workspace = true
-russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1"] }
+russh = { version = "0.66.2", default-features = false, features = ["ring", "cipher-aes-ctr", "cipher-aes-gcm", "kex-ecdh", "key-ecdsa", "key-rsa", "key-encryption", "hash-sha1", "flate2"] }
 tokio = { version = "1", features = ["fs", "rt-multi-thread", "sync"] }
 russh-sftp = "4.0.0"
 tempfile.workspace = true

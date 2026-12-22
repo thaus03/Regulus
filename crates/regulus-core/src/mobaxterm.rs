@@ -270,6 +270,7 @@ fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
             connection,
             auth: SshAuth::Password,
             keepalive_seconds: default_ssh_keepalive(),
+            compression: false,
             jump_hosts: Vec::new(),
             remote_monitor: false,
             tunnels: Vec::new(),
