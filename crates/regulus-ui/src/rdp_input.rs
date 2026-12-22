@@ -8,6 +8,8 @@ use regulus_rdp::{
 #[derive(Default)]
 pub struct Keyboard {
     pressed: BTreeMap<Key, Scancode>,
+    #[cfg(target_os = "linux")]
+    abnt2: bool,
     modifiers: Modifiers,
     right_alt: bool,
     suppress_paired_text: bool,
@@ -16,6 +18,11 @@ pub struct Keyboard {
 }
 
 impl Keyboard {
+    #[cfg(target_os = "linux")]
+    pub fn set_abnt2(&mut self, abnt2: bool) {
+        self.abnt2 = abnt2;
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -65,11 +72,22 @@ impl Keyboard {
                 ..
             } => {
                 let physical = physical_key.unwrap_or(*key);
+                #[cfg(target_os = "linux")]
+                let abnt2_code = self
+                    .abnt2
+                    .then(|| abnt2_scancode(*key, *physical_key))
+                    .flatten();
+                #[cfg(not(target_os = "linux"))]
+                let abnt2_code: Option<(Key, u16)> = None;
+                let (physical, mapping) = match abnt2_code {
+                    Some((key, code)) => (key, Some((Scancode::from_u16(code), true))),
+                    None => (physical, scancode(physical)),
+                };
                 if !pressed {
                     if let Some(code) = self.pressed.remove(&physical) {
                         operations.push(Operation::KeyReleased(code));
                     }
-                } else if let Some((code, printable)) = scancode(physical) {
+                } else if let Some((code, printable)) = mapping {
                     let has_text = matches!(next, Some(Event::Text(_)));
                     let ime_input = matches!(
                         next,
@@ -80,7 +98,10 @@ impl Keyboard {
                     let shortcut = modifiers.ctrl || modifiers.alt;
                     if !self.composing
                         && !ime_input
-                        && (physical_key.is_some() || !printable || shortcut)
+                        && (abnt2_code.is_some()
+                            || physical_key.is_some()
+                            || !printable
+                            || shortcut)
                     {
                         let alt_gr = cfg!(windows) && modifiers.ctrl && modifiers.alt && has_text;
                         self.modifiers(*modifiers, right_alt || alt_gr, &mut operations);
@@ -163,6 +184,17 @@ impl Keyboard {
         } else {
             Operation::MouseButtonReleased(button)
         });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn abnt2_scancode(logical: Key, physical: Option<Key>) -> Option<(Key, u16)> {
+    // egui-winit drops IntlRo and IntlBackslash and folds NumpadDivide into Slash.
+    match (logical, physical) {
+        (Key::Slash | Key::Questionmark, None) => Some((Key::Questionmark, 0x73)),
+        (Key::Backslash | Key::Pipe, None) => Some((Key::Pipe, 0x56)),
+        (Key::Slash, Some(Key::Slash)) => Some((Key::Slash, 0xe035)),
+        _ => None,
     }
 }
 
@@ -429,6 +461,67 @@ mod tests {
             matches!(keyboard.release_modifiers(Modifiers::NONE, false).as_slice(),
             [Operation::KeyReleased(alt)] if alt.as_u16() == 0xe038)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn abnt2_recovers_extra_scancodes_without_unicode_duplicates() {
+        for (logical, release, physical_key, modifiers, text, expected) in [
+            (Key::Slash, Key::Slash, None, Modifiers::NONE, "/", 0x73),
+            (
+                Key::Questionmark,
+                Key::Slash,
+                None,
+                Modifiers::SHIFT,
+                "?",
+                0x73,
+            ),
+            (
+                Key::Backslash,
+                Key::Backslash,
+                None,
+                Modifiers::NONE,
+                "\\",
+                0x56,
+            ),
+            (Key::Pipe, Key::Backslash, None, Modifiers::SHIFT, "|", 0x56),
+            (
+                Key::Slash,
+                Key::Slash,
+                Some(Key::Slash),
+                Modifiers::NONE,
+                "/",
+                0xe035,
+            ),
+            (
+                Key::Semicolon,
+                Key::Semicolon,
+                Some(Key::Slash),
+                Modifiers::NONE,
+                ";",
+                0x35,
+            ),
+        ] {
+            let mut keyboard = Keyboard::default();
+            keyboard.set_abnt2(true);
+            let event = |key, pressed| Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            let text = Event::Text(text.into());
+            let ops = keyboard.key(&event(logical, true), Some(&text), false);
+            assert!(
+                matches!(ops.last(), Some(Operation::KeyPressed(code)) if code.as_u16() == expected)
+            );
+            assert!(keyboard.key(&text, None, false).is_empty());
+            let ops = keyboard.key(&event(release, false), None, false);
+            assert!(
+                matches!(ops.as_slice(), [Operation::KeyReleased(code)] if code.as_u16() == expected)
+            );
+        }
     }
 
     #[test]

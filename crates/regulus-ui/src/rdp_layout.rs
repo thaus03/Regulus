@@ -9,6 +9,11 @@ pub struct ClientKeyboard {
 }
 
 impl ClientKeyboard {
+    #[cfg(target_os = "linux")]
+    pub fn is_abnt2(&self) -> bool {
+        self.x11.is_some() && self.layout == 0x0001_0416
+    }
+
     pub fn locks(&self) -> Option<KeyboardLocks> {
         #[cfg(target_os = "linux")]
         {

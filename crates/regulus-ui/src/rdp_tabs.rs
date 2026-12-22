@@ -724,6 +724,14 @@ impl Tab {
         if toolbar_key_activation {
             remove_toolbar_keys(&mut events);
         }
+        #[cfg(target_os = "linux")]
+        self.keyboard.set_abnt2(
+            !self.use_ime
+                && self
+                    .client_keyboard
+                    .as_ref()
+                    .is_some_and(|keyboard| keyboard.is_abnt2()),
+        );
         let read_right_alt = self.keyboard.right_alt_down()
             || events.iter().any(|event| {
                 matches!(
