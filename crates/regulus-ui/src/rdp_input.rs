@@ -7,7 +7,9 @@ use regulus_rdp::{
 
 #[derive(Default)]
 pub struct Keyboard {
-    pressed: BTreeMap<Key, Scancode>,
+    pressed: BTreeMap<PressedKey, Scancode>,
+    #[cfg(target_os = "linux")]
+    abnt2: bool,
     modifiers: Modifiers,
     right_alt: bool,
     suppress_paired_text: bool,
@@ -15,7 +17,26 @@ pub struct Keyboard {
     locks: Option<KeyboardLocks>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PressedKey {
+    Egui(Key),
+    #[cfg(target_os = "linux")]
+    KeypadDivide,
+}
+
+enum Abnt2Key {
+    #[cfg(target_os = "linux")]
+    Tap(u16),
+    #[cfg(target_os = "linux")]
+    KeypadDivide,
+}
+
 impl Keyboard {
+    #[cfg(target_os = "linux")]
+    pub fn set_abnt2(&mut self, abnt2: bool) {
+        self.abnt2 = abnt2;
+    }
+
     pub fn reset(&mut self) {
         *self = Self::default();
     }
@@ -65,11 +86,33 @@ impl Keyboard {
                 ..
             } => {
                 let physical = physical_key.unwrap_or(*key);
+                #[cfg(target_os = "linux")]
+                let abnt2_code = self
+                    .abnt2
+                    .then(|| abnt2_scancode(*key, *physical_key))
+                    .flatten();
+                #[cfg(not(target_os = "linux"))]
+                let abnt2_code: Option<Abnt2Key> = None;
+                let (physical, mapping, tap) = match abnt2_code {
+                    #[cfg(target_os = "linux")]
+                    Some(Abnt2Key::Tap(code)) => (
+                        PressedKey::Egui(physical),
+                        Some((Scancode::from_u16(code), true)),
+                        true,
+                    ),
+                    #[cfg(target_os = "linux")]
+                    Some(Abnt2Key::KeypadDivide) => (
+                        PressedKey::KeypadDivide,
+                        Some((Scancode::from_u16(0xe035), true)),
+                        false,
+                    ),
+                    None => (PressedKey::Egui(physical), scancode(physical), false),
+                };
                 if !pressed {
-                    if let Some(code) = self.pressed.remove(&physical) {
+                    if !tap && let Some(code) = self.pressed.remove(&physical) {
                         operations.push(Operation::KeyReleased(code));
                     }
-                } else if let Some((code, printable)) = scancode(physical) {
+                } else if let Some((code, printable)) = mapping {
                     let has_text = matches!(next, Some(Event::Text(_)));
                     let ime_input = matches!(
                         next,
@@ -80,12 +123,19 @@ impl Keyboard {
                     let shortcut = modifiers.ctrl || modifiers.alt;
                     if !self.composing
                         && !ime_input
-                        && (physical_key.is_some() || !printable || shortcut)
+                        && (abnt2_code.is_some()
+                            || physical_key.is_some()
+                            || !printable
+                            || shortcut)
                     {
                         let alt_gr = cfg!(windows) && modifiers.ctrl && modifiers.alt && has_text;
                         self.modifiers(*modifiers, right_alt || alt_gr, &mut operations);
-                        self.pressed.insert(physical, code);
                         operations.push(Operation::KeyPressed(code));
+                        if tap {
+                            operations.push(Operation::KeyReleased(code));
+                        } else {
+                            self.pressed.insert(physical, code);
+                        }
                         self.suppress_paired_text = has_text;
                     }
                 }
@@ -130,7 +180,7 @@ impl Keyboard {
     }
 
     pub fn is_pressed(&self, physical: Key) -> bool {
-        self.pressed.contains_key(&physical)
+        self.pressed.contains_key(&PressedKey::Egui(physical))
     }
 
     pub fn release_modifiers(&mut self, current: Modifiers, right_alt: bool) -> Vec<Operation> {
@@ -163,6 +213,17 @@ impl Keyboard {
         } else {
             Operation::MouseButtonReleased(button)
         });
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn abnt2_scancode(logical: Key, physical: Option<Key>) -> Option<Abnt2Key> {
+    // Compose can change the logical key between press and release when egui drops its physical key.
+    match (logical, physical) {
+        (Key::Slash | Key::Questionmark, None) => Some(Abnt2Key::Tap(0x73)),
+        (Key::Backslash | Key::Pipe, None) => Some(Abnt2Key::Tap(0x56)),
+        (Key::Slash, Some(Key::Slash)) => Some(Abnt2Key::KeypadDivide),
+        _ => None,
     }
 }
 
@@ -429,6 +490,136 @@ mod tests {
             matches!(keyboard.release_modifiers(Modifiers::NONE, false).as_slice(),
             [Operation::KeyReleased(alt)] if alt.as_u16() == 0xe038)
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn abnt2_recovers_extra_scancodes_without_unicode_duplicates() {
+        for (logical, release, physical_key, modifiers, text, expected) in [
+            (Key::Slash, Key::Slash, None, Modifiers::NONE, "/", 0x73),
+            (
+                Key::Questionmark,
+                Key::Slash,
+                None,
+                Modifiers::SHIFT,
+                "?",
+                0x73,
+            ),
+            (
+                Key::Backslash,
+                Key::Backslash,
+                None,
+                Modifiers::NONE,
+                "\\",
+                0x56,
+            ),
+            (Key::Pipe, Key::Backslash, None, Modifiers::SHIFT, "|", 0x56),
+            (
+                Key::Slash,
+                Key::Slash,
+                Some(Key::Slash),
+                Modifiers::NONE,
+                "/",
+                0xe035,
+            ),
+            (
+                Key::Semicolon,
+                Key::Semicolon,
+                Some(Key::Slash),
+                Modifiers::NONE,
+                ";",
+                0x35,
+            ),
+        ] {
+            let mut keyboard = Keyboard::default();
+            keyboard.set_abnt2(true);
+            let event = |key, pressed| Event::Key {
+                key,
+                physical_key,
+                pressed,
+                repeat: false,
+                modifiers,
+            };
+            let text = Event::Text(text.into());
+            let ops = keyboard.key(&event(logical, true), Some(&text), false);
+            let tap = physical_key.is_none();
+            let press = if tap {
+                assert!(
+                    matches!(ops.last(), Some(Operation::KeyReleased(code)) if code.as_u16() == expected)
+                );
+                ops.get(ops.len() - 2)
+            } else {
+                ops.last()
+            };
+            assert!(
+                matches!(press, Some(Operation::KeyPressed(code)) if code.as_u16() == expected)
+            );
+            assert!(keyboard.key(&text, None, false).is_empty());
+            let ops = keyboard.key(&event(release, false), None, false);
+            if tap {
+                assert!(ops.is_empty());
+            } else {
+                assert!(
+                    matches!(ops.as_slice(), [Operation::KeyReleased(code)] if code.as_u16() == expected)
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn abnt2_compose_slash_slash_does_not_leave_any_key_pressed() {
+        let mut keyboard = Keyboard::default();
+        keyboard.set_abnt2(true);
+        let extra_key = |key, pressed| Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        // The Compose key and the first slash press do not produce a mapped egui key.
+        assert!(
+            keyboard
+                .key(&extra_key(Key::Slash, false), None, false)
+                .is_empty()
+        );
+        let text = Event::Text("\\".into());
+        let ops = keyboard.key(&extra_key(Key::Backslash, true), Some(&text), false);
+        assert!(
+            matches!(ops.as_slice(), [Operation::KeyPressed(down), Operation::KeyReleased(up)] if down.as_u16() == 0x56 && up == down)
+        );
+        assert!(keyboard.key(&text, None, false).is_empty());
+        assert!(
+            keyboard
+                .key(&extra_key(Key::Slash, false), None, false)
+                .is_empty()
+        );
+        assert!(keyboard.pressed.is_empty());
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn abnt2_releases_keypad_divide_and_semicolon_independently() {
+        let mut keyboard = Keyboard::default();
+        keyboard.set_abnt2(true);
+        let mut send = |logical, pressed| {
+            keyboard.key(
+                &key(logical, Key::Slash, pressed, Modifiers::NONE),
+                None,
+                false,
+            )
+        };
+        for (logical, expected) in [(Key::Semicolon, 0x35), (Key::Slash, 0xe035)] {
+            assert!(
+                matches!(send(logical, true).as_slice(), [Operation::KeyPressed(code)] if code.as_u16() == expected)
+            );
+        }
+        for (logical, expected) in [(Key::Slash, 0xe035), (Key::Semicolon, 0x35)] {
+            assert!(
+                matches!(send(logical, false).as_slice(), [Operation::KeyReleased(code)] if code.as_u16() == expected)
+            );
+        }
     }
 
     #[test]
