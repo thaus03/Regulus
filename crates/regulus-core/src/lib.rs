@@ -36,6 +36,7 @@ mod tests {
                                 key_path: "/home/example/.ssh/id_ed25519".into(),
                             },
                             keepalive_seconds: 45,
+                            compression: true,
                             remote_monitor: true,
                             jump_hosts: Vec::new(),
                             tunnels: vec![
@@ -119,6 +120,7 @@ mod tests {
                     },
                     auth: SshAuth::Agent,
                     keepalive_seconds: default_ssh_keepalive(),
+                    compression: false,
                     jump_hosts,
                     remote_monitor: false,
                     tunnels: Vec::new(),

@@ -89,7 +89,7 @@ struct Tab {
 
 enum Status {
     Connecting,
-    Connected,
+    Connected { compressed: bool },
     Closed(String),
 }
 
@@ -123,7 +123,7 @@ enum Prompt {
 
 impl Tab {
     fn connected(&self) -> bool {
-        self.connection.is_some() && matches!(self.status, Status::Connected)
+        self.connection.is_some() && matches!(self.status, Status::Connected { .. })
     }
 
     fn send_user_input(&mut self, ctx: &egui::Context, events: &[TerminalInput]) {
@@ -151,7 +151,7 @@ impl Tab {
     }
 
     fn ready(&mut self, ctx: &egui::Context, preferences: Preferences) {
-        if matches!(self.status, Status::Connected) {
+        if matches!(self.status, Status::Connected { .. }) {
             self.files.poll(
                 ctx,
                 self.connection.as_ref().map(|connection| &connection.files),
@@ -162,8 +162,8 @@ impl Tab {
         };
         for _ in 0..64 {
             match connection.events.try_recv() {
-                Ok(Event::Connected) => {
-                    self.status = Status::Connected;
+                Ok(Event::Connected { compressed }) => {
+                    self.status = Status::Connected { compressed };
                     ctx.request_repaint();
                 }
                 Ok(Event::Monitor(sample)) => self.monitor.record(sample),
@@ -295,7 +295,7 @@ impl Tab {
         } else {
             false
         };
-        let online = matches!(self.status, Status::Connected);
+        let online = matches!(self.status, Status::Connected { .. });
         self.show_input_warning(ui);
         let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
         let monitor_height = match &self.session.target {
@@ -423,7 +423,7 @@ impl Tab {
                     Status::Connecting => {
                         ui.weak("Conectando…");
                     }
-                    Status::Connected => {}
+                    Status::Connected { .. } => {}
                 }
                 self.show_input_warning(ui);
                 let input = self.terminal.show_input(
@@ -723,7 +723,14 @@ impl SshTabs {
             ui.push_id(tab.id, |ui| {
                 let (status, detail) = match &tab.status {
                     Status::Connecting => (ConnectionStatus::Connecting, ""),
-                    Status::Connected => (ConnectionStatus::Connected, ""),
+                    Status::Connected { compressed } => (
+                        ConnectionStatus::Connected,
+                        if *compressed {
+                            "Compressão SSH ativa (zlib@openssh.com)"
+                        } else {
+                            ""
+                        },
+                    ),
                     Status::Closed(message) => (ConnectionStatus::Disconnected, message.as_str()),
                 };
                 let (clicked, item) = design::connection_tab(
@@ -793,7 +800,7 @@ impl SshTabs {
 
     pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
-            && matches!(tab.status, Status::Connected)
+            && matches!(tab.status, Status::Connected { .. })
             && ui
                 .add_enabled(
                     self.multi_exec.is_none(),
@@ -971,9 +978,9 @@ impl SshTabs {
     }
 
     pub fn has_sftp_toggle(&self) -> bool {
-        self.tabs
-            .iter()
-            .any(|tab| Some(tab.id) == self.active && matches!(tab.status, Status::Connected))
+        self.tabs.iter().any(|tab| {
+            Some(tab.id) == self.active && matches!(tab.status, Status::Connected { .. })
+        })
     }
 
     pub fn workspace(
@@ -1117,6 +1124,7 @@ mod tests {
                             },
                             auth: SshAuth::Agent,
                             keepalive_seconds: 30,
+                            compression: false,
                             remote_monitor: false,
                             jump_hosts: Vec::new(),
                             tunnels: Vec::new(),
@@ -1200,7 +1208,7 @@ mod tests {
         let mut tabs = multi_exec_tabs(1);
         tabs.multi_exec = None;
         let tab = &mut tabs.tabs[0];
-        tab.status = Status::Connected;
+        tab.status = Status::Connected { compressed: false };
         let SessionTarget::Ssh(settings) = &mut tab.session.target else {
             unreachable!()
         };
@@ -1267,7 +1275,7 @@ mod tests {
         ctx.all_styles_mut(|style| style.spacing.scroll = scroll_style);
         let mut tabs = multi_exec_tabs(1);
         let tab = &mut tabs.tabs[0];
-        tab.status = Status::Connected;
+        tab.status = Status::Connected { compressed: false };
         let SessionTarget::Ssh(settings) = &mut tab.session.target else {
             unreachable!()
         };
@@ -1366,7 +1374,7 @@ mod tests {
         crate::design::install(&ctx);
         let mut tabs = multi_exec_tabs(3);
         for tab in &mut tabs.tabs {
-            tab.status = Status::Connected;
+            tab.status = Status::Connected { compressed: false };
         }
         tabs.select(tabs.tabs[0].id);
         for width in [800.0, 550.0] {
@@ -1445,7 +1453,7 @@ mod tests {
         // Keep the failed transport attached: attempting to send will set input_busy.
         let events = &mut tabs.tabs[index].connection.as_mut().unwrap().events;
         assert!(matches!(events.blocking_recv(), Some(Event::Closed(_))));
-        tabs.tabs[index].status = Status::Connected;
+        tabs.tabs[index].status = Status::Connected { compressed: false };
 
         tabs.select(id);
         let grid = draw_multi_exec(&ctx, &mut tabs, 800.0);
@@ -1508,13 +1516,14 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
+                compression: false,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),
         };
         tabs.open(&ctx, session.clone(), &[], None, dir.path());
-        tabs.tabs[0].status = Status::Connected;
+        tabs.tabs[0].status = Status::Connected { compressed: false };
         let SessionTarget::Ssh(settings) = &mut session.target else {
             unreachable!()
         };
@@ -1524,7 +1533,7 @@ mod tests {
         assert!(!vault.is_unlocked());
         tabs.start_tab(&ctx, tabs.active().unwrap(), &[], Some(&vault), dir.path());
         assert!(tabs.tabs[0].connection.is_some());
-        assert!(matches!(tabs.tabs[0].status, Status::Connected));
+        assert!(matches!(tabs.tabs[0].status, Status::Connected { .. }));
         assert!(
             tabs.tabs[0]
                 .reconnect_error
@@ -1671,6 +1680,7 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
+                compression: false,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
@@ -1691,7 +1701,7 @@ mod tests {
             tunnel_status: Vec::new(),
         };
         tab.start(&ui, &client, &[], None, dir.path()).unwrap();
-        tab.status = Status::Connected;
+        tab.status = Status::Connected { compressed: false };
         tab.files = FilePanel::with_pending_overwrite();
         assert!(tab.files.has_dialog());
         if let SessionTarget::Ssh(settings) = &mut saved.target {
@@ -1722,6 +1732,7 @@ mod tests {
                         },
                         auth: SshAuth::Password,
                         keepalive_seconds: 30,
+                        compression: false,
                         remote_monitor: false,
                         jump_hosts: Vec::new(),
                         tunnels: Vec::new(),
@@ -1732,7 +1743,7 @@ mod tests {
                 terminal: Terminal::default(),
                 files: FilePanel::default(),
                 monitor: Monitor::default(),
-                status: Status::Connected,
+                status: Status::Connected { compressed: false },
                 prompt: None,
                 input_busy: None,
                 reconnect_error: None,
@@ -1838,6 +1849,7 @@ mod tests {
                 },
                 auth: SshAuth::Password,
                 keepalive_seconds: 30,
+                compression: false,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),

@@ -379,6 +379,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
             key_path: root.join("user"),
         },
         keepalive_seconds: 30,
+        compression: true,
         remote_monitor: true,
         jump_hosts: Vec::new(),
         tunnels: Vec::new(),
@@ -414,7 +415,10 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     }
     loop {
         match next(&mut connection) {
-            Event::Connected => break,
+            Event::Connected { compressed } => {
+                assert!(compressed, "expected delayed compression with OpenSSH");
+                break;
+            }
             Event::Output(_) => {}
             Event::Closed(result) => panic!("failed opening shell: {result:?}"),
             _ => panic!("unexpected SSH prompt opening shell"),
@@ -494,6 +498,7 @@ fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, End
                 key_path: dir.join("user"),
             },
             keepalive_seconds: 30,
+            compression: false,
             jump_hosts: Vec::new(),
             remote_monitor: false,
             tunnels: Vec::new(),
@@ -561,7 +566,10 @@ fn localhost_connects_through_two_jump_hosts() {
     }
     loop {
         match next(&mut connection) {
-            Event::Connected => break,
+            Event::Connected { compressed } => {
+                assert!(!compressed);
+                break;
+            }
             Event::Output(_) => {}
             Event::Closed(result) => panic!("failed opening shell: {result:?}"),
             _ => panic!("unexpected event before shell opened"),
@@ -767,6 +775,7 @@ fn check_tunnels(via_jump: bool) {
                     key_path: root.join("user"),
                 },
                 keepalive_seconds: 30,
+                compression: true,
                 jump_hosts: Vec::new(),
                 remote_monitor: via_jump,
                 tunnels: rules
@@ -792,7 +801,8 @@ fn check_tunnels(via_jump: bool) {
     while !monitor_ready || statuses.iter().any(|seen| !seen) {
         match next(&mut connection) {
             Event::VerifyHost { reply, .. } => reply.send(Trust::Once).ok().unwrap(),
-            Event::Connected | Event::Output(_) => {}
+            Event::Connected { compressed } => assert!(compressed),
+            Event::Output(_) => {}
             Event::Monitor(Some(sample)) if via_jump => {
                 assert!(sample.uptime.is_some());
                 assert!(sample.memory.is_some());

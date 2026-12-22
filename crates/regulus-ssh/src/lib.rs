@@ -4,6 +4,7 @@ pub mod monitor;
 mod tunnels;
 
 use std::{
+    borrow::Cow,
     io,
     net::{Shutdown, TcpStream},
     sync::Arc,
@@ -14,7 +15,7 @@ pub use known_hosts::KnownHosts;
 use known_hosts::{Verdict, host_token};
 use regulus_core::{SshAuth, SshSettings};
 use russh::{
-    Channel, ChannelMsg, Disconnect, client,
+    Channel, ChannelMsg, Disconnect, Names, client, compression,
     keys::{
         self, HashAlg, PrivateKeyWithHashAlg, PublicKeyOrCertificate,
         agent::client::{AgentClient, AgentStream},
@@ -97,7 +98,9 @@ pub enum Event {
         host: String,
         reply: oneshot::Sender<Option<Zeroizing<String>>>,
     },
-    Connected,
+    Connected {
+        compressed: bool,
+    },
     Monitor(Option<monitor::Sample>),
     Tunnel {
         index: usize,
@@ -232,10 +235,23 @@ struct Handler {
     events: Events,
     awaiting_trust: watch::Sender<bool>,
     routes: tunnels::RemoteRoutes,
+    compressed: watch::Sender<bool>,
 }
 
 impl client::Handler for Handler {
     type Error = SshError;
+
+    async fn kex_done(
+        &mut self,
+        _: Option<&[u8]>,
+        names: &Names,
+        _: &mut client::Session,
+    ) -> Result<(), Self::Error> {
+        self.compressed.send_replace(
+            names.client_compression.is_deferred() || names.server_compression.is_deferred(),
+        );
+        Ok(())
+    }
 
     async fn server_channel_open_forwarded_tcpip(
         &mut self,
@@ -475,13 +491,21 @@ async fn await_terminal_request(
     }
 }
 
+fn compression_preferences(enabled: bool) -> Cow<'static, [compression::Name]> {
+    if enabled {
+        Cow::Borrowed(&[compression::ZLIB_LEGACY, compression::NONE])
+    } else {
+        Cow::Borrowed(&[compression::NONE])
+    }
+}
+
 async fn open_endpoint(
     Endpoint { settings, password }: Endpoint,
     upstream: Option<&client::Handle<Handler>>,
     routes: tunnels::RemoteRoutes,
     paths: &KnownHosts,
     events: &Events,
-) -> Result<(client::Handle<Handler>, Option<RootTransport>), SshError> {
+) -> Result<(client::Handle<Handler>, Option<RootTransport>, bool), SshError> {
     let limit = Duration::from_secs(15);
     credentials(&settings, password.as_ref().map(|value| value.as_str()))?;
     let address = settings.connection;
@@ -491,14 +515,17 @@ async fn open_endpoint(
             .then(|| Duration::from_secs(u64::from(settings.keepalive_seconds))),
         ..Default::default()
     };
+    config.preferred.compression = compression_preferences(settings.compression);
     paths.prioritize(&host, &mut config.preferred)?;
     let (awaiting_trust, trust_state) = watch::channel(false);
+    let (compressed, compression_state) = watch::channel(false);
     let handler = Handler {
         host: host.clone(),
         paths: paths.clone(),
         events: events.clone(),
         awaiting_trust,
         routes,
+        compressed,
     };
     let (mut session, root) = if let Some(upstream) = upstream {
         let channel = tokio::time::timeout(
@@ -540,7 +567,8 @@ async fn open_endpoint(
         events,
     )
     .await?;
-    Ok((session, root))
+    let compressed = *compression_state.borrow();
+    Ok((session, root, compressed))
 }
 
 async fn run(
@@ -560,7 +588,7 @@ async fn run(
     for hop in jumps {
         let address = &hop.settings.connection;
         let host = format!("{}:{}", address.host, address.port);
-        let (session, transport) = open_endpoint(
+        let (session, transport, _) = open_endpoint(
             hop,
             chain.last(),
             tunnels::remote_routes().0,
@@ -577,7 +605,7 @@ async fn run(
             root = Some(transport);
         }
     }
-    let (session, destination_transport) =
+    let (session, destination_transport, compressed) =
         open_endpoint(destination, chain.last(), routes.clone(), &paths, events).await?;
     let _transport = root.or(destination_transport);
 
@@ -597,7 +625,7 @@ async fn run(
     await_terminal_request(&mut channel, "PTY", events).await?;
     channel.request_shell(true).await?;
     await_terminal_request(&mut channel, "shell", events).await?;
-    events.send(Event::Connected).await?;
+    events.send(Event::Connected { compressed }).await?;
     let session = Arc::new(session);
     let mut exit = None;
     let (mut read, write) = channel.split();
@@ -649,6 +677,20 @@ async fn run(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn compression_only_offers_delayed_zlib_when_enabled() {
+        assert!(
+            compression_preferences(false)
+                .iter()
+                .eq([&compression::NONE])
+        );
+        assert!(
+            compression_preferences(true)
+                .iter()
+                .eq([&compression::ZLIB_LEGACY, &compression::NONE])
+        );
+    }
     use regulus_core::ConnectionSettings;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -680,6 +722,7 @@ mod tests {
                     wake: Arc::new(|| {}),
                 },
                 awaiting_trust,
+                compressed: watch::channel(false).0,
             };
             let result = timed_handshake(
                 tcp,
@@ -737,6 +780,7 @@ mod tests {
                     wake: Arc::new(|| {}),
                 },
                 awaiting_trust,
+                compressed: watch::channel(false).0,
             };
             let result = timed_handshake(
                 tcp,
@@ -760,6 +804,7 @@ mod tests {
             },
             auth: SshAuth::Password,
             keepalive_seconds: 30,
+            compression: false,
             remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),

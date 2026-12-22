@@ -57,6 +57,7 @@ pub struct SessionEditor {
     domain: String,
     key_path: String,
     keepalive: String,
+    compression: bool,
     remote_monitor: bool,
     jump_hosts: Vec<Uuid>,
     tunnels: Vec<SshTunnel>,
@@ -83,6 +84,7 @@ impl SessionEditor {
             domain: String::new(),
             key_path: String::new(),
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
+            compression: false,
             remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
@@ -105,6 +107,7 @@ impl SessionEditor {
             match &session.target {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
+                    editor.compression = settings.compression;
                     editor.remote_monitor = settings.remote_monitor;
                     editor.jump_hosts.clone_from(&settings.jump_hosts);
                     editor.tunnels.clone_from(&settings.tunnels);
@@ -308,6 +311,7 @@ impl SessionEditor {
             text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
             ui.weak("Use 0 para desativar o keepalive.");
             ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
+            ui.checkbox(&mut self.compression, "Compressão SSH");
         }
     }
 
@@ -551,6 +555,7 @@ impl SessionEditor {
                     jump_hosts: self.jump_hosts.clone(),
                     tunnels: self.tunnels.clone(),
                     keepalive_seconds,
+                    compression: self.compression,
                     auth,
                 })
             }
@@ -755,6 +760,7 @@ mod tests {
                     key_path: "id".into(),
                 },
                 keepalive_seconds: 30,
+                compression: false,
                 remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
