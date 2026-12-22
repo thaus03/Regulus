@@ -764,7 +764,12 @@ impl RegulusApp {
                     editor.show_session_error(&error);
                     error.message
                 })?;
-                if let Some(id) = session.named_credential_id {
+                if let Some(id) = session.named_credential_id
+                    && !matches!(
+                        sessions::locate(&self.config.entries, session.id, None),
+                        Some((_, Entry::Session(previous))) if previous.named_credential_id == Some(id)
+                    )
+                {
                     crate::credentials::lookup(self.vault.as_ref(), id)?;
                 }
                 let credential = editor.password().map(|password| (Uuid::new_v4(), password));
@@ -1756,6 +1761,32 @@ mod tests {
                 tunnels: Vec::new(),
             }),
         }
+    }
+
+    #[test]
+    fn locked_vault_allows_keeping_an_existing_named_credential_when_editing() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = jump_session("Web", Vec::new());
+        session.named_credential_id = Some(Uuid::new_v4());
+        let config = Config {
+            entries: vec![Entry::Session(session.clone())],
+        };
+        let mut app = RegulusApp {
+            config,
+            config_path: Some(dir.path().join("sessions.toml")),
+            vault: Some(Vault::new(dir.path().join("vault.bin"))),
+            ..RegulusApp::default()
+        };
+        session.name = "Novo nome".into();
+        let mut dialog = Dialog::Session(Box::new(SessionEditor::new(None, Some(&session))));
+        assert!(app.submit_dialog(&mut dialog).unwrap());
+        let saved = saved_sessions(&app.config.entries)[0];
+        assert_eq!(saved.name, "Novo nome");
+        assert_eq!(saved.named_credential_id, session.named_credential_id);
+
+        session.named_credential_id = Some(Uuid::new_v4());
+        let mut dialog = Dialog::Session(Box::new(SessionEditor::new(None, Some(&session))));
+        assert!(app.submit_dialog(&mut dialog).is_err());
     }
 
     #[test]
