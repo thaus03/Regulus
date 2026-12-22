@@ -27,6 +27,7 @@ impl VaultDialog {
         ctx: &egui::Context,
         vault: &mut Vault,
         notice: &mut Option<String>,
+        portable: bool,
     ) -> bool {
         let exists = vault.exists();
         let modal = egui::Modal::new(egui::Id::new("vault")).show(ctx, |ui| {
@@ -51,7 +52,12 @@ impl VaultDialog {
                 password_field(ui, &mut self.confirm, "");
             }
             #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
-            ui.checkbox(&mut self.remember, "Lembrar no cofre do sistema");
+            if !portable {
+                ui.checkbox(&mut self.remember, "Lembrar no cofre do sistema");
+            }
+            if portable {
+                ui.weak("No modo portátil, a senha mestra não é lembrada no cofre do sistema.");
+            }
 
             if let Some(error) = &self.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
@@ -64,7 +70,7 @@ impl VaultDialog {
                 return true;
             }
             #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
-            if exists && !self.change_password && ui.button("Usar senha lembrada").clicked() {
+            if !portable && exists && !self.change_password && ui.button("Usar senha lembrada").clicked() {
                 match vault.remembered_master_password() {
                     Ok(Some(password)) => match vault.unlock(&password) {
                         Ok(()) => return true,
@@ -100,7 +106,7 @@ impl VaultDialog {
 
             *notice = None;
             #[cfg(all(feature = "keyring", any(target_os = "linux", target_os = "windows")))]
-            {
+            if !portable {
                 let keyring_result = if self.remember {
                     vault.remember_master_password(&self.password)
                 } else if self.change_password {

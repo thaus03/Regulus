@@ -33,11 +33,27 @@ fn branded_viewport() -> egui::ViewportBuilder {
 }
 
 fn main() -> eframe::Result {
-    let config_dir = match regulus_core::config_dir() {
+    let portable_dir = match detect_portable_dir() {
         Ok(directory) => directory,
-        Err(error) => return show_message(format!("Não foi possível iniciar o Regulus: {error}")),
+        Err(error) => {
+            return show_message(format!(
+                "Não foi possível verificar o modo portátil: {error}"
+            ));
+        }
+    };
+    let config_dir = match &portable_dir {
+        Some(directory) => directory.clone(),
+        None => match regulus_core::config_dir() {
+            Ok(directory) => directory,
+            Err(error) => {
+                return show_message(format!("Não foi possível iniciar o Regulus: {error}"));
+            }
+        },
     };
     let lock_error = |error| {
+        if portable_dir.is_some() {
+            return portable_write_error(&config_dir, error);
+        }
         show_message(format!(
             "Não foi possível bloquear a configuração do Regulus: {error}"
         ))
@@ -60,6 +76,12 @@ fn main() -> eframe::Result {
         Err(error) => return lock_error(error),
     };
 
+    if portable_dir.is_some()
+        && let Err(error) = check_portable_write_access(&config_dir)
+    {
+        return portable_write_error(&config_dir, error);
+    }
+
     let options = eframe::NativeOptions {
         viewport: branded_viewport()
             .with_inner_size([960.0, 600.0])
@@ -69,8 +91,45 @@ fn main() -> eframe::Result {
 
     run_native("Regulus", options, |ctx| {
         design::install(&ctx.egui_ctx);
-        Box::new(RegulusApp::load(&config_dir, &ctx.egui_ctx))
+        Box::new(RegulusApp::load(
+            &config_dir,
+            portable_dir.is_some(),
+            &ctx.egui_ctx,
+        ))
     })
+}
+
+fn detect_portable_dir() -> std::io::Result<Option<std::path::PathBuf>> {
+    #[cfg(windows)]
+    return portable_dir_for_exe(&std::env::current_exe()?);
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+#[cfg(any(windows, test))]
+fn portable_dir_for_exe(exe: &std::path::Path) -> std::io::Result<Option<std::path::PathBuf>> {
+    use std::{fs, io};
+
+    let directory = exe
+        .parent()
+        .ok_or_else(|| io::Error::other("Executável sem diretório."))?;
+    match fs::symlink_metadata(directory.join("portable")) {
+        Ok(marker) if marker.is_file() => Ok(Some(directory.join("data"))),
+        Ok(_) => Ok(None),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn check_portable_write_access(directory: &std::path::Path) -> std::io::Result<()> {
+    tempfile::NamedTempFile::new_in(directory)?.close()
+}
+
+fn portable_write_error(directory: &std::path::Path, error: std::io::Error) -> eframe::Result {
+    show_message(format!(
+        "Não foi possível gravar ou bloquear os dados do modo portátil em {}: {error}",
+        directory.display()
+    ))
 }
 
 fn run_native(
@@ -138,6 +197,52 @@ impl eframe::App for StartupWarning {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn portable_data_and_instance_lock_follow_the_executable() {
+        use std::fs;
+
+        let root = tempfile::tempdir().unwrap();
+        let original = root.path().join("original");
+        let moved = root.path().join("moved");
+        fs::create_dir(&original).unwrap();
+        let exe = original.join("regulus.exe");
+        fs::write(&exe, []).unwrap();
+        assert_eq!(portable_dir_for_exe(&exe).unwrap(), None);
+
+        fs::write(original.join("portable"), []).unwrap();
+        let data = portable_dir_for_exe(&exe).unwrap().unwrap();
+        assert_eq!(data, original.join("data"));
+        fs::write(&data, []).unwrap();
+        assert!(InstanceLock::acquire(&data).is_err());
+        fs::remove_file(&data).unwrap();
+        {
+            let _lock = InstanceLock::acquire(&data).unwrap().unwrap();
+            assert!(InstanceLock::acquire(&data).unwrap().is_none());
+            check_portable_write_access(&data).unwrap();
+            let config = regulus_core::Config::default();
+            config.save(&data.join("sessions.toml")).unwrap();
+            let mut vault = regulus_vault::Vault::new(data.join("vault.bin"));
+            vault.create("senha mestra de teste").unwrap();
+        }
+
+        fs::rename(original, &moved).unwrap();
+        let data = portable_dir_for_exe(&moved.join("regulus.exe"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(data, moved.join("data"));
+        let _lock = InstanceLock::acquire(&data).unwrap().unwrap();
+        assert!(data.join("instance.lock").is_file());
+        assert!(data.join("sessions.toml").is_file());
+        let mut vault = regulus_vault::Vault::new(data.join("vault.bin"));
+        vault.unlock("senha mestra de teste").unwrap();
+    }
+
+    #[cfg(not(windows))]
+    #[test]
+    fn portable_detection_is_disabled_outside_windows() {
+        assert_eq!(detect_portable_dir().unwrap(), None);
+    }
 
     #[test]
     fn viewport_uses_the_transparent_regulus_icon() {

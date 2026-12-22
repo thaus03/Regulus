@@ -9,6 +9,7 @@ Baixe o pacote x86-64 e o arquivo `SHA256SUMS` na página de [Releases](https://
 
 - **Windows:** abra `Regulus-<versão>-x86_64.msi`. No Windows desktop, o MSI instala normalmente só para o usuário atual, sem exigir administrador. Abra o Regulus pelo menu Iniciar.
   - **Windows Server:** a política padrão do Windows Installer bloqueia a instalação de pacotes não gerenciados por usuários comuns, mesmo quando o MSI é por usuário. Nesse caso, o erro é **1625** (“proibido pela política do sistema”). Peça a um administrador para distribuir o MSI ou instalá-lo com elevação. Em um prompt de comando aberto como administrador, execute `msiexec /i "Regulus-0.1.1-x86_64.msi"`, ajustando o nome do arquivo à versão baixada.
+- **Windows portátil:** extraia `Regulus-<versão>-x86_64-portable.zip` para uma pasta gravável e abra `regulus.exe`. O arquivo `portable` ao lado do executável faz o Regulus guardar seus dados em `.\data`, sem lembrar a senha mestra no cofre do sistema. Para levar os dados a outro local, feche o Regulus e mova a pasta inteira. Os dados da instalação MSI ficam separados.
 - **Debian/Ubuntu:** execute `sudo apt install ./regulus_<versão>-1_amd64.deb`. O Regulus fica disponível no menu de aplicativos.
 - **Linux (AppImage):** conceda permissão com `chmod +x Regulus-<versão>-x86_64.AppImage` e execute o arquivo. Se o sistema não tiver FUSE 2, execute com `--appimage-extract-and-run`.
 

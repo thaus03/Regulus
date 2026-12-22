@@ -47,15 +47,17 @@ jobs:
           dotnet tool install --global wix --version 4.0.6
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           Join-Path $HOME '.dotnet/tools' | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
-      - name: Build MSI
+      - name: Build MSI and portable ZIP
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
           CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
-        run: ./packaging/windows/build.ps1 -Version $env:VERSION -OutputDirectory dist
+        run: ./packaging/windows/build.ps1 -Version $env:VERSION -OutputDirectory dist -PortableZip
       - uses: actions/upload-artifact@v4
         with:
           name: regulus-windows
-          path: dist/*.msi
+          path: |
+            dist/*.msi
+            dist/*-portable.zip
           if-no-files-found: error
 
   linux:
@@ -99,7 +101,7 @@ jobs:
           VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           sha256sum "Regulus-$VERSION-x86_64.msi" "regulus_${VERSION}-1_amd64.deb" \
-            "Regulus-$VERSION-x86_64.AppImage" > SHA256SUMS
+            "Regulus-$VERSION-x86_64.AppImage" "Regulus-$VERSION-x86_64-portable.zip" > SHA256SUMS
           sha256sum --check --strict SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
@@ -126,4 +128,4 @@ jobs:
         run: |
           sha256sum --check --strict SHA256SUMS
           gh release create "$GITHUB_REF_NAME" --verify-tag --draft \
-            --title "Regulus $GITHUB_REF_NAME" --generate-notes ./*.msi ./*.deb ./*.AppImage SHA256SUMS
+            --title "Regulus $GITHUB_REF_NAME" --generate-notes ./*.msi ./*.deb ./*.AppImage ./*-portable.zip SHA256SUMS
