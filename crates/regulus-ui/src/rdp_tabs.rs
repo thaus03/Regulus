@@ -49,7 +49,8 @@ struct TabInput<'a> {
 
 struct PasswordPrompt {
     secret: Zeroizing<String>,
-    resize_from: Option<Connection>,
+    resize: bool,
+    closed_connection: Option<Connection>,
 }
 
 struct Tab {
@@ -415,13 +416,16 @@ impl RdpTabs {
             {
                 let prompt = tab.password_prompt.take().unwrap();
                 if connect && let Some(client) = &self.client {
+                    let previous = tab.reset_for_connection().or(prompt.closed_connection);
                     tab.connect_with_password(
                         ctx,
                         client,
                         settings(&tab.session).clone(),
                         prompt.secret,
-                        prompt.resize_from.as_ref(),
+                        previous.as_ref().filter(|_| prompt.resize),
                     );
+                } else if tab.connected {
+                    tab.status = "Conectado".into();
                 } else {
                     tab.status = "Conexão cancelada.".into();
                 }
@@ -556,6 +560,33 @@ impl Tab {
         vault: Option<&Vault>,
         resize_reconnect: bool,
     ) {
+        if self.session.named_credential_id.is_none() && self.session.prompt_for_password {
+            self.status = "Aguardando senha…".into();
+            self.reconnect = false;
+            self.requested = self.size;
+            self.password_prompt = Some(PasswordPrompt {
+                secret: Zeroizing::default(),
+                resize: resize_reconnect,
+                closed_connection: None,
+            });
+            return;
+        }
+        let previous = self.reset_for_connection();
+        match effective_settings(&self.session, vault)
+            .and_then(|settings| Ok((settings, password(&self.session, vault)?)))
+        {
+            Ok((settings, password)) => self.connect_with_password(
+                ctx,
+                client,
+                settings,
+                password,
+                previous.as_ref().filter(|_| resize_reconnect),
+            ),
+            Err(error) => self.status = error,
+        }
+    }
+
+    fn reset_for_connection(&mut self) -> Option<Connection> {
         let previous = self.connection.take();
         if self.input_active
             && let Some(connection) = &previous
@@ -577,26 +608,7 @@ impl Tab {
         self.requested = self.size;
         self.status = "Conectando…".into();
         self.error_details = None;
-        if self.session.named_credential_id.is_none() && self.session.prompt_for_password {
-            self.status = "Aguardando senha…".into();
-            self.password_prompt = Some(PasswordPrompt {
-                secret: Zeroizing::default(),
-                resize_from: previous.filter(|_| resize_reconnect),
-            });
-            return;
-        }
-        match effective_settings(&self.session, vault)
-            .and_then(|settings| Ok((settings, password(&self.session, vault)?)))
-        {
-            Ok((settings, password)) => self.connect_with_password(
-                ctx,
-                client,
-                settings,
-                password,
-                previous.as_ref().filter(|_| resize_reconnect),
-            ),
-            Err(error) => self.status = error,
-        }
+        previous
     }
 
     fn connect_with_password(
@@ -665,7 +677,10 @@ impl Tab {
             }
         }
         if closed {
-            self.connection = None;
+            let previous = self.connection.take();
+            if let Some(prompt) = self.password_prompt.as_mut().filter(|prompt| prompt.resize) {
+                prompt.closed_connection = previous;
+            }
             self.connected = false;
             self.certificate = None;
             self.reconnect = false;
@@ -1235,6 +1250,43 @@ fn pointer(rect: egui::Rect, size: Size, pos: egui::Pos2) -> MousePosition {
 mod tests {
     use super::*;
     use regulus_core::ConnectionSettings;
+
+    #[test]
+    fn requesting_an_unsaved_password_for_resize_does_not_reset_the_active_tab() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        let mut tabs = RdpTabs::default();
+        tabs.open(
+            &ctx,
+            Session {
+                id: Uuid::new_v4(),
+                name: "Desktop".into(),
+                credential_id: None,
+                named_credential_id: None,
+                prompt_for_password: false,
+                target: SessionTarget::Rdp(RdpSettings {
+                    connection: ConnectionSettings {
+                        host: "localhost".into(),
+                        port: 3389,
+                        username: Some("test".into()),
+                    },
+                    domain: None,
+                }),
+            },
+            None,
+            dir.path(),
+        );
+        let tab = &mut tabs.tabs[0];
+        tab.connected = true;
+        tab.frame_size = Some(Size::new(1024, 768));
+        tab.reconnect = true;
+        tab.session.prompt_for_password = true;
+        tab.start(&ctx, tabs.client.as_ref().unwrap(), None, true);
+        assert!(tab.connected);
+        assert_eq!(tab.frame_size, Some(Size::new(1024, 768)));
+        assert!(!tab.reconnect);
+        assert!(tab.password_prompt.as_ref().unwrap().resize);
+    }
 
     #[test]
     fn system_client_warning_requires_explicit_confirmation() {
