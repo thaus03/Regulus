@@ -606,18 +606,16 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
 }
 
 fn invalid_input_style(ui: &mut egui::Ui, invalid: bool, show: impl FnOnce(&mut egui::Ui)) {
-    if !invalid {
-        show(ui);
-        return;
-    }
     ui.scope(|ui| {
-        let visuals = ui.visuals_mut();
-        let error = visuals.error_fg_color;
-        visuals.override_text_color = Some(error);
-        let stroke = egui::Stroke::new(1.0_f32, error);
-        visuals.widgets.inactive.bg_stroke = stroke;
-        visuals.widgets.hovered.bg_stroke = stroke;
-        visuals.selection.stroke = stroke;
+        if invalid {
+            let visuals = ui.visuals_mut();
+            let error = visuals.error_fg_color;
+            visuals.override_text_color = Some(error);
+            let stroke = egui::Stroke::new(1.0_f32, error);
+            visuals.widgets.inactive.bg_stroke = stroke;
+            visuals.widgets.hovered.bg_stroke = stroke;
+            visuals.selection.stroke = stroke;
+        }
         show(ui);
     });
 }
@@ -630,6 +628,30 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn correcting_a_tunnel_field_keeps_keyboard_focus() {
+        let ctx = egui::Context::default();
+        let mut host = String::new();
+        let mut focused_id = None;
+        for invalid in [true, false] {
+            let _ = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    invalid_input_style(ui, invalid, |ui| {
+                        let response = ui.text_edit_singleline(&mut host);
+                        if invalid {
+                            response.request_focus();
+                            focused_id = Some(response.id);
+                        } else {
+                            assert_eq!(Some(response.id), focused_id);
+                            assert!(response.has_focus());
+                        }
+                    });
+                });
+            });
+            host.push('a');
+        }
+    }
 
     #[test]
     fn tunnel_validation_selects_and_marks_its_tab_until_corrected() {
