@@ -27,6 +27,7 @@ pub struct RdpTabs {
     tabs: Vec<Tab>,
     active: Option<Uuid>,
     rename: Option<(Uuid, String)>,
+    system_client_confirmation: Option<RdpSettings>,
     #[cfg(windows)]
     native_window: windows_sys::Win32::Foundation::HWND,
 }
@@ -35,6 +36,13 @@ struct Certificate {
     endpoint: String,
     fingerprint: String,
     reply: tokio::sync::oneshot::Sender<Trust>,
+}
+
+struct TabInput<'a> {
+    allowed: bool,
+    system_client_confirmation: &'a mut Option<RdpSettings>,
+    #[cfg(windows)]
+    native_window: windows_sys::Win32::Foundation::HWND,
 }
 
 struct Tab {
@@ -186,6 +194,7 @@ impl RdpTabs {
 
     pub fn blocks_shortcuts(&self) -> bool {
         self.rename.is_some()
+            || self.system_client_confirmation.is_some()
             || self
                 .tabs
                 .iter()
@@ -287,6 +296,7 @@ impl RdpTabs {
     ) -> bool {
         let allow_input = !blocked
             && self.rename.is_none()
+            && self.system_client_confirmation.is_none()
             && !self.tabs.iter().any(|tab| tab.certificate.is_some());
         let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active) else {
             return false;
@@ -300,9 +310,12 @@ impl RdpTabs {
                 client,
                 entries,
                 vault,
-                allow_input,
-                #[cfg(windows)]
-                self.native_window,
+                TabInput {
+                    allowed: allow_input,
+                    system_client_confirmation: &mut self.system_client_confirmation,
+                    #[cfg(windows)]
+                    native_window: self.native_window,
+                },
             );
             if allow_input {
                 tab.mirror_clipboard(ui.ctx());
@@ -316,7 +329,21 @@ impl RdpTabs {
         self.native_window = window;
     }
 
-    pub fn prompt(&mut self, ctx: &egui::Context) -> bool {
+    pub fn open_system_client(&mut self, settings: &RdpSettings, error: &mut Option<String>) {
+        if let Err(err) = request_system_client(settings, &mut self.system_client_confirmation) {
+            *error = Some(err.to_string());
+        }
+    }
+
+    pub fn prompt(&mut self, ctx: &egui::Context, error: &mut Option<String>) -> bool {
+        if self.system_client_confirmation.is_some() {
+            if let Some(settings) = confirm_system_client(ctx, &mut self.system_client_confirmation)
+                && let Err(err) = regulus_rdp::launch_system_client(&settings)
+            {
+                *error = Some(err.to_string());
+            }
+            return true;
+        }
         if let Some((id, draft)) = &mut self.rename {
             if let Some(save) = design::rename_tab(ctx, *id, draft) {
                 if save && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == *id) {
@@ -356,6 +383,45 @@ impl RdpTabs {
             let _ = cert.reply.send(trust);
         }
         true
+    }
+}
+
+fn request_system_client(
+    settings: &RdpSettings,
+    confirmation: &mut Option<RdpSettings>,
+) -> Result<(), regulus_rdp::RdpError> {
+    if cfg!(windows) {
+        *confirmation = Some(settings.clone());
+        Ok(())
+    } else {
+        regulus_rdp::launch_system_client(settings)
+    }
+}
+
+fn confirm_system_client(
+    ctx: &egui::Context,
+    confirmation: &mut Option<RdpSettings>,
+) -> Option<RdpSettings> {
+    let modal = design::modal(ctx, egui::Id::new("rdp-system-client")).show(ctx, |ui| {
+        ui.set_width(ctx.content_rect().width().min(412.0) - 32.0);
+        ui.heading("Abrir no cliente do sistema?");
+        ui.label("O cliente do sistema (mstsc) pode conectar sem NLA/CredSSP e não segue a política de segurança do Regulus.");
+        ui.separator();
+        let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+        ui.allocate_ui_with_layout(row, egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let open = ui.add(design::primary(ui, "Abrir mesmo assim")).clicked();
+            let cancel = ui.button("Cancelar").clicked();
+            (open, cancel)
+        })
+        .inner
+    });
+    if modal.inner.1 || modal.should_close() {
+        *confirmation = None;
+        None
+    } else if modal.inner.0 {
+        confirmation.take()
+    } else {
+        None
     }
 }
 
@@ -552,8 +618,12 @@ impl Tab {
         client: &RdpClient,
         entries: &[Entry],
         vault: Option<&Vault>,
-        allow_input: bool,
-        #[cfg(windows)] native_window: windows_sys::Win32::Foundation::HWND,
+        TabInput {
+            allowed: allow_input,
+            system_client_confirmation,
+            #[cfg(windows)]
+            native_window,
+        }: TabInput<'_>,
     ) {
         let mut fallback = false;
         let mut restart = false;
@@ -584,9 +654,13 @@ impl Tab {
                 }
             }
         });
-        if fallback && let Err(error) = regulus_rdp::launch_system_client(settings(&self.session)) {
+        if fallback
+            && let Err(error) =
+                request_system_client(settings(&self.session), system_client_confirmation)
+        {
             self.status = error.to_string();
         }
+        let allow_input = allow_input && system_client_confirmation.is_none();
         if share_clipboard {
             match arboard::Clipboard::new().and_then(|mut clipboard| clipboard.get_text()) {
                 Ok(text) => {
@@ -1032,6 +1106,76 @@ mod tests {
     use regulus_core::ConnectionSettings;
 
     #[test]
+    fn system_client_warning_requires_explicit_confirmation() {
+        for label in ["Cancelar", "Abrir mesmo assim"] {
+            let ctx = egui::Context::default();
+            design::install(&ctx);
+            let mut pending = Some(RdpSettings {
+                connection: ConnectionSettings {
+                    host: "rdp.example.test".into(),
+                    port: 3389,
+                    username: None,
+                },
+                domain: None,
+            });
+            let mut draw = |events| {
+                let mut approved = None;
+                let output = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(480.0, 320.0),
+                        )),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| approved = confirm_system_client(ctx, &mut pending),
+                );
+                (output, approved)
+            };
+            assert!(draw(vec![]).1.is_none());
+            let (output, approved) = draw(vec![]);
+            assert!(approved.is_none());
+            assert!(
+                ctx.read_response(egui::Id::new("rdp-system-client"))
+                    .unwrap()
+                    .rect
+                    .height()
+                    < 180.0
+            );
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        Some(text.pos + text.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap();
+            let click = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            assert!(
+                draw(vec![egui::Event::PointerMoved(pos), click(true)])
+                    .1
+                    .is_none()
+            );
+            let (_, approved) = draw(vec![click(false)]);
+            assert_eq!(
+                approved
+                    .as_ref()
+                    .map(|settings| settings.connection.host.as_str()),
+                (label == "Abrir mesmo assim").then_some("rdp.example.test")
+            );
+            assert!(pending.is_none());
+        }
+    }
+
+    #[test]
     fn same_frame_pointer_click_focuses_rdp_and_blocks_local_shortcuts() {
         let dir = tempfile::tempdir().unwrap();
         for button in [egui::PointerButton::Primary, egui::PointerButton::Secondary] {
@@ -1069,9 +1213,12 @@ mod tests {
                             tabs.client.as_ref().unwrap(),
                             &[],
                             None,
-                            true,
-                            #[cfg(windows)]
-                            std::ptr::null_mut(),
+                            TabInput {
+                                allowed: true,
+                                system_client_confirmation: &mut tabs.system_client_confirmation,
+                                #[cfg(windows)]
+                                native_window: std::ptr::null_mut(),
+                            },
                         );
                     });
                 });

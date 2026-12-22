@@ -481,9 +481,8 @@ impl RegulusApp {
                             }
                             if let SessionTarget::Rdp(settings) = &session.target
                                 && ui.button("Abrir no cliente do sistema").clicked()
-                                && let Err(error) = regulus_rdp::launch_system_client(settings)
                             {
-                                self.error = Some(error.to_string());
+                                self.rdp.open_system_client(settings, &mut self.error);
                             }
                         });
                     }
@@ -1427,7 +1426,7 @@ impl eframe::App for RegulusApp {
             && self.dialog.is_none()
             && self.help.is_none()
             && self.settings.is_none()
-            && !self.rdp.prompt(ctx)
+            && !self.rdp.prompt(ctx, &mut self.error)
         {
             self.ssh.prompt(ctx);
         }
@@ -1867,7 +1866,7 @@ mod tests {
                 egui::CentralPanel::default().show(ctx, |ui| app.show_workspace(ui));
                 app.show_help(ctx);
                 app.show_settings(ctx);
-                app.rdp.prompt(ctx);
+                app.rdp.prompt(ctx, &mut app.error);
             },
         )
     }
