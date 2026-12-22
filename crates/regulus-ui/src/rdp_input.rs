@@ -7,7 +7,7 @@ use regulus_rdp::{
 
 #[derive(Default)]
 pub struct Keyboard {
-    pressed: BTreeMap<Key, Scancode>,
+    pressed: BTreeMap<PressedKey, Scancode>,
     #[cfg(target_os = "linux")]
     abnt2: bool,
     modifiers: Modifiers,
@@ -15,6 +15,13 @@ pub struct Keyboard {
     suppress_paired_text: bool,
     composing: bool,
     locks: Option<KeyboardLocks>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum PressedKey {
+    Egui(Key),
+    #[cfg(target_os = "linux")]
+    KeypadDivide,
 }
 
 impl Keyboard {
@@ -78,10 +85,10 @@ impl Keyboard {
                     .then(|| abnt2_scancode(*key, *physical_key))
                     .flatten();
                 #[cfg(not(target_os = "linux"))]
-                let abnt2_code: Option<(Key, u16)> = None;
+                let abnt2_code: Option<(PressedKey, u16)> = None;
                 let (physical, mapping) = match abnt2_code {
                     Some((key, code)) => (key, Some((Scancode::from_u16(code), true))),
-                    None => (physical, scancode(physical)),
+                    None => (PressedKey::Egui(physical), scancode(physical)),
                 };
                 if !pressed {
                     if let Some(code) = self.pressed.remove(&physical) {
@@ -151,7 +158,7 @@ impl Keyboard {
     }
 
     pub fn is_pressed(&self, physical: Key) -> bool {
-        self.pressed.contains_key(&physical)
+        self.pressed.contains_key(&PressedKey::Egui(physical))
     }
 
     pub fn release_modifiers(&mut self, current: Modifiers, right_alt: bool) -> Vec<Operation> {
@@ -188,12 +195,12 @@ impl Keyboard {
 }
 
 #[cfg(target_os = "linux")]
-fn abnt2_scancode(logical: Key, physical: Option<Key>) -> Option<(Key, u16)> {
+fn abnt2_scancode(logical: Key, physical: Option<Key>) -> Option<(PressedKey, u16)> {
     // egui-winit drops IntlRo and IntlBackslash and folds NumpadDivide into Slash.
     match (logical, physical) {
-        (Key::Slash | Key::Questionmark, None) => Some((Key::Questionmark, 0x73)),
-        (Key::Backslash | Key::Pipe, None) => Some((Key::Pipe, 0x56)),
-        (Key::Slash, Some(Key::Slash)) => Some((Key::Slash, 0xe035)),
+        (Key::Slash | Key::Questionmark, None) => Some((PressedKey::Egui(Key::Questionmark), 0x73)),
+        (Key::Backslash | Key::Pipe, None) => Some((PressedKey::Egui(Key::Pipe), 0x56)),
+        (Key::Slash, Some(Key::Slash)) => Some((PressedKey::KeypadDivide, 0xe035)),
         _ => None,
     }
 }
@@ -520,6 +527,30 @@ mod tests {
             let ops = keyboard.key(&event(release, false), None, false);
             assert!(
                 matches!(ops.as_slice(), [Operation::KeyReleased(code)] if code.as_u16() == expected)
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn abnt2_releases_keypad_divide_and_semicolon_independently() {
+        let mut keyboard = Keyboard::default();
+        keyboard.set_abnt2(true);
+        let mut send = |logical, pressed| {
+            keyboard.key(
+                &key(logical, Key::Slash, pressed, Modifiers::NONE),
+                None,
+                false,
+            )
+        };
+        for (logical, expected) in [(Key::Semicolon, 0x35), (Key::Slash, 0xe035)] {
+            assert!(
+                matches!(send(logical, true).as_slice(), [Operation::KeyPressed(code)] if code.as_u16() == expected)
+            );
+        }
+        for (logical, expected) in [(Key::Slash, 0xe035), (Key::Semicolon, 0x35)] {
+            assert!(
+                matches!(send(logical, false).as_slice(), [Operation::KeyReleased(code)] if code.as_u16() == expected)
             );
         }
     }
