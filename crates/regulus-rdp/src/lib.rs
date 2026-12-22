@@ -4,6 +4,7 @@ mod fallback;
 mod trust;
 
 use std::{
+    io::Write as _,
     path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -304,7 +305,7 @@ fn notify(tx: &mpsc::UnboundedSender<Event>, wake: &impl Fn(), event: Event) {
 fn close(tx: &mpsc::UnboundedSender<Event>, wake: &impl Fn(), result: Result<()>) {
     let error = result.err();
     if let Some(details) = error.as_ref().and_then(RdpError::details) {
-        eprintln!("RDP: {details}");
+        let _ = writeln!(std::io::stderr(), "RDP: {details}");
     }
     notify(tx, wake, Event::Closed(error));
 }
