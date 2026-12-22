@@ -358,7 +358,7 @@ impl RdpTabs {
         vault: Option<&Vault>,
         error: &mut Option<String>,
     ) {
-        if let Err(err) = effective_settings(session, vault).and_then(|settings| {
+        if let Err(err) = system_client_settings(session, vault).and_then(|settings| {
             request_system_client(&settings, &mut self.system_client_confirmation)
                 .map_err(|error| error.to_string())
         }) {
@@ -521,6 +521,16 @@ fn effective_settings(session: &Session, vault: Option<&Vault>) -> Result<RdpSet
         }
     }
     Ok(settings)
+}
+
+fn system_client_settings(session: &Session, vault: Option<&Vault>) -> Result<RdpSettings, String> {
+    if session.named_credential_id.is_some() && !vault.is_some_and(Vault::is_unlocked) {
+        let mut settings = settings(session).clone();
+        settings.connection.username = None;
+        Ok(settings)
+    } else {
+        effective_settings(session, vault)
+    }
 }
 
 fn password(session: &Session, vault: Option<&Vault>) -> Result<Zeroizing<String>, String> {
@@ -792,7 +802,7 @@ impl Tab {
                 Some((_, Entry::Session(session)))
                     if matches!(session.target, SessionTarget::Rdp(_)) =>
                 {
-                    effective_settings(session, vault).and_then(|settings| {
+                    system_client_settings(session, vault).and_then(|settings| {
                         request_system_client(&settings, system_client_confirmation)
                             .map_err(|error| error.to_string())
                     })
@@ -1695,5 +1705,9 @@ mod tests {
         );
         vault.lock();
         assert!(effective_settings(&session, Some(&vault)).is_err());
+        let external = system_client_settings(&session, Some(&vault)).unwrap();
+        assert_eq!(external.connection.host, "test.example");
+        assert_eq!(external.connection.username, None);
+        assert_eq!(external.domain.as_deref(), Some("OVERRIDE"));
     }
 }
