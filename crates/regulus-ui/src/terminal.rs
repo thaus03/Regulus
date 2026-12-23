@@ -50,6 +50,7 @@ pub struct Terminal {
     pub focus_id: Option<egui::Id>,
     received_output: bool,
     zoom_size: Option<f32>,
+    last_cell_click: Option<(egui::Id, Point, f64)>,
     term: Term<Listener>,
     parser: Processor,
     replies: mpsc::Receiver<Event>,
@@ -80,6 +81,7 @@ impl Default for Terminal {
             focus_id: None,
             received_output: false,
             zoom_size: None,
+            last_cell_click: None,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
             parser: Processor::new(),
@@ -341,7 +343,12 @@ impl Terminal {
                 ));
             }
         }
-        let word_selection = response.double_clicked_by(egui::PointerButton::Primary);
+        let mut word_selection = false;
+        let previous_click = if ui.input(|input| input.pointer.any_released()) {
+            self.last_cell_click.take()
+        } else {
+            None
+        };
         if let Some(pos) = response.interact_pointer_pos() {
             let display_offset = self.term.grid().display_offset();
             let location = |pos: Pos2| {
@@ -365,11 +372,24 @@ impl Terminal {
                     .unwrap_or(pos);
                 let (point, side) = location(origin);
                 self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
-            } else if word_selection {
-                let (point, side) = location(pos);
-                self.term.selection = Some(Selection::new(SelectionType::Semantic, point, side));
             } else if response.clicked() {
                 self.term.selection = None;
+                if response.clicked_by(egui::PointerButton::Primary) && rect.contains(pos) {
+                    let (point, side) = location(pos);
+                    let now = ui.input(|input| input.time);
+                    let delay = ui
+                        .ctx()
+                        .options(|options| options.input_options.max_double_click_delay);
+                    if previous_click.is_some_and(|(id, cell, time)| {
+                        id == response.id && cell == point && now - time < delay
+                    }) {
+                        self.term.selection =
+                            Some(Selection::new(SelectionType::Semantic, point, side));
+                        word_selection = true;
+                    } else {
+                        self.last_cell_click = Some((response.id, point, now));
+                    }
+                }
             }
             if response.dragged_by(egui::PointerButton::Primary)
                 || response.drag_stopped_by(egui::PointerButton::Primary)
@@ -797,6 +817,71 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn selection_after_two_clicks(
+        text: &str,
+        positions: [Pos2; 2],
+    ) -> (Option<String>, Vec<egui::OutputCommand>) {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        terminal.advance(text.as_bytes(), TerminalColors::Dark);
+        let mut output = None;
+        for (index, pos) in [None, Some(positions[0]), Some(positions[1])]
+            .into_iter()
+            .enumerate()
+        {
+            output = Some(ctx.run(
+                egui::RawInput {
+                    time: Some(index as f64 * 0.1),
+                    events: pos.map_or_else(Vec::new, |pos| {
+                        [true, false]
+                            .map(|pressed| egui::Event::PointerButton {
+                                pos,
+                                button: egui::PointerButton::Primary,
+                                pressed,
+                                modifiers: Modifiers::NONE,
+                            })
+                            .into()
+                    }),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_space(Vec2::new(100.0, 32.0));
+                        terminal.show_input(
+                            ui,
+                            false,
+                            true,
+                            Preferences {
+                                copy_selection: true,
+                                terminal_custom_font: false,
+                                ..Preferences::default()
+                            },
+                        );
+                    });
+                },
+            ));
+        }
+        (
+            terminal.term.selection_to_string(),
+            output.unwrap().platform_output.commands,
+        )
+    }
+
+    #[test]
+    fn word_selection_requires_two_clicks_on_the_same_terminal_cell() {
+        let target = Pos2::new(36.0, 59.0);
+        for first in [Pos2::new(36.0, 16.0), Pos2::new(100.0, 59.0)] {
+            let (selection, commands) =
+                selection_after_two_clicks("gateway servidor", [first, target]);
+            assert_eq!(selection, None);
+            assert!(
+                !commands
+                    .iter()
+                    .any(|command| matches!(command, egui::OutputCommand::CopyText(_)))
+            );
+        }
+    }
 
     #[test]
     fn double_click_selects_a_semantic_word_and_respects_copy_preference() {
