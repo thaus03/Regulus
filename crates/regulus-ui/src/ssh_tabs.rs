@@ -153,6 +153,16 @@ impl Tab {
             Some((_, Entry::Session(session)))
                 if matches!(session.target, SessionTarget::Ssh(_)) =>
             {
+                if let (SessionTarget::Ssh(old), SessionTarget::Ssh(new)) =
+                    (&self.session.target, &session.target)
+                    && (old.connection != new.connection
+                        || old.jump_hosts != new.jump_hosts
+                        || old.auth != new.auth
+                        || self.session.credential_id != session.credential_id
+                        || self.session.named_credential_id != session.named_credential_id)
+                {
+                    self.files.changed_server();
+                }
                 self.session = session.clone();
                 Ok(())
             }
