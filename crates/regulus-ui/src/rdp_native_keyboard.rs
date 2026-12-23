@@ -463,7 +463,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 state.shortcuts.set(shortcuts);
                 if local
                     || workspace_shortcut(
-                        packet.vk,
+                        packet,
                         state.worker.focus_mode.load(Ordering::Relaxed),
                         key_down,
                     )
@@ -526,7 +526,7 @@ fn on_window_key(message: &MSG) -> bool {
                 return false;
             };
             if workspace_shortcut(
-                packet.vk,
+                packet,
                 state.worker.focus_mode.load(Ordering::Relaxed),
                 key_down,
             ) {
@@ -611,8 +611,9 @@ fn key_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(key)) }) < 0
 }
 
-fn workspace_shortcut(vk: VIRTUAL_KEY, focused: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
-    if !matches!(vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT | VK_RIGHT)
+fn workspace_shortcut(packet: Packet, focused: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    if !packet.pressed
+        || !matches!(packet.vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT | VK_RIGHT)
         || !down(VK_CONTROL)
         || down(VK_MENU)
         || down(VK_LWIN)
@@ -620,7 +621,7 @@ fn workspace_shortcut(vk: VIRTUAL_KEY, focused: bool, down: impl Fn(VIRTUAL_KEY)
     {
         return false;
     }
-    match vk {
+    match packet.vk {
         VK_F11 => down(VK_SHIFT),
         VK_RIGHT => focused && down(VK_SHIFT),
         _ => focused && !down(VK_SHIFT),
@@ -758,9 +759,36 @@ mod tests {
     #[test]
     fn native_next_tab_shortcut_is_local_only_in_focus_mode() {
         let ctrl_shift = |key| matches!(key, VK_CONTROL | VK_SHIFT);
-        assert!(workspace_shortcut(VK_RIGHT, true, ctrl_shift));
-        assert!(!workspace_shortcut(VK_RIGHT, false, ctrl_shift));
-        assert!(!workspace_shortcut(VK_RIGHT, true, |key| key == VK_CONTROL));
+        let right = Packet {
+            vk: VK_RIGHT,
+            scan: 0xe04d,
+            pressed: true,
+            time: 0,
+        };
+        assert!(workspace_shortcut(right, true, ctrl_shift));
+        assert!(!workspace_shortcut(right, false, ctrl_shift));
+        assert!(!workspace_shortcut(right, true, |key| key == VK_CONTROL));
+    }
+
+    #[test]
+    fn native_focus_shortcut_does_not_consume_a_remote_key_release() {
+        let page_down = Packet {
+            vk: VK_NEXT,
+            scan: 0xe051,
+            pressed: true,
+            time: 0,
+        };
+        let ctrl = |key| key == VK_CONTROL;
+        assert!(!workspace_shortcut(page_down, true, |_| false));
+        assert!(workspace_shortcut(page_down, true, ctrl));
+        assert!(!workspace_shortcut(
+            Packet {
+                pressed: false,
+                ..page_down
+            },
+            true,
+            ctrl
+        ));
     }
 
     #[test]

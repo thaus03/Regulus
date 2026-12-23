@@ -65,7 +65,7 @@ fn focus_shortcut(events: &mut Vec<egui::Event>, focused: bool) -> (bool, Option
         let egui::Event::Key {
             key,
             modifiers,
-            pressed,
+            pressed: true,
             repeat,
             ..
         } = event
@@ -75,7 +75,7 @@ fn focus_shortcut(events: &mut Vec<egui::Event>, focused: bool) -> (bool, Option
         if *key == egui::Key::F11
             && modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT)
         {
-            toggle |= *pressed && !*repeat;
+            toggle |= !*repeat;
             return false;
         }
         if focused
@@ -87,7 +87,7 @@ fn focus_shortcut(events: &mut Vec<egui::Event>, focused: bool) -> (bool, Option
                 || (*key == egui::Key::ArrowRight
                     && modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT)))
         {
-            if *pressed && !*repeat {
+            if !*repeat {
                 previous = Some(*key == egui::Key::PageUp);
             }
             return false;
@@ -2490,6 +2490,23 @@ mod tests {
             repeat: false,
             modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
         }
+    }
+
+    #[test]
+    fn focus_shortcuts_leave_key_releases_for_the_session() {
+        let key = |key, pressed, modifiers| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers,
+        };
+        let down = key(egui::Key::PageDown, true, egui::Modifiers::NONE);
+        let up = key(egui::Key::PageDown, false, egui::Modifiers::CTRL);
+        let shortcut = key(egui::Key::PageDown, true, egui::Modifiers::CTRL);
+        let mut events = vec![down.clone(), up.clone(), shortcut];
+        assert_eq!(focus_shortcut(&mut events, true), (false, Some(false)));
+        assert_eq!(events, [down, up]);
     }
 
     #[test]
