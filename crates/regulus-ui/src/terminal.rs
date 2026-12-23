@@ -4,7 +4,7 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    index::{Point, Side},
+    index::{Direction, Point, Side},
     selection::{Selection, SelectionType},
     term::{TermMode, cell::Flags, color::Colors, viewport_to_point},
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
@@ -383,9 +383,23 @@ impl Terminal {
                     if previous_click.is_some_and(|(id, cell, time)| {
                         id == response.id && cell == point && now - time < delay
                     }) {
-                        self.term.selection =
-                            Some(Selection::new(SelectionType::Semantic, point, side));
-                        word_selection = true;
+                        let grid = self.term.grid();
+                        let mut character = point;
+                        if grid[character]
+                            .flags
+                            .contains(Flags::LEADING_WIDE_CHAR_SPACER)
+                        {
+                            character = self.term.expand_wide(character, Direction::Right);
+                        }
+                        if grid[character].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                            character.column -= 1;
+                        }
+                        let ch = grid[character].c;
+                        if !ch.is_whitespace() && !self.term.semantic_escape_chars().contains(ch) {
+                            self.term.selection =
+                                Some(Selection::new(SelectionType::Semantic, point, side));
+                            word_selection = true;
+                        }
                     } else {
                         self.last_cell_click = Some((response.id, point, now));
                     }
@@ -874,6 +888,20 @@ mod tests {
         for first in [Pos2::new(36.0, 16.0), Pos2::new(100.0, 59.0)] {
             let (selection, commands) =
                 selection_after_two_clicks("gateway servidor", [first, target]);
+            assert_eq!(selection, None);
+            assert!(
+                !commands
+                    .iter()
+                    .any(|command| matches!(command, egui::OutputCommand::CopyText(_)))
+            );
+        }
+    }
+
+    #[test]
+    fn double_click_on_a_separator_does_not_select_or_copy_neighboring_words() {
+        let pos = Pos2::new(35.0, 59.0);
+        for text in ["a b", "a,b"] {
+            let (selection, commands) = selection_after_two_clicks(text, [pos, pos]);
             assert_eq!(selection, None);
             assert!(
                 !commands
