@@ -1,5 +1,7 @@
+mod recursive;
 #[cfg(feature = "scp")]
 mod scp;
+pub use recursive::Resume;
 
 use std::{
     io,
@@ -32,6 +34,8 @@ pub enum Error {
     Cancelled,
     #[error("Caminho ou tipo de arquivo não suportado.")]
     InvalidPath,
+    #[error("Link simbólico ignorado.")]
+    SkippedLink,
     #[error("O servidor recusou ou encerrou o canal de arquivos.")]
     Channel,
     #[error("Tempo limite na operação de arquivos.")]
@@ -76,6 +80,18 @@ pub struct Directory {
 
 #[derive(Clone)]
 pub enum Command {
+    SftpTransfer {
+        local: PathBuf,
+        remote: String,
+        upload: bool,
+        overwrite: bool,
+        resume: Resume,
+    },
+    SftpFolder {
+        local: PathBuf,
+        remote: String,
+        upload: bool,
+    },
     List(String),
     MakeDir(String),
     Rename {
@@ -102,7 +118,39 @@ pub enum Command {
 
 pub enum Response {
     Directory(Directory),
+    Folder(Vec<(String, Result<Command>)>),
     Done,
+}
+
+impl Command {
+    pub fn can_resume(&self) -> bool {
+        matches!(self, Self::SftpTransfer { .. } | Self::SftpFolder { .. })
+    }
+
+    pub fn resumable(self) -> Self {
+        let (local, remote, upload, overwrite) = match self {
+            Self::Upload {
+                protocol: Protocol::Sftp,
+                local,
+                remote,
+                overwrite,
+            } => (local, remote, true, overwrite),
+            Self::Download {
+                protocol: Protocol::Sftp,
+                local,
+                remote,
+                overwrite,
+            } => (local, remote, false, overwrite),
+            _ => return self,
+        };
+        Self::SftpTransfer {
+            local,
+            remote,
+            upload,
+            overwrite,
+            resume: Resume::default(),
+        }
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -182,6 +230,12 @@ pub(crate) async fn serve(ssh: &client::Handle<Handler>, mut commands: Commands)
 }
 
 fn reset_stale_session(session: &mut Option<SftpSession>, result: &Result<Response>) {
+    if result.as_ref().is_err_and(is_connection_error) {
+        *session = None;
+    }
+}
+
+pub fn is_connection_error(error: &Error) -> bool {
     fn sftp_error(error: &Error) -> Option<&SftpError> {
         match error {
             Error::Sftp(error) => Some(error),
@@ -190,8 +244,11 @@ fn reset_stale_session(session: &mut Option<SftpSession>, result: &Result<Respon
             _ => None,
         }
     }
-    if let Err(error) = result
-        && match sftp_error(error) {
+    matches!(
+        error,
+        Error::Unavailable | Error::Channel | Error::Timeout(_) | Error::Ssh(_)
+    ) || matches!(error, Error::Io(error) if matches!(error.kind(), io::ErrorKind::BrokenPipe | io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::NotConnected))
+        || match sftp_error(error) {
             Some(SftpError::Timeout | SftpError::UnexpectedBehavior(_)) => true,
             Some(SftpError::Status(status)) => matches!(
                 status.status_code,
@@ -199,9 +256,6 @@ fn reset_stale_session(session: &mut Option<SftpSession>, result: &Result<Respon
             ),
             _ => false,
         }
-    {
-        *session = None;
-    }
 }
 
 enum ChannelRequest {
@@ -283,6 +337,33 @@ async fn execute(
     }
     let sftp = sftp.as_ref().unwrap();
     match command {
+        Command::SftpTransfer {
+            local,
+            remote,
+            upload,
+            overwrite,
+            resume,
+        } => {
+            recursive::transfer(
+                sftp,
+                (&local, &remote),
+                upload,
+                overwrite,
+                &resume,
+                progress,
+                cancel,
+            )
+            .await?;
+        }
+        Command::SftpFolder {
+            local,
+            remote,
+            upload,
+        } => {
+            return recursive::folder(ssh, sftp, local, remote, upload, cancel)
+                .await
+                .map(Response::Folder);
+        }
         Command::List(path) => {
             let path = sftp.canonicalize(path).await?;
             let mut entries: Vec<_> = sftp

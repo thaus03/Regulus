@@ -47,7 +47,13 @@ fn username() -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn start_server(dir: &Path, username: &str, next_hop: Option<u16>, tunnels: bool) -> (Sshd, u16) {
+fn start_server(
+    dir: &Path,
+    username: &str,
+    next_hop: Option<u16>,
+    tunnels: bool,
+    sftp_args: &str,
+) -> (Sshd, u16) {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -102,9 +108,9 @@ fn start_server(dir: &Path, username: &str, next_hop: Option<u16>, tunnels: bool
                 "GatewayPorts=no",
                 "-o",
                 "LogLevel=VERBOSE",
-                "-o",
-                "Subsystem=sftp internal-sftp",
             ])
+            .arg("-o")
+            .arg(format!("Subsystem=sftp internal-sftp{sftp_args}"))
             .args(forwarding)
             .stdin(Stdio::null())
             .spawn()
@@ -363,7 +369,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
-    let (_server, port) = start_server(root, &user, None, false);
+    let (_server, port) = start_server(root, &user, None, false, "");
     let client = SshClient::new().unwrap();
     let paths = KnownHosts {
         openssh: None,
@@ -485,9 +491,18 @@ fn wait_for_monitor(connection: &mut Connection) {
 }
 
 fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, Endpoint) {
+    sftp_fixture(dir, username, next_hop, "")
+}
+
+fn sftp_fixture(
+    dir: &Path,
+    username: &str,
+    next_hop: Option<u16>,
+    sftp_args: &str,
+) -> (Sshd, Endpoint) {
     make_key(&dir.join("host"), "");
     make_key(&dir.join("user"), PASSPHRASE);
-    let (server, port) = start_server(dir, username, next_hop, false);
+    let (server, port) = start_server(dir, username, next_hop, false, sftp_args);
     let endpoint = Endpoint {
         shared_key: None,
         prompt_for_password: false,
@@ -577,6 +592,306 @@ fn localhost_runs_startup_command_on_every_connection_and_keeps_shell_open() {
         assert!(connection.input(b"printf '\\nregulus-%s\\n' interactive\r".to_vec()));
         wait_for_line(&mut connection, "regulus-interactive");
     }
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_recursive_sftp_and_resume_after_disconnect() {
+    use regulus_ssh::files::Resume;
+    use std::os::unix::fs::symlink;
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let (_server, endpoint) = sftp_fixture(root, &username(), None, " -u 027 -P setstat,fsetstat");
+    let client = SshClient::new().unwrap();
+    let connect = |endpoint: &Endpoint| {
+        let port = endpoint.settings.connection.port;
+        let mut connection = client.connect(
+            endpoint.settings.clone(),
+            None,
+            KnownHosts {
+                openssh: None,
+                regulus: root.join("known_hosts"),
+            },
+            Size::default(),
+            || {},
+        );
+        loop {
+            match next(&mut connection) {
+                Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Always).is_ok()),
+                Event::Passphrase { reply, .. } => {
+                    assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok())
+                }
+                Event::Connected { .. } => break,
+                Event::Closed(result) => panic!("connection to {port} failed: {result:?}"),
+                Event::Output(_) => {}
+                _ => panic!("unexpected SSH event"),
+            }
+        }
+        connection
+    };
+    let request =
+        |connection: &Connection, command| file_result(connection.files.request(command).unwrap());
+    let mut connection = connect(&endpoint);
+    let source = root.join("source");
+    let remote = root.join("remote");
+    let local = root.join("local");
+    fs::create_dir_all(source.join("nested/empty")).unwrap();
+    fs::write(source.join("nested/file"), b"contents").unwrap();
+    fs::set_permissions(
+        source.join("nested/file"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
+    fs::write(source.join("collision"), b"file").unwrap();
+    fs::write(source.join("denied"), b"secret").unwrap();
+    fs::set_permissions(source.join("denied"), fs::Permissions::from_mode(0o000)).unwrap();
+    symlink("nested", source.join("source-link")).unwrap();
+    fs::create_dir_all(remote.join("collision")).unwrap();
+    let folder = |local, remote: &Path, upload| FileCommand::SftpFolder {
+        local,
+        remote: remote.display().to_string(),
+        upload,
+    };
+    let Response::Folder(items) =
+        request(&connection, folder(source.clone(), &remote, true)).unwrap()
+    else {
+        panic!("expected folder plan");
+    };
+    for (name, item) in items {
+        if name == "source-link" {
+            assert!(matches!(item, Err(FileError::SkippedLink)));
+        } else if name == "collision" {
+            assert!(matches!(
+                request(&connection, item.unwrap()),
+                Err(FileError::InvalidPath)
+            ));
+        } else if name == "denied" {
+            assert!(
+                matches!(request(&connection, item.unwrap()), Err(FileError::Io(e)) if e.kind() == std::io::ErrorKind::PermissionDenied)
+            );
+        } else {
+            let command = item.unwrap();
+            request(&connection, command.clone()).unwrap();
+            assert!(matches!(
+                request(&connection, command.clone()),
+                Err(FileError::DestinationExists(_))
+            ));
+            let FileCommand::SftpTransfer {
+                local,
+                remote,
+                upload,
+                resume,
+                ..
+            } = command
+            else {
+                panic!("expected file transfer");
+            };
+            assert_eq!(
+                fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            fs::set_permissions(&remote, fs::Permissions::from_mode(0o600)).unwrap();
+            request(
+                &connection,
+                FileCommand::SftpTransfer {
+                    local,
+                    remote: remote.clone(),
+                    upload,
+                    resume,
+                    overwrite: true,
+                },
+            )
+            .unwrap();
+            assert_eq!(
+                fs::metadata(remote).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+        }
+    }
+    assert!(!remote.join("source-link").exists());
+    assert!(remote.join("nested/empty").is_dir());
+    assert_eq!(
+        fs::metadata(remote.join("nested"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o700
+    );
+    symlink("nested", remote.join("remote-link")).unwrap();
+    fs::create_dir(&local).unwrap();
+    symlink(source.join("nested"), local.join("collision")).unwrap();
+    let Response::Folder(items) =
+        request(&connection, folder(local.clone(), &remote, false)).unwrap()
+    else {
+        panic!("expected folder plan");
+    };
+    for (name, item) in items {
+        if name == "remote-link" {
+            assert!(matches!(item, Err(FileError::SkippedLink)));
+        } else if name == "collision" {
+            assert!(matches!(item, Err(FileError::InvalidPath)));
+        } else {
+            request(&connection, item.unwrap()).unwrap();
+        }
+    }
+    assert!(local.join("nested/empty").is_dir());
+    assert_eq!(fs::read(local.join("nested/file")).unwrap(), b"contents");
+    assert!(!local.join("remote-link").exists());
+
+    let large = root.join("large");
+    let size = 16 * 1024 * 1024;
+    fs::File::create(&large).unwrap().set_len(size).unwrap();
+    for (upload, change, expected) in [
+        (false, false, "Retomado"),
+        (false, true, "Reiniciado"),
+        (true, true, "Reiniciado"),
+        (true, false, "Retomado"),
+    ] {
+        let read_only = upload && !change;
+        if read_only {
+            fs::set_permissions(&large, fs::Permissions::from_mode(0o400)).unwrap();
+        }
+        let target = if upload {
+            remote.join("large")
+        } else {
+            local.join("large")
+        };
+        let source_remote = large.display().to_string();
+        let resume = Resume::default();
+        let command = FileCommand::SftpTransfer {
+            local: if upload {
+                large.clone()
+            } else {
+                target.clone()
+            },
+            remote: if upload {
+                target.display().to_string()
+            } else {
+                source_remote
+            },
+            upload,
+            overwrite: false,
+            resume: resume.clone(),
+        };
+        let mut request_active = connection.files.request(command.clone()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let checkpoint = loop {
+            let bytes = request_active.progress.borrow().bytes;
+            if bytes > 0 {
+                assert!(bytes < size, "must interrupt during the copy");
+                break bytes;
+            }
+            assert!(Instant::now() < deadline, "transfer did not start");
+            thread::sleep(Duration::from_millis(1));
+        };
+        drop(connection);
+        let deadline = Instant::now() + Duration::from_secs(8);
+        loop {
+            match request_active.result.try_recv() {
+                Ok(Err(_)) | Err(tokio::sync::oneshot::error::TryRecvError::Closed) => break,
+                Ok(Ok(_)) => panic!("interrupted transfer completed"),
+                Err(tokio::sync::oneshot::error::TryRecvError::Empty) => {
+                    assert!(
+                        Instant::now() < deadline,
+                        "interrupted request did not close"
+                    );
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+        assert!(
+            !target.exists(),
+            "interrupted transfer published its partial"
+        );
+        if change {
+            fs::OpenOptions::new()
+                .append(true)
+                .open(&large)
+                .unwrap()
+                .write_all(b"changed")
+                .unwrap();
+        }
+        if read_only {
+            let partial = fs::read_dir(&remote)
+                .unwrap()
+                .filter_map(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".regulus-")
+                        .then_some(entry.path())
+                })
+                .next()
+                .expect("remote partial");
+            let metadata = fs::metadata(&partial).unwrap();
+            assert!(metadata.len() >= checkpoint);
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            // Drop any unacknowledged tail to exercise the exact-offset resume path.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(partial)
+                .unwrap()
+                .set_len(checkpoint)
+                .unwrap();
+        }
+        connection = connect(&endpoint);
+        request(&connection, command).unwrap();
+        assert_eq!(resume.status(), Some(expected));
+        assert_eq!(fs::read(&target).unwrap(), fs::read(&large).unwrap());
+        if read_only {
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        fs::remove_file(target).unwrap();
+    }
+    let target = local.join("cancelled");
+    let mut active = connection
+        .files
+        .request(
+            FileCommand::Download {
+                protocol: Protocol::Sftp,
+                remote: large.display().to_string(),
+                local: target.clone(),
+                overwrite: false,
+            }
+            .resumable(),
+        )
+        .unwrap();
+    active.cancel();
+    assert!(matches!(file_result(active), Err(FileError::Cancelled)));
+    assert!(!target.exists());
+
+    let private_server_dir = tempfile::tempdir().unwrap();
+    let (_private_server, private_endpoint) = sftp_fixture(
+        private_server_dir.path(),
+        &username(),
+        None,
+        " -u 022 -P setstat,fsetstat",
+    );
+    let private_source = source.join("private");
+    let private_target = remote.join("private");
+    fs::write(&private_source, b"private").unwrap();
+    fs::set_permissions(&private_source, fs::Permissions::from_mode(0o600)).unwrap();
+    request(
+        &connect(&private_endpoint),
+        FileCommand::SftpTransfer {
+            local: private_source,
+            remote: private_target.display().to_string(),
+            upload: true,
+            overwrite: false,
+            resume: Resume::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(private_target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[test]
@@ -768,7 +1083,7 @@ fn check_tunnels(via_jump: bool) {
     make_key(&root.join("host_rsa"), "");
     make_key(&root.join("user"), "");
     let user = username();
-    let (_server, ssh_port) = start_server(root, &user, None, true);
+    let (_server, ssh_port) = start_server(root, &user, None, true, "");
     let jump_dir = via_jump.then(|| tempfile::tempdir().unwrap());
     let (jump_server, jumps) = match &jump_dir {
         Some(dir) => {
