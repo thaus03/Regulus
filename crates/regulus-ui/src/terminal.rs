@@ -346,9 +346,7 @@ impl Terminal {
         let cell =
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
         let mut rect = outer.shrink(PADDING);
-        if show_scrollbar {
-            rect.max.x = rect.max.x.min(track.min.x - 4.0);
-        }
+        rect.max.x = rect.max.x.min(track.min.x - 4.0);
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
@@ -1254,6 +1252,45 @@ mod tests {
         let (focused, input) = draw(events);
         assert!(focused);
         assert!(matches!(input.as_slice(), [TerminalInput::Bytes(bytes)] if bytes == b"x"));
+    }
+
+    #[test]
+    fn terminal_size_stays_fixed_when_scrollback_visibility_changes() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        let mut draw = |width, bytes: &[u8]| {
+            terminal.advance(bytes, preferences.terminal_colors);
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(width, 400.0))),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        terminal.show_input(ui, false, true, preferences);
+                    });
+                },
+            );
+            (
+                terminal.size.cols,
+                terminal.size.rows,
+                terminal.size.width,
+                terminal.size.height,
+            )
+        };
+        let history = b"history\r\n".repeat(100);
+        for width in 296_u16..308 {
+            let width = f32::from(width);
+            let size = draw(width, b"\x1b[?1049h");
+            assert_eq!(draw(width, b"\x1b[?1049l"), size);
+            assert_eq!(draw(width, &history), size);
+            assert_eq!(draw(width, b"\x1b[?1049h"), size);
+            assert_eq!(draw(width, b"\x1b[?1049l"), size);
+        }
     }
 
     #[test]
