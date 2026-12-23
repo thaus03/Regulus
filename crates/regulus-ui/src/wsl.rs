@@ -7,13 +7,20 @@ mod windows;
 pub use windows::{Connection, Discovery, Event};
 
 fn parse_distros(bytes: &[u8]) -> Result<Vec<String>, &'static str> {
-    let (pairs, remainder) = bytes.as_chunks::<2>();
-    if !remainder.is_empty() {
-        return Err("O WSL não retornou uma lista UTF-16 válida.");
-    }
-    let wide: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
-    let output =
-        String::from_utf16(&wide).map_err(|_| "O WSL não retornou uma lista UTF-16 válida.")?;
+    const INVALID_LIST: &str = "O WSL não retornou uma lista UTF-8 ou UTF-16LE válida.";
+    let wide_output;
+    let output = match std::str::from_utf8(bytes) {
+        Ok(text) if !text.contains('\0') => text,
+        _ => {
+            let (pairs, remainder) = bytes.as_chunks::<2>();
+            if !remainder.is_empty() {
+                return Err(INVALID_LIST);
+            }
+            let wide: Vec<_> = pairs.iter().copied().map(u16::from_le_bytes).collect();
+            wide_output = String::from_utf16(&wide).map_err(|_| INVALID_LIST)?;
+            &wide_output
+        }
+    };
     Ok(output
         .trim_start_matches('\u{feff}')
         .lines()
@@ -61,15 +68,30 @@ mod tests {
 
     #[test]
     fn decodes_wsl_quiet_output_in_utf16() {
-        let output: Vec<_> = "\u{feff}Ubuntu-24.04\r\nDistribuição local\r\n\r\n"
-            .encode_utf16()
-            .flat_map(u16::to_le_bytes)
-            .collect();
-        assert_eq!(
-            parse_distros(&output).unwrap(),
-            ["Ubuntu-24.04", "Distribuição local"]
-        );
+        for output in [
+            "Ubuntu-24.04\r\nDistribuição local\r\n\r\n",
+            "\u{feff}Ubuntu-24.04\r\nDistribuição local\r\n\r\n",
+        ] {
+            let output: Vec<_> = output.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            assert_eq!(
+                parse_distros(&output).unwrap(),
+                ["Ubuntu-24.04", "Distribuição local"]
+            );
+        }
         assert!(parse_distros(&[0xff]).is_err());
+    }
+
+    #[test]
+    fn decodes_wsl_quiet_output_in_utf8() {
+        for output in [
+            "Ubuntu-24.04\r\nDistribuição local\r\n\r\n",
+            "\u{feff}Ubuntu-24.04\r\nDistribuição local\r\n\r\n",
+        ] {
+            assert_eq!(
+                parse_distros(output.as_bytes()).unwrap(),
+                ["Ubuntu-24.04", "Distribuição local"]
+            );
+        }
     }
 
     #[test]

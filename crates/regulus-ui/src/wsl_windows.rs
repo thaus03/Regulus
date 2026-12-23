@@ -84,29 +84,6 @@ impl Discovery {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn discovery_keeps_distro_after_sender_disconnects() {
-        let (sender, receiver) = mpsc::channel();
-        let distros = vec!["Ubuntu-24.04".to_owned()];
-        let mut discovery = Discovery {
-            receiver: Some(receiver),
-            result: None,
-        };
-        let ctx = egui::Context::default();
-        assert!(discovery.poll(&ctx).is_none());
-        sender.send(Ok(distros.clone())).unwrap();
-        drop(sender);
-
-        assert_eq!(discovery.poll(&ctx), Some(Ok(distros.as_slice())));
-        assert_eq!(discovery.poll(&ctx), Some(Ok(distros.as_slice())));
-        assert_eq!(discovery.installed(), distros);
-    }
-}
-
 pub enum Event {
     Connected,
     Output(Vec<u8>),
@@ -255,4 +232,27 @@ fn run(
         drop(controller);
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_keeps_distro_after_sender_disconnects() {
+        let (sender, receiver) = mpsc::channel();
+        let distros = vec!["Ubuntu-24.04".to_owned()];
+        let mut discovery = Discovery {
+            receiver: Some(receiver),
+            result: None,
+        };
+        let ctx = egui::Context::default();
+        assert!(discovery.poll(&ctx).is_none());
+        sender.send(Ok(distros.clone())).unwrap();
+        drop(sender);
+
+        assert_eq!(discovery.poll(&ctx), Some(Ok(distros.as_slice())));
+        assert_eq!(discovery.poll(&ctx), Some(Ok(distros.as_slice())));
+        assert_eq!(discovery.installed(), distros);
+    }
 }
