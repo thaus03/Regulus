@@ -20,6 +20,7 @@ mod ssh_files;
 mod ssh_monitor;
 mod ssh_tabs;
 mod terminal;
+mod terminal_export;
 mod vault_dialog;
 
 use eframe::egui;
