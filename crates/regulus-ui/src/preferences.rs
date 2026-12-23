@@ -31,6 +31,7 @@ pub struct Preferences {
     pub sftp_panel_width: Option<u16>,
     pub vault_timeout_minutes: u8,
     pub allow_delete_used_credentials: bool,
+    pub sidebar_collapsed: bool,
 }
 
 impl Default for Preferences {
@@ -45,6 +46,7 @@ impl Default for Preferences {
             sftp_panel_width: None,
             vault_timeout_minutes: 0,
             allow_delete_used_credentials: false,
+            sidebar_collapsed: false,
         }
     }
 }
@@ -258,6 +260,7 @@ mod tests {
         let baseline = Preferences::load(&path).unwrap();
         assert!(baseline.copy_selection);
         assert!(!baseline.allow_delete_used_credentials);
+        assert!(!baseline.sidebar_collapsed);
         assert_eq!(baseline.sftp_panel_width, None);
         assert_eq!(baseline.right_click, RightClick::Paste);
         let customized = Preferences {
@@ -270,9 +273,15 @@ mod tests {
             sftp_panel_width: Some(385),
             vault_timeout_minutes: 15,
             allow_delete_used_credentials: true,
+            sidebar_collapsed: true,
         };
         customized.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), customized);
+        assert!(
+            !toml::from_str::<Preferences>("terminal_size = 19")
+                .unwrap()
+                .sidebar_collapsed
+        );
     }
 
     #[cfg(target_os = "linux")]

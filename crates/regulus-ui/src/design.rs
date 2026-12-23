@@ -131,10 +131,16 @@ pub fn title(text: impl Into<String>, size: f32) -> RichText {
 }
 
 pub fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
-    aligned_item(ui, icon, label, false)
+    sidebar_item(ui, icon, label, false, false)
 }
 
-pub fn aligned_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) -> egui::Response {
+pub fn sidebar_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    selected: bool,
+    collapsed: bool,
+) -> egui::Response {
     let (rect, response) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
     response.widget_info(|| {
@@ -150,21 +156,32 @@ pub fn aligned_item(ui: &mut egui::Ui, icon: &str, label: &str, selected: bool) 
     } else {
         visual.text_color()
     };
-    painter.text(
-        rect.left_center() + egui::vec2(10.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        icon,
-        FontId::proportional(17.0),
-        color,
-    );
-    painter.text(
-        rect.left_center() + egui::vec2(38.0, 0.0),
-        egui::Align2::LEFT_CENTER,
-        label,
-        FontId::proportional(14.0),
-        color,
-    );
-    response
+    if collapsed {
+        painter.text(
+            rect.center(),
+            egui::Align2::CENTER_CENTER,
+            icon,
+            FontId::proportional(17.0),
+            color,
+        );
+        response.on_hover_text(label)
+    } else {
+        painter.text(
+            rect.left_center() + egui::vec2(10.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            icon,
+            FontId::proportional(17.0),
+            color,
+        );
+        painter.text(
+            rect.left_center() + egui::vec2(38.0, 0.0),
+            egui::Align2::LEFT_CENTER,
+            label,
+            FontId::proportional(14.0),
+            color,
+        );
+        response
+    }
 }
 
 pub fn input(edit: egui::TextEdit<'_>) -> egui::TextEdit<'_> {
