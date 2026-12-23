@@ -45,6 +45,7 @@ pub struct RegulusApp {
     theme: egui::ThemePreference,
     theme_path: Option<PathBuf>,
     preferences: Preferences,
+    preferences_load_failed: bool,
     settings: Option<(egui::ThemePreference, Preferences)>,
     vault_deadline: Option<Instant>,
     vault_repaint: Option<mpsc::Sender<Instant>>,
@@ -162,6 +163,7 @@ impl RegulusApp {
         match Preferences::load(&dir.join("preferences.toml")) {
             Ok(preferences) => app.preferences = preferences,
             Err(error) => {
+                app.preferences_load_failed = true;
                 app.error = Some(format!("Não foi possível ler as preferências: {error}"))
             }
         }
@@ -319,7 +321,8 @@ impl RegulusApp {
 
     fn toggle_sidebar(&mut self, ctx: &egui::Context) {
         self.preferences.sidebar_collapsed = !self.preferences.sidebar_collapsed;
-        if let Some(path) = &self.theme_path
+        if !self.preferences_load_failed
+            && let Some(path) = &self.theme_path
             && let Err(error) = self
                 .preferences
                 .save(&path.with_file_name("preferences.toml"))
@@ -1375,7 +1378,10 @@ impl RegulusApp {
             if let Some(path) = &self.theme_path {
                 let saved = prefs
                     .save(&path.with_file_name("preferences.toml"))
-                    .and_then(|()| save_theme(path, *theme));
+                    .and_then(|()| {
+                        self.preferences_load_failed = false;
+                        save_theme(path, *theme)
+                    });
                 if let Err(error) = saved {
                     self.error = Some(format!("Não foi possível salvar as preferências: {error}"));
                     self.settings = None;
@@ -2824,6 +2830,19 @@ mod tests {
         assert!(shows_connect(ProtocolFilter::default(), "Windows"));
         assert!(!shows_connect(ProtocolFilter::Rdp, "Windows"));
         assert!(!shows_connect(ProtocolFilter::default(), "RDP"));
+    }
+
+    #[test]
+    fn sidebar_toggle_does_not_overwrite_unreadable_preferences() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let invalid = "terminal_size = 19\nterminal_colors = ???";
+        std::fs::write(&path, invalid).unwrap();
+        let ctx = egui::Context::default();
+        let mut app = RegulusApp::load(dir.path(), false, &ctx);
+        app.toggle_sidebar(&ctx);
+        assert!(app.preferences.sidebar_collapsed);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
     }
 
     #[test]
