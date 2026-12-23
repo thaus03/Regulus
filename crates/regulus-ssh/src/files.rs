@@ -38,6 +38,8 @@ pub enum Error {
     SkippedLink,
     #[error("O servidor recusou ou encerrou o canal de arquivos.")]
     Channel,
+    #[error("O servidor recusou o subsistema SFTP.")]
+    SftpRejected,
     #[error("Tempo limite na operação de arquivos.")]
     Timeout(#[from] tokio::time::error::Elapsed),
     #[error("Falha de E/S: {0}")]
@@ -278,6 +280,9 @@ async fn open_channel(
         while let Some(message) = channel.wait().await {
             match message {
                 ChannelMsg::Success => return Ok(()),
+                ChannelMsg::Failure if matches!(request, ChannelRequest::Sftp) => {
+                    return Err(Error::SftpRejected);
+                }
                 ChannelMsg::Failure | ChannelMsg::Eof | ChannelMsg::Close => break,
                 _ => {}
             }
