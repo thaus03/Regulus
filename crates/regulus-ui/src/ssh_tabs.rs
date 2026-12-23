@@ -7,7 +7,8 @@ use std::{
 
 use eframe::egui;
 use regulus_core::{
-    Entry, Session, SessionTarget, SshAuth, SshTunnelKind, Uuid, resolve_jump_hosts,
+    ConnectionSettings, Entry, Session, SessionTarget, SshAuth, SshTunnelKind, Uuid,
+    resolve_jump_hosts,
 };
 use regulus_ssh::{
     Connection, Endpoint, Event, KnownHosts, REMOTE_FORWARD_BIND_ADDRESS, SshClient, Trust,
@@ -89,6 +90,31 @@ struct Tab {
     input_busy: Option<Instant>,
     reconnect_error: Option<String>,
     tunnel_status: Vec<Option<Result<Option<u32>, String>>>,
+    file_route: Option<Vec<FileEndpoint>>,
+}
+
+#[derive(PartialEq, Eq)]
+struct FileEndpoint {
+    connection: ConnectionSettings,
+    auth: SshAuth,
+    credential: Option<Uuid>,
+    prompt_for_password: bool,
+}
+
+impl FileEndpoint {
+    fn resolved(
+        session: &Session,
+        endpoint: &Endpoint,
+        entries: &[Entry],
+    ) -> Result<Self, StartError> {
+        let named = crate::credentials::reference(session, entries)?.map(|(id, _)| id);
+        Ok(Self {
+            connection: endpoint.settings.connection.clone(),
+            auth: endpoint.settings.auth.clone(),
+            credential: named.or(session.credential_id),
+            prompt_for_password: endpoint.prompt_for_password,
+        })
+    }
 }
 
 enum Status {
@@ -268,17 +294,33 @@ impl Tab {
         dir: &Path,
         multi_exec_active: bool,
     ) -> Result<(), StartError> {
+        let mut file_route = Vec::new();
         let jumps = resolve_jump_hosts(entries, &self.session)
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|hop| {
-                endpoint(hop, entries, vault).map_err(|mut error| {
+                let resolved = endpoint(hop, entries, vault).map_err(|mut error| {
                     error.message = format!("Salto SSH «{}»: {}", hop.name, error.message);
                     error
-                })
+                })?;
+                file_route.push(FileEndpoint::resolved(hop, &resolved, entries)?);
+                Ok(resolved)
             })
             .collect::<Result<Vec<_>, _>>()?;
         let mut destination = endpoint(&self.session, entries, vault)?;
+        file_route.push(FileEndpoint::resolved(
+            &self.session,
+            &destination,
+            entries,
+        )?);
+        if self
+            .file_route
+            .as_ref()
+            .is_some_and(|old| old != &file_route)
+        {
+            self.files.changed_server();
+        }
+        self.file_route = Some(file_route);
         if multi_exec_active {
             destination.settings.startup_command = None;
         }
@@ -751,6 +793,7 @@ impl SshTabs {
             input_busy: None,
             reconnect_error: None,
             tunnel_status: Vec::new(),
+            file_route: None,
         });
         self.active = Some(id);
         self.start_tab(ctx, id, entries, vault, dir);
@@ -1385,6 +1428,7 @@ mod tests {
                     input_busy: None,
                     reconnect_error: None,
                     tunnel_status: Vec::new(),
+                    file_route: None,
                 }
             })
             .collect();
@@ -1998,6 +2042,7 @@ mod tests {
             input_busy: None,
             reconnect_error: None,
             tunnel_status: Vec::new(),
+            file_route: None,
         };
         tab.start(&ui, &client, &[], None, dir.path(), false)
             .unwrap();
@@ -2012,6 +2057,52 @@ mod tests {
             .unwrap();
         assert!(!tab.files.has_dialog());
         assert!(tab.files.open);
+    }
+
+    #[test]
+    fn reconnect_discards_sftp_confirmation_when_inherited_account_changes() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("master").unwrap();
+        let client = SshClient::new().unwrap();
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.session.inherit_credential = true;
+        let id = Uuid::new_v4();
+        let credential = |username: &str| regulus_vault::NamedCredential {
+            name: "shared".into(),
+            username: username.into(),
+            domain: None,
+            secret: regulus_vault::CredentialSecret::Password(Zeroizing::new("test".into())),
+        };
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: Uuid::new_v4(),
+            name: "Hosts".into(),
+            entries: vec![Entry::Session(tab.session.clone())],
+            default_credential_id: Some(id),
+        })];
+        vault
+            .set_named_credential(id, credential("old-user"))
+            .unwrap();
+        tab.start(&ctx, &client, &entries, Some(&vault), dir.path(), false)
+            .unwrap();
+        tab.files = FilePanel::with_pending_overwrite();
+        tab.start(&ctx, &client, &entries, Some(&vault), dir.path(), false)
+            .unwrap();
+        assert!(
+            tab.files.has_dialog(),
+            "same effective account must keep the queue"
+        );
+        vault
+            .set_named_credential(id, credential("new-user"))
+            .unwrap();
+        tab.start(&ctx, &client, &entries, Some(&vault), dir.path(), false)
+            .unwrap();
+        assert!(
+            !tab.files.has_dialog(),
+            "changed effective account must invalidate the queue"
+        );
     }
 
     #[test]
@@ -2053,6 +2144,7 @@ mod tests {
                 input_busy: None,
                 reconnect_error: None,
                 tunnel_status: Vec::new(),
+                file_route: None,
             }],
             active: Some(id),
             focus: true,
@@ -2178,6 +2270,7 @@ mod tests {
             input_busy: None,
             reconnect_error: None,
             tunnel_status: Vec::new(),
+            file_route: None,
         };
         saved.credential_id = Some(Uuid::new_v4());
         tab.refresh_session(&[Entry::Session(saved.clone())])
