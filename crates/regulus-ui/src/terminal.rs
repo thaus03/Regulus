@@ -341,6 +341,7 @@ impl Terminal {
                 ));
             }
         }
+        let word_selection = response.double_clicked_by(egui::PointerButton::Primary);
         if let Some(pos) = response.interact_pointer_pos() {
             let display_offset = self.term.grid().display_offset();
             let location = |pos: Pos2| {
@@ -364,6 +365,9 @@ impl Terminal {
                     .unwrap_or(pos);
                 let (point, side) = location(origin);
                 self.term.selection = Some(Selection::new(SelectionType::Simple, point, side));
+            } else if word_selection {
+                let (point, side) = location(pos);
+                self.term.selection = Some(Selection::new(SelectionType::Semantic, point, side));
             } else if response.clicked() {
                 self.term.selection = None;
             }
@@ -377,8 +381,8 @@ impl Terminal {
             }
         }
 
-        let copy_selection =
-            preferences.copy_selection && response.drag_stopped_by(egui::PointerButton::Primary);
+        let copy_selection = preferences.copy_selection
+            && (word_selection || response.drag_stopped_by(egui::PointerButton::Primary));
         let mut paste =
             preferences.right_click == RightClick::Paste && response.secondary_clicked();
         if preferences.right_click == RightClick::Menu {
@@ -793,6 +797,60 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn double_click_selects_a_semantic_word_and_respects_copy_preference() {
+        for copy_selection in [false, true] {
+            let ctx = egui::Context::default();
+            let mut terminal = Terminal::default();
+            terminal
+                .parser
+                .advance(&mut terminal.term, "um,servidor-01,dois".as_bytes());
+            let preferences = Preferences {
+                copy_selection,
+                terminal_custom_font: false,
+                ..Preferences::default()
+            };
+            let mut draw = |time, click| {
+                let output = ctx.run(
+                    egui::RawInput {
+                        time: Some(time),
+                        events: click,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        egui::CentralPanel::default().show(ctx, |ui| {
+                            terminal.show_input(ui, false, true, preferences);
+                        });
+                    },
+                );
+                (
+                    terminal.term.selection_to_string(),
+                    output.platform_output.commands,
+                )
+            };
+            draw(0.0, vec![]);
+            let pos = egui::pos2(69.0, 29.0);
+            let click = || {
+                [true, false]
+                    .map(|pressed| egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: Modifiers::NONE,
+                    })
+                    .into()
+            };
+            assert_eq!(draw(0.1, click()).0, None);
+            let (word, commands) = draw(0.2, click());
+            assert_eq!(word.as_deref(), Some("servidor-01"));
+            assert_eq!(
+                commands.contains(&egui::OutputCommand::CopyText("servidor-01".into())),
+                copy_selection
+            );
+            assert_eq!(draw(1.0, click()).0, None);
+        }
+    }
 
     #[test]
     fn terminal_scroll_consumes_the_grid_scroll_delta() {
