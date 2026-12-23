@@ -40,6 +40,7 @@ pub struct SshTabs {
 struct MultiExec {
     receiving: HashSet<Uuid>,
     layout: Option<(usize, egui::Vec2)>,
+    previous_sizes: Vec<(Uuid, regulus_ssh::Size)>,
 }
 
 impl MultiExec {
@@ -47,6 +48,7 @@ impl MultiExec {
         Self {
             receiving: connected.into_iter().collect(),
             layout: None,
+            previous_sizes: Vec::new(),
         }
     }
 
@@ -298,6 +300,7 @@ impl Tab {
         focus: bool,
         allow_input: bool,
         preferences: &mut Preferences,
+        compact: bool,
     ) -> bool {
         let reconnect = if let Status::Closed(error) = &self.status {
             if !self.terminal.has_output() {
@@ -319,38 +322,40 @@ impl Tab {
         };
         let online = matches!(self.status, Status::Connected { .. });
         self.show_input_warning(ui);
-        let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
-        let monitor_height = match &self.session.target {
-            SessionTarget::Ssh(settings) if settings.remote_monitor => {
-                Monitor::collapsed_height(ui)
+        if !compact {
+            let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
+            let monitor_height = match &self.session.target {
+                SessionTarget::Ssh(settings) if settings.remote_monitor => {
+                    Monitor::collapsed_height(ui)
+                }
+                _ => 0.0,
+            };
+            self.show_tunnels(ui, min_terminal_height + monitor_height);
+            if let SessionTarget::Ssh(settings) = &self.session.target
+                && settings.remote_monitor
+            {
+                self.monitor.show(
+                    ui,
+                    &settings.connection.host,
+                    online,
+                    allow_input,
+                    min_terminal_height,
+                );
             }
-            _ => 0.0,
-        };
-        self.show_tunnels(ui, min_terminal_height + monitor_height);
-        if let SessionTarget::Ssh(settings) = &self.session.target
-            && settings.remote_monitor
-        {
-            self.monitor.show(
-                ui,
-                &settings.connection.host,
-                online,
-                allow_input,
-                min_terminal_height,
-            );
+            let client = self
+                .connection
+                .as_ref()
+                .filter(|_| online)
+                .map(|connection| &connection.files);
+            self.files.show(ui, client, allow_input, preferences);
         }
-        let client = self
-            .connection
-            .as_ref()
-            .filter(|_| online)
-            .map(|connection| &connection.files);
-        self.files.show(ui, client, allow_input, preferences);
-        let keyboard = allow_input && !self.files.has_dialog();
+        let keyboard = allow_input && (compact || !self.files.has_dialog());
         let output = self.terminal.show(
             ui,
             focus && keyboard,
             online,
             keyboard,
-            self.files.path_has_focus(ui.ctx()),
+            !compact && self.files.path_has_focus(ui.ctx()),
             *preferences,
         );
         if let Some(connection) = &self.connection {
@@ -752,7 +757,9 @@ impl SshTabs {
 
     pub fn hide(&mut self) {
         self.active = None;
-        self.multi_exec = None;
+        if self.in_multi_exec() {
+            self.stop_multi_exec();
+        }
     }
 
     pub fn tab_ids(&self) -> impl Iterator<Item = Uuid> + '_ {
@@ -769,12 +776,20 @@ impl SshTabs {
     }
 
     pub fn blocks_shortcuts(&self) -> bool {
+        self.has_modal()
+            || self
+                .tabs
+                .iter()
+                .any(|tab| Some(tab.id) == self.active && tab.terminal.has_focus)
+    }
+
+    pub fn has_modal(&self) -> bool {
         self.rename.is_some()
             || self.tabs.iter().any(|tab| {
                 tab.prompt.is_some()
                     || (Some(tab.id) == self.active
-                        && (tab.terminal.has_focus
-                            || (self.multi_exec.is_none() && tab.files.has_dialog())))
+                        && self.multi_exec.is_none()
+                        && tab.files.has_dialog())
             })
     }
 
@@ -784,7 +799,8 @@ impl SshTabs {
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: Option<&Path>,
-    ) -> bool {
+        focus_action: Option<&str>,
+    ) -> (bool, bool) {
         let mut action = None;
         let mut selected = false;
         for tab in &self.tabs {
@@ -808,6 +824,7 @@ impl SshTabs {
                     self.active == Some(tab.id),
                     status,
                     detail,
+                    focus_action,
                 );
                 if clicked {
                     self.active = Some(tab.id);
@@ -838,11 +855,15 @@ impl SshTabs {
                 self.focus = true;
             }
         }
+        if let Some((id, TabAction::Focus)) = action {
+            self.select(id);
+            return (true, true);
+        }
         if let Some((id, item)) = action
             && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
         {
             match item {
-                TabAction::Close => {}
+                TabAction::Close | TabAction::Focus => {}
                 TabAction::Rename => {
                     self.rename =
                         Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
@@ -867,7 +888,7 @@ impl SshTabs {
                 }
             }
         }
-        selected
+        (selected, false)
     }
 
     pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
@@ -892,34 +913,64 @@ impl SshTabs {
     }
 
     pub fn multi_exec_toggle(&mut self, ui: &mut egui::Ui) -> bool {
-        let active = self.multi_exec.is_some();
-        let mut button = egui::Button::new("MultiExec")
-            .selected(active)
-            .min_size(egui::vec2(82.0, design::TAB_HEIGHT));
-        if active {
-            button = button.stroke(egui::Stroke::new(1.0_f32, multi_exec_amber(ui)));
-        }
+        let button = egui::Button::new("MultiExec").min_size(egui::vec2(82.0, design::TAB_HEIGHT));
         if !ui.add(button).clicked() {
             return false;
         }
-        if active {
-            self.stop_multi_exec();
-            return false;
-        }
-        self.multi_exec = Some(MultiExec::new(
+        self.start_multi_exec();
+        true
+    }
+
+    fn start_multi_exec(&mut self) {
+        let mut mode = MultiExec::new(
             self.tabs
                 .iter()
                 .filter(|tab| tab.connected())
                 .map(|tab| tab.id),
-        ));
+        );
+        mode.previous_sizes = self
+            .tabs
+            .iter()
+            .map(|tab| (tab.id, tab.terminal.size))
+            .collect();
+        self.multi_exec = Some(mode);
         self.active = self.active.or_else(|| self.tabs.first().map(|tab| tab.id));
         self.focus = true;
-        true
     }
 
     fn stop_multi_exec(&mut self) {
-        self.multi_exec = None;
+        if let Some(mode) = self.multi_exec.take() {
+            for (id, size) in mode.previous_sizes {
+                if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+                    tab.terminal.restore_size(size);
+                    if let Some(connection) = &tab.connection {
+                        connection.resize(size);
+                    }
+                }
+            }
+        }
         self.focus = true;
+    }
+
+    pub fn in_multi_exec(&self) -> bool {
+        self.multi_exec.is_some()
+    }
+
+    pub fn multi_exec_recipients(&self) -> usize {
+        self.multi_exec.as_ref().map_or(0, |mode| {
+            self.tabs
+                .iter()
+                .filter(|tab| tab.connected() && mode.receiving.contains(&tab.id))
+                .count()
+        })
+    }
+
+    pub fn multi_exec_controls(&mut self, ui: &mut egui::Ui, count: &str) {
+        ui.colored_label(multi_exec_amber(ui), count);
+        if ui.button("Sair do MultiExec").clicked() {
+            self.stop_multi_exec();
+            ui.ctx().request_repaint();
+        }
     }
 
     fn multi_exec_workspace(
@@ -930,35 +981,6 @@ impl SshTabs {
     ) {
         let amber = multi_exec_amber(ui);
         let mode = self.multi_exec.as_mut().unwrap();
-        let recipients = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.connected() && mode.receiving.contains(&tab.id))
-            .count();
-        let exit = egui::Frame::new()
-            .fill(ui.visuals().panel_fill.lerp_to_gamma(amber, 0.18))
-            .corner_radius(8)
-            .inner_margin(8)
-            .show(ui, |ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.colored_label(
-                        amber,
-                        format!("MultiExec ativo · {recipients} terminais recebendo"),
-                    );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.button("Sair do MultiExec").clicked()
-                    })
-                    .inner
-                })
-                .inner
-            })
-            .inner;
-        if exit {
-            self.stop_multi_exec();
-            ui.ctx().request_repaint();
-            return;
-        }
-        ui.add_space(6.0);
         let columns = if ui.available_width() >= 600.0 && self.tabs.len() > 1 {
             2
         } else {
@@ -1060,6 +1082,7 @@ impl SshTabs {
         ui: &mut egui::Ui,
         blocked: bool,
         preferences: &mut Preferences,
+        compact: bool,
     ) -> (bool, Option<Uuid>) {
         let Some(id) = self.active else {
             return (false, None);
@@ -1074,7 +1097,9 @@ impl SshTabs {
             let focus = self.focus && allow_input;
             self.focus &= !allow_input;
             let reconnect = ui
-                .push_id(id, |ui| tab.show(ui, focus, allow_input, preferences))
+                .push_id(id, |ui| {
+                    tab.show(ui, focus, allow_input, preferences, compact)
+                })
                 .inner;
             return (true, reconnect.then_some(id));
         }
@@ -1362,6 +1387,7 @@ mod tests {
                             terminal_custom_font: false,
                             ..Preferences::default()
                         },
+                        false,
                     );
                 });
             },
@@ -1417,7 +1443,7 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        tab.show(ui, false, true, &mut preferences);
+                        tab.show(ui, false, true, &mut preferences, false);
                     });
                 },
             );
@@ -1489,7 +1515,7 @@ mod tests {
                             + Monitor::collapsed_height(ui)
                             + ui.spacing().interact_size.y
                             + 1.5 * spacing;
-                        tab.show(ui, false, true, &mut preferences);
+                        tab.show(ui, false, true, &mut preferences, false);
                     });
                 },
             );
@@ -1547,6 +1573,49 @@ mod tests {
         assert!(
             frame(height, vec![]).4,
             "a scrollbar click should reveal the last tunnel without closing the popup"
+        );
+    }
+
+    #[test]
+    fn leaving_multi_exec_restores_every_terminal_grid_without_resetting_the_tabs() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(3);
+        tabs.multi_exec = None;
+        let ids: Vec<_> = tabs.tab_ids().collect();
+        let sizes: Vec<_> = tabs
+            .tabs
+            .iter_mut()
+            .enumerate()
+            .map(|(index, tab)| {
+                tab.status = Status::Connected { compressed: false };
+                let size = regulus_ssh::Size {
+                    cols: 120 + index as u32,
+                    rows: 35,
+                    width: 840 + index as u32 * 7,
+                    height: 560,
+                };
+                tab.terminal.restore_size(size);
+                size
+            })
+            .collect();
+        tabs.select(ids[0]);
+        tabs.start_multi_exec();
+        draw_multi_exec(&ctx, &mut tabs, 800.0);
+        assert!(
+            tabs.tabs
+                .iter()
+                .zip(&sizes)
+                .all(|(tab, size)| tab.terminal.size != *size)
+        );
+        tabs.stop_multi_exec();
+        assert_eq!(tabs.tab_ids().collect::<Vec<_>>(), ids);
+        assert!(
+            tabs.tabs
+                .iter()
+                .zip(&sizes)
+                .all(|(tab, size)| matches!(tab.status, Status::Connected { .. })
+                    && tab.terminal.size == *size)
         );
     }
 
@@ -1742,7 +1811,7 @@ mod tests {
 
         let output = ctx.run(egui::RawInput::default(), |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assert!(!tab.show(ui, true, true, &mut preferences));
+                assert!(!tab.show(ui, true, true, &mut preferences, false));
             });
         });
         assert!(tab.terminal.has_focus);
@@ -1807,7 +1876,9 @@ mod tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
-                        retry = tabs.workspace(ui, false, &mut Preferences::default()).1;
+                        retry = tabs
+                            .workspace(ui, false, &mut Preferences::default(), false)
+                            .1;
                     });
                 },
             )
@@ -1974,6 +2045,7 @@ mod tests {
                                 terminal_custom_font: false,
                                 ..Preferences::default()
                             },
+                            false,
                         );
                     });
                 },

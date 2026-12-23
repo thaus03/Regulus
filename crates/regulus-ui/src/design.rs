@@ -338,6 +338,7 @@ pub enum TabAction {
     Duplicate,
     Rename,
     Reconnect,
+    Focus,
     Close,
 }
 
@@ -350,6 +351,7 @@ pub fn connection_tab(
     selected: bool,
     status: ConnectionStatus,
     detail: &str,
+    focus_action: Option<&str>,
 ) -> (bool, Option<TabAction>) {
     let (label, color) = match status {
         ConnectionStatus::Connected => ("Conectado", hex(0x38ab7c)),
@@ -421,8 +423,11 @@ pub fn connection_tab(
                 (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
                 (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
                 (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
-                (icons::X, "Fechar", TabAction::Close),
-            ] {
+            ]
+            .into_iter()
+            .chain(focus_action.map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)))
+            .chain([(icons::X, "Fechar", TabAction::Close)])
+            {
                 if menu_item(ui, icon, label).clicked() {
                     action = Some(item);
                     ui.close();

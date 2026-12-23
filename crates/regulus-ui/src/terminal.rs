@@ -94,6 +94,19 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    pub fn restore_size(&mut self, size: Size) {
+        if size.cols != self.size.cols || size.rows != self.size.rows {
+            self.term.resize(GridSize(size));
+        }
+        self.size = size;
+        self.window_size = WindowSize {
+            num_cols: size.cols as u16,
+            num_lines: size.rows as u16,
+            cell_width: (size.width / size.cols) as u16,
+            cell_height: (size.height / size.rows) as u16,
+        };
+    }
+
     pub fn reset_for_connection(&mut self) {
         *self = Self {
             zoom_size: self.zoom_size,
@@ -307,22 +320,13 @@ impl Terminal {
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
         let scale = ui.ctx().pixels_per_point();
-        self.window_size = WindowSize {
-            num_cols: cols,
-            num_lines: rows,
-            cell_width: (cell.x * scale).round() as u16,
-            cell_height: (cell.y * scale).round() as u16,
-        };
         let size = Size {
             cols: cols.into(),
             rows: rows.into(),
-            width: u32::from(cols) * u32::from(self.window_size.cell_width),
-            height: u32::from(rows) * u32::from(self.window_size.cell_height),
+            width: u32::from(cols) * (cell.x * scale).round() as u32,
+            height: u32::from(rows) * (cell.y * scale).round() as u32,
         };
-        if size.cols != self.size.cols || size.rows != self.size.rows {
-            self.term.resize(GridSize(size));
-        }
-        self.size = size;
+        self.restore_size(size);
         if response.hovered() {
             let scroll = ui.input_mut(|input| {
                 let scroll = input.smooth_scroll_delta.y;

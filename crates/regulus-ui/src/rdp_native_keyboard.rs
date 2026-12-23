@@ -26,9 +26,9 @@ use windows_sys::Win32::{
         Input::{
             KeyboardAndMouse::{
                 GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
-                VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK,
-                VK_PACKET, VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
-                VK_SHIFT, VK_TAB,
+                VK_F11, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
+                VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
+                VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
             },
             RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
         },
@@ -94,6 +94,7 @@ struct Worker {
     stopped: AtomicBool,
     installed: AtomicBool,
     rearm_requested: AtomicBool,
+    focus_mode: AtomicBool,
 }
 
 struct SessionCapture {
@@ -151,7 +152,7 @@ pub enum Input {
 }
 
 impl Keyboard {
-    pub fn enable(&mut self, window: HWND) -> bool {
+    pub fn enable(&mut self, window: HWND, focus_mode: bool) -> bool {
         let root = unsafe { GetAncestor(window, GA_ROOT) };
         if !is_foreground(root) {
             self.disable();
@@ -170,12 +171,9 @@ impl Keyboard {
             self.disable();
             self.capture = Some(SessionCapture::start(window, root, &self.diagnostics));
         }
-        self.capture
-            .as_ref()
-            .unwrap()
-            .worker
-            .installed
-            .load(Ordering::Relaxed)
+        let worker = &self.capture.as_ref().unwrap().worker;
+        worker.focus_mode.store(focus_mode, Ordering::Relaxed);
+        worker.installed.load(Ordering::Relaxed)
     }
 
     pub fn disable(&mut self) {
@@ -463,7 +461,13 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 let mut shortcuts = state.shortcuts.get();
                 let local = shortcuts.is_local_shortcut(packet, key_down);
                 state.shortcuts.set(shortcuts);
-                if local {
+                if local
+                    || workspace_shortcut(
+                        packet.vk,
+                        state.worker.focus_mode.load(Ordering::Relaxed),
+                        key_down,
+                    )
+                {
                     return false;
                 }
                 let queued =
@@ -521,6 +525,13 @@ fn on_window_key(message: &MSG) -> bool {
             }) else {
                 return false;
             };
+            if workspace_shortcut(
+                packet.vk,
+                state.worker.focus_mode.load(Ordering::Relaxed),
+                key_down,
+            ) {
+                return false;
+            }
             let queued = state.keys.enqueue(packet);
             if queued {
                 state.diagnostics.window.fetch_add(1, Ordering::Relaxed);
@@ -598,6 +609,22 @@ fn updates_local_state(vk: VIRTUAL_KEY) -> bool {
 
 fn key_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(key)) }) < 0
+}
+
+fn workspace_shortcut(vk: VIRTUAL_KEY, focused: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    if !matches!(vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT)
+        || !down(VK_CONTROL)
+        || down(VK_MENU)
+        || down(VK_LWIN)
+        || down(VK_RWIN)
+    {
+        return false;
+    }
+    if vk == VK_F11 {
+        down(VK_SHIFT)
+    } else {
+        focused && !down(VK_SHIFT)
+    }
 }
 
 impl ShortcutState {
@@ -768,7 +795,7 @@ mod tests {
     #[test]
     fn missing_window_does_not_activate_native_capture() {
         let mut keyboard = Keyboard::default();
-        assert!(!keyboard.enable(ptr::null_mut()));
+        assert!(!keyboard.enable(ptr::null_mut(), false));
         assert!(keyboard.take_input().is_empty());
     }
 
@@ -856,7 +883,7 @@ mod tests {
         let wait_for_install = |keyboard: &mut Keyboard, expected_installs| {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
-                if keyboard.enable(window.0)
+                if keyboard.enable(window.0, false)
                     && keyboard.diagnostics.installs.load(Ordering::Relaxed) >= expected_installs
                 {
                     return;

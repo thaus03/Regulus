@@ -52,6 +52,49 @@ pub struct RegulusApp {
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
+    focus_mode: bool,
+}
+
+const ENTER_FOCUS: &str = "Modo foco";
+const EXIT_FOCUS: &str = "Sair do modo foco";
+
+fn focus_shortcut(events: &mut Vec<egui::Event>, focused: bool) -> (bool, Option<bool>) {
+    let mut toggle = false;
+    let mut previous = None;
+    events.retain(|event| {
+        let egui::Event::Key {
+            key,
+            modifiers,
+            pressed,
+            repeat,
+            ..
+        } = event
+        else {
+            return true;
+        };
+        if *key == egui::Key::F11
+            && modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT)
+        {
+            toggle |= *pressed && !*repeat;
+            return false;
+        }
+        if focused
+            && ((modifiers.matches_exact(egui::Modifiers::CTRL)
+                && matches!(
+                    key,
+                    egui::Key::Tab | egui::Key::PageUp | egui::Key::PageDown
+                ))
+                || (*key == egui::Key::ArrowRight
+                    && modifiers.matches_exact(egui::Modifiers::CTRL | egui::Modifiers::SHIFT)))
+        {
+            if *pressed && !*repeat {
+                previous = Some(*key == egui::Key::PageUp);
+            }
+            return false;
+        }
+        true
+    });
+    (toggle, previous)
 }
 
 #[derive(Clone, Copy)]
@@ -1317,6 +1360,8 @@ impl RegulusApp {
                             ui.end_row();
                         }
                         for (label, binding) in [
+                            ("Entrar/sair do modo foco", "Ctrl+Shift+F11"),
+                            ("Trocar aba no modo foco", "Ctrl+Tab / Ctrl+PgUp / Ctrl+PgDn"),
                             ("Zoom do terminal SSH", "Ctrl+roda / Ctrl+= / Ctrl+-"),
                             ("Restaurar zoom do terminal SSH", "Ctrl+0"),
                         ] {
@@ -1325,7 +1370,7 @@ impl RegulusApp {
                             ui.end_row();
                         }
                     });
-                    ui.weak("Os atalhos de navegação não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
+                ui.weak("Os atalhos de modo foco funcionam na sessão ativa. Os demais atalhos de navegação não são interceptados enquanto um terminal, uma sessão RDP ou um campo de texto estiver com foco.");
                 }
                 Help::KnownHosts => {
                     ui.weak("Chaves SSH salvas pelo Regulus neste dispositivo.");
@@ -1453,16 +1498,47 @@ impl RegulusApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        let multi = self.ssh.in_multi_exec();
+        let compact = self.focus_mode || multi;
+        let focus_label = if self.focus_mode {
+            EXIT_FOCUS
+        } else {
+            ENTER_FOCUS
+        };
+        let has_session = self.ssh.active().is_some() || self.rdp.active().is_some();
         let dir = self.config_path.as_deref().and_then(Path::parent);
+        let mut toggle_focus = false;
         let new_host = ui
             .horizontal(|ui| {
                 ui.spacing_mut().interact_size.y = design::TAB_HEIGHT;
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                let sftp = self.ssh.has_sftp_toggle();
-                let multi_exec = self.ssh.has_multi_exec_toggle();
+                let sftp = !compact && self.ssh.has_sftp_toggle();
+                let multi_exec = !compact && self.ssh.has_multi_exec_toggle();
+                let count = multi
+                    .then(|| format!("{} terminais recebendo", self.ssh.multi_exec_recipients()));
+                let action_width = |text: &str| {
+                    ui.painter()
+                        .layout_no_wrap(
+                            text.to_owned(),
+                            egui::TextStyle::Button.resolve(ui.style()),
+                            egui::Color32::PLACEHOLDER,
+                        )
+                        .size()
+                        .x
+                        + 2.0 * ui.spacing().button_padding.x
+                        + ui.spacing().item_spacing.x
+                };
                 let width = (ui.available_width()
                     - if sftp { 92.0 } else { 0.0 }
-                    - if multi_exec { 92.0 } else { 0.0 })
+                    - if multi_exec { 92.0 } else { 0.0 }
+                    - if has_session && !multi {
+                        action_width(focus_label)
+                    } else {
+                        0.0
+                    }
+                    - count.as_deref().map_or(0.0, |label| {
+                        action_width(label) + action_width("Sair do MultiExec")
+                    }))
                 .max(0.0);
                 let new_host = egui::ScrollArea::horizontal()
                     .id_salt("workspace-tabs")
@@ -1470,39 +1546,59 @@ impl RegulusApp {
                     .auto_shrink([false, true])
                     .show(ui, |ui| {
                         ui.horizontal(|ui| {
-                            if ui
-                                .add(
-                                    egui::Button::new(format!("{}  Início", icons::HOUSE_SIMPLE))
+                            if !compact
+                                && ui
+                                    .add(
+                                        egui::Button::new(format!(
+                                            "{}  Início",
+                                            icons::HOUSE_SIMPLE
+                                        ))
                                         .selected(
                                             self.ssh.active().is_none()
                                                 && self.rdp.active().is_none(),
                                         )
                                         .min_size(egui::vec2(104.0, design::TAB_HEIGHT)),
-                                )
-                                .clicked()
+                                    )
+                                    .clicked()
                             {
                                 self.ssh.hide();
                                 self.rdp.hide();
                             }
-                            if self
-                                .ssh
-                                .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
-                            {
+                            let action = (!multi).then_some(focus_label);
+                            let (selected, focus) = self.ssh.tabs(
+                                ui,
+                                &self.config.entries,
+                                self.vault.as_ref(),
+                                dir,
+                                action,
+                            );
+                            if selected {
                                 self.rdp.hide();
                             }
-                            if self
-                                .rdp
-                                .tabs(ui, &self.config.entries, self.vault.as_ref(), dir)
-                            {
-                                self.ssh.hide();
+                            let mut toggle = focus;
+                            if !multi {
+                                let (selected, focus) = self.rdp.tabs(
+                                    ui,
+                                    &self.config.entries,
+                                    self.vault.as_ref(),
+                                    dir,
+                                    action,
+                                );
+                                if selected {
+                                    self.ssh.hide();
+                                }
+                                toggle |= focus;
                             }
-                            ui.add_enabled(
-                                dir.is_some(),
-                                egui::Button::new(icons::PLUS)
-                                    .min_size(egui::Vec2::splat(design::TAB_HEIGHT)),
-                            )
-                            .on_hover_text("Novo host")
-                            .clicked()
+                            toggle_focus |= toggle;
+                            !compact
+                                && ui
+                                    .add_enabled(
+                                        dir.is_some(),
+                                        egui::Button::new(icons::PLUS)
+                                            .min_size(egui::Vec2::splat(design::TAB_HEIGHT)),
+                                    )
+                                    .on_hover_text("Novo host")
+                                    .clicked()
                         })
                         .inner
                     })
@@ -1513,14 +1609,34 @@ impl RegulusApp {
                 if sftp {
                     self.ssh.sftp_toggle(ui);
                 }
+                if let Some(count) = count {
+                    self.ssh.multi_exec_controls(ui, &count);
+                } else if has_session
+                    && ui
+                        .add(egui::Button::new(focus_label))
+                        .on_hover_text("Ctrl+Shift+F11")
+                        .clicked()
+                {
+                    toggle_focus = true;
+                }
                 new_host
             })
             .inner;
+        if toggle_focus {
+            self.toggle_focus(ui.ctx());
+        }
         if new_host {
             self.tree_action(ui.ctx(), TreeAction::AddSession(self.folder));
         }
+        if self.focus_mode && self.ssh.active().is_none() && self.rdp.active().is_none() {
+            self.focus_mode = false;
+        }
+        if compact != (self.focus_mode || self.ssh.in_multi_exec()) {
+            ui.ctx().request_repaint();
+            return;
+        }
         ui.separator();
-        if let Some(error) = &self.error {
+        if !compact && let Some(error) = &self.error {
             ui.colored_label(ui.visuals().error_fg_color, error);
         }
         if self.rdp.workspace(
@@ -1532,6 +1648,7 @@ impl RegulusApp {
                 || self.credential_catalog.is_some()
                 || self.help.is_some()
                 || self.settings.is_some(),
+            self.focus_mode,
         ) {
             return;
         }
@@ -1545,6 +1662,7 @@ impl RegulusApp {
                 || self.settings.is_some()
                 || self.rdp.blocks_shortcuts(),
             &mut self.preferences,
+            self.focus_mode,
         );
         if let Some(id) = reconnect
             && let Some(dir) = self.config_path.as_deref().and_then(Path::parent)
@@ -1562,21 +1680,36 @@ impl RegulusApp {
         self.hosts(ui);
     }
 
-    fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
+    fn modal_open(&self, ctx: &egui::Context) -> bool {
         self.dialog.is_some()
             || self.help.is_some()
             || self.settings.is_some()
             || self.vault_dialog.is_some()
             || self.credential_catalog.is_some()
+            || ctx.memory(|memory| memory.top_modal_layer().is_some())
+    }
+
+    fn shortcuts_blocked(&self, ctx: &egui::Context) -> bool {
+        self.modal_open(ctx)
             || self.ssh.blocks_shortcuts()
             || self.rdp.blocks_shortcuts()
-            || ctx.memory(|memory| memory.top_modal_layer().is_some())
             || ctx
                 .memory(|memory| memory.focused())
                 .is_some_and(|id| egui::TextEdit::load_state(ctx, id).is_some())
     }
 
-    fn next_tab(&mut self) {
+    fn toggle_focus(&mut self, ctx: &egui::Context) {
+        if !self.ssh.in_multi_exec() && (self.ssh.active().is_some() || self.rdp.active().is_some())
+        {
+            self.focus_mode = !self.focus_mode;
+            if let Some(id) = self.ssh.active() {
+                self.ssh.select(id);
+            }
+            ctx.request_repaint();
+        }
+    }
+
+    fn switch_tab(&mut self, previous: bool) {
         let current = self.ssh.active().or(self.rdp.active());
         let next = {
             let mut tabs = self
@@ -1584,13 +1717,25 @@ impl RegulusApp {
                 .tab_ids()
                 .map(|id| (id, false))
                 .chain(self.rdp.tab_ids().map(|id| (id, true)));
-            let first = tabs.next();
-            if first.is_some_and(|(id, _)| Some(id) == current) {
-                tabs.next().or(first)
+            if previous {
+                let mut previous = None;
+                let mut last = None;
+                for tab in tabs {
+                    if Some(tab.0) == current {
+                        previous = last;
+                    }
+                    last = Some(tab);
+                }
+                previous.or(last)
             } else {
-                tabs.find(|(id, _)| Some(*id) == current)
-                    .and_then(|_| tabs.next())
-                    .or(first)
+                let first = tabs.next();
+                if first.is_some_and(|(id, _)| Some(id) == current) {
+                    tabs.next().or(first)
+                } else {
+                    tabs.find(|(id, _)| Some(*id) == current)
+                        .and_then(|_| tabs.next())
+                        .or(first)
+                }
             }
         };
         if let Some((id, rdp)) = next
@@ -1618,11 +1763,35 @@ impl eframe::App for RegulusApp {
         self.ssh.poll(ctx, self.preferences);
         self.rdp.poll(ctx);
         self.auto_lock_vault(ctx);
+        if !self.modal_open(ctx)
+            && !self.ssh.has_modal()
+            && !self.rdp.has_modal()
+            && !self.ssh.in_multi_exec()
+            && (self.ssh.active().is_some() || self.rdp.active().is_some())
+        {
+            let (toggle, previous) =
+                ctx.input_mut(|input| focus_shortcut(&mut input.events, self.focus_mode));
+            if let Some(previous) = previous {
+                self.switch_tab(previous);
+            }
+            if toggle {
+                self.toggle_focus(ctx);
+            }
+        }
         let blocked = self.shortcuts_blocked(ctx);
-        Self::top_bar(ctx);
-        self.status_bar(ctx);
-        self.show_sessions(ctx);
-        egui::CentralPanel::default().show(ctx, |ui| self.show_workspace(ui));
+        let compact = self.focus_mode || self.ssh.in_multi_exec();
+        if !compact {
+            Self::top_bar(ctx);
+            self.status_bar(ctx);
+            self.show_sessions(ctx);
+        }
+        let mut panel = egui::CentralPanel::default();
+        if compact {
+            panel = panel.frame(
+                egui::Frame::central_panel(&ctx.style()).inner_margin(egui::Margin::same(4)),
+            );
+        }
+        panel.show(ctx, |ui| self.show_workspace(ui));
 
         if let Some(id) = self.ssh.take_unlock_request() {
             self.ssh_after_unlock = Some(id);
@@ -1672,7 +1841,7 @@ impl eframe::App for RegulusApp {
             self.ssh.prompt(ctx);
         }
         let blocked = blocked || self.shortcuts_blocked(ctx);
-        match ctx.input_mut(|input| take_shortcut(&mut input.events, blocked)) {
+        match ctx.input_mut(|input| take_shortcut(&mut input.events, blocked || compact)) {
             Some(Shortcut::FindSession) => {
                 self.ssh.hide();
                 self.rdp.hide();
@@ -1683,7 +1852,7 @@ impl eframe::App for RegulusApp {
                 ctx.request_repaint();
             }
             Some(Shortcut::NextTab) => {
-                self.next_tab();
+                self.switch_tab(false);
                 ctx.request_repaint();
             }
             _ => {}
@@ -2320,6 +2489,52 @@ mod tests {
             pressed: true,
             repeat: false,
             modifiers: egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+        }
+    }
+
+    #[test]
+    fn focus_shortcuts_switch_sessions_without_restoring_application_chrome() {
+        use eframe::App as _;
+
+        let (ctx, mut app, _directory) = zoom_workspace();
+        let mut frame = eframe::Frame::_new_kittest();
+        let ctrl = egui::Modifiers::CTRL;
+        for (key, modifiers, focused, rdp) in [
+            (egui::Key::F11, ctrl | egui::Modifiers::SHIFT, true, false),
+            (egui::Key::Tab, ctrl, true, true),
+            (egui::Key::PageDown, ctrl, true, false),
+            (egui::Key::PageUp, ctrl, true, true),
+            (egui::Key::F11, ctrl | egui::Modifiers::SHIFT, false, true),
+        ] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 650.0),
+                    )),
+                    events: [true, false]
+                        .into_iter()
+                        .map(|pressed| egui::Event::Key {
+                            key,
+                            physical_key: None,
+                            pressed,
+                            repeat: false,
+                            modifiers,
+                        })
+                        .collect(),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut frame),
+            );
+            assert_eq!(app.focus_mode, focused, "{key:?}");
+            assert_eq!(app.rdp.active().is_some(), rdp);
+            let shows = |label| {
+                output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().ends_with(label))
+            })
+            };
+            assert_eq!(shows("NAVEGAÇÃO"), !focused);
+            assert_eq!(shows(EXIT_FOCUS), focused);
         }
     }
 
