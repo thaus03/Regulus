@@ -69,6 +69,9 @@ impl Discovery {
                     Some(Err("Não foi possível listar as distribuições WSL.".into()))
                 }
             };
+            if self.result.is_some() {
+                self.receiver = None;
+            }
         }
         self.result.as_ref().map(|result| result.as_deref())
     }
@@ -78,6 +81,29 @@ impl Discovery {
             .as_ref()
             .and_then(|result| result.as_deref().ok())
             .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn discovery_keeps_distro_after_sender_disconnects() {
+        let (sender, receiver) = mpsc::channel();
+        let distros = vec!["Ubuntu-24.04".to_owned()];
+        let mut discovery = Discovery {
+            receiver: Some(receiver),
+            result: None,
+        };
+        let ctx = egui::Context::default();
+        assert!(discovery.poll(&ctx).is_none());
+        sender.send(Ok(distros.clone())).unwrap();
+        drop(sender);
+
+        assert_eq!(discovery.poll(&ctx), Some(Ok(distros.as_slice())));
+        assert_eq!(discovery.poll(&ctx), Some(Ok(distros.as_slice())));
+        assert_eq!(discovery.installed(), distros);
     }
 }
 
