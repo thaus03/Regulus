@@ -906,7 +906,12 @@ impl Tab {
             self.release_input();
             return;
         };
-        let (canvas, response) = ui.allocate_exact_size(space, egui::Sense::click_and_drag());
+        let (_, canvas) = ui.allocate_space(space);
+        let response = ui.interact(
+            canvas,
+            ui.make_persistent_id(("rdp-canvas", self.id)),
+            egui::Sense::click_and_drag(),
+        );
         let fit = (canvas.width() / f32::from(remote.width))
             .min(canvas.height() / f32::from(remote.height));
         let rect = egui::Rect::from_center_size(
@@ -1442,7 +1447,7 @@ mod tests {
                 egui::ColorImage::filled([2, 2], egui::Color32::BLACK),
                 Default::default(),
             ));
-            let mut draw = |input| {
+            let mut draw = |input, compact| {
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         tabs.tabs[0].show(
@@ -1451,7 +1456,7 @@ mod tests {
                             &[],
                             None,
                             TabInput {
-                                compact: false,
+                                compact,
                                 allowed: true,
                                 system_client_confirmation: &mut tabs.system_client_confirmation,
                                 #[cfg(windows)]
@@ -1463,19 +1468,22 @@ mod tests {
                 tabs.blocks_shortcuts()
             };
 
-            assert!(!draw(egui::RawInput::default()));
+            assert!(!draw(egui::RawInput::default(), false));
             let pos = egui::pos2(100.0, 100.0);
-            assert!(draw(egui::RawInput {
-                events: [true, false]
-                    .map(|pressed| egui::Event::PointerButton {
-                        pos,
-                        button,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                    .into(),
-                ..Default::default()
-            }));
+            assert!(draw(
+                egui::RawInput {
+                    events: [true, false]
+                        .map(|pressed| egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+                false
+            ));
             let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
             for event in [
                 egui::Event::Key {
@@ -1491,13 +1499,21 @@ mod tests {
                     modifiers,
                 },
             ] {
-                assert!(draw(egui::RawInput {
-                    modifiers,
-                    events: vec![egui::Event::PointerMoved(pos), event],
-                    ..Default::default()
-                }));
-                draw(egui::RawInput::default());
+                assert!(draw(
+                    egui::RawInput {
+                        modifiers,
+                        events: vec![egui::Event::PointerMoved(pos), event],
+                        ..Default::default()
+                    },
+                    false
+                ));
+                draw(egui::RawInput::default(), false);
                 assert_eq!(ctx.zoom_factor(), 1.0);
+            }
+            let canvas = ctx.memory(|memory| memory.focused()).unwrap();
+            for compact in [true, false] {
+                assert!(draw(egui::RawInput::default(), compact));
+                assert!(ctx.memory(|memory| memory.has_focus(canvas)));
             }
         }
     }
