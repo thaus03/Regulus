@@ -136,7 +136,9 @@ impl Terminal {
                 {
                     continue;
                 }
-                if plain_text_character(cell.c) {
+                if cell.c == '\t' {
+                    text.push(' ');
+                } else if plain_text_character(cell.c) {
                     text.push(cell.c);
                 }
                 text.extend(
@@ -1010,6 +1012,15 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn export_expands_terminal_tab_stops_to_spaces() {
+        let mut terminal = Terminal::default();
+        terminal.advance(b"\x1b[6G\x1bH\rA\tB\tC", TerminalColors::Dark);
+        for scope in [ExportScope::Screen, ExportScope::History] {
+            assert_eq!(terminal.export_text(scope).as_deref(), Some("A    B  C"));
+        }
+    }
 
     #[test]
     fn exports_only_text_from_the_requested_terminal_range() {
