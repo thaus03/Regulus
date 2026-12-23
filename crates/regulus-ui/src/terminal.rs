@@ -15,6 +15,7 @@ use regulus_ssh::Size;
 use crate::preferences::{Preferences, RightClick, TerminalColors};
 
 const PADDING: f32 = 16.0;
+const SCROLLBAR_WIDTH: f32 = 12.0;
 
 struct GridSize(Size);
 
@@ -51,6 +52,7 @@ pub struct Terminal {
     received_output: bool,
     zoom_size: Option<f32>,
     last_cell_click: Option<(egui::Id, Point, f64)>,
+    scrollbar_grab: Option<f32>,
     term: Term<Listener>,
     parser: Processor,
     replies: mpsc::Receiver<Event>,
@@ -82,6 +84,7 @@ impl Default for Terminal {
             received_output: false,
             zoom_size: None,
             last_cell_click: None,
+            scrollbar_grab: None,
             replies,
             term: Term::new(Default::default(), &GridSize(size), Listener(sender)),
             parser: Processor::new(),
@@ -258,8 +261,20 @@ impl Terminal {
         preferences: Preferences,
         zoom: ZoomInput,
     ) -> Vec<TerminalInput> {
-        let (outer, response) =
-            ui.allocate_exact_size(ui.available_size(), egui::Sense::click_and_drag());
+        let (id, outer) = ui.allocate_space(ui.available_size());
+        let track = Rect::from_min_max(
+            outer.right_top() + Vec2::new(-SCROLLBAR_WIDTH - 2.0, 4.0),
+            outer.right_bottom() + Vec2::new(-2.0, -4.0),
+        );
+        let show_scrollbar = self.term.grid().history_size() > 0
+            && !self.term.mode().contains(TermMode::ALT_SCREEN)
+            && outer.width() > 2.0 * PADDING
+            && track.height() > 0.0;
+        let mut surface = outer;
+        if show_scrollbar {
+            surface.max.x = track.min.x;
+        }
+        let response = ui.interact(surface, id, egui::Sense::click_and_drag());
         self.focus_id = Some(response.id);
         if focus || response.clicked() || response.drag_started() {
             response.request_focus();
@@ -317,7 +332,10 @@ impl Terminal {
         let font = self.font(preferences);
         let cell =
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        let rect = outer.shrink(PADDING);
+        let mut rect = outer.shrink(PADDING);
+        if show_scrollbar {
+            rect.max.x = rect.max.x.min(track.min.x - 4.0);
+        }
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
@@ -329,7 +347,9 @@ impl Terminal {
             height: u32::from(rows) * (cell.y * scale).round() as u32,
         };
         self.restore_size(size);
-        if response.hovered() {
+        let scrollbar = show_scrollbar
+            .then(|| ui.interact(track, id.with("scrollback"), egui::Sense::click_and_drag()));
+        if response.hovered() || scrollbar.as_ref().is_some_and(egui::Response::hovered) {
             let scroll = ui.input_mut(|input| {
                 let scroll = input.smooth_scroll_delta.y;
                 if scroll.abs() >= 1.0 {
@@ -342,6 +362,11 @@ impl Terminal {
                     (scroll / cell.y).round().abs().max(1.0) as i32 * scroll.signum() as i32,
                 ));
             }
+        }
+        if let Some(scrollbar) = &scrollbar {
+            self.scrollbar_input(scrollbar);
+        } else {
+            self.scrollbar_grab = None;
         }
         let mut word_selection = false;
         let previous_click = if ui.input(|input| input.pointer.any_released()) {
@@ -545,7 +570,84 @@ impl Terminal {
         );
         ui.painter().rect_filled(outer, 10.0, bg);
         self.paint(ui, rect, cell, &font, preferences, bg);
+        if let Some(scrollbar) = scrollbar
+            && self.term.grid().history_size() > 0
+        {
+            let thumb = self.scrollbar_thumb(track);
+            let fg = terminal_color(
+                Color::Named(NamedColor::Foreground),
+                self.term.colors(),
+                preferences.terminal_colors,
+            );
+            let painter = ui.painter().with_clip_rect(track);
+            painter.rect_filled(
+                track.shrink2(Vec2::new(3.0, 0.0)),
+                3.0,
+                bg.lerp_to_gamma(fg, 0.13),
+            );
+            painter.rect_filled(
+                thumb.shrink2(Vec2::new(3.0, 0.0)),
+                3.0,
+                bg.lerp_to_gamma(
+                    fg,
+                    if scrollbar.hovered() || scrollbar.dragged() {
+                        0.75
+                    } else {
+                        0.53
+                    },
+                ),
+            );
+        }
         output
+    }
+
+    fn scrollbar_thumb(&self, track: Rect) -> Rect {
+        let grid = self.term.grid();
+        let history = grid.history_size();
+        let height = (track.height() * grid.screen_lines() as f32 / grid.total_lines() as f32)
+            .max(18.0)
+            .min(track.height());
+        let fraction = 1.0 - grid.display_offset() as f32 / history.max(1) as f32;
+        let top = track.top() + (track.height() - height) * fraction;
+        Rect::from_min_size(
+            Pos2::new(track.left(), top),
+            Vec2::new(track.width(), height),
+        )
+    }
+
+    fn scrollbar_input(&mut self, response: &egui::Response) {
+        let track = response.rect;
+        let thumb = self.scrollbar_thumb(track);
+        let primary = egui::PointerButton::Primary;
+        if let Some(pos) = response.interact_pointer_pos() {
+            if response.drag_started_by(primary) {
+                let origin = response
+                    .ctx
+                    .input(|input| input.pointer.press_origin())
+                    .unwrap_or(pos);
+                self.scrollbar_grab = thumb.contains(origin).then_some(origin.y - thumb.top());
+            }
+            if let Some(grab) = self.scrollbar_grab
+                && (response.dragged_by(primary) || response.drag_stopped_by(primary))
+                && track.height() > thumb.height()
+            {
+                let fraction = ((pos.y - grab - track.top()) / (track.height() - thumb.height()))
+                    .clamp(0.0, 1.0);
+                let grid = self.term.grid();
+                let target = ((1.0 - fraction) * grid.history_size() as f32).round() as i32;
+                self.term
+                    .scroll_display(Scroll::Delta(target - grid.display_offset() as i32));
+            } else if response.clicked_by(primary) {
+                if pos.y < thumb.top() {
+                    self.term.scroll_display(Scroll::PageUp);
+                } else if pos.y > thumb.bottom() {
+                    self.term.scroll_display(Scroll::PageDown);
+                }
+            }
+        }
+        if !response.dragged_by(primary) {
+            self.scrollbar_grab = None;
+        }
     }
 
     fn paint(
@@ -1038,6 +1140,83 @@ mod tests {
             );
             assert_eq!(draw(1.0, click()).0, None);
         }
+    }
+
+    #[test]
+    fn scrollbar_pages_and_drags_one_terminal_without_moving_its_neighbor() {
+        let ctx = egui::Context::default();
+        let mut terminals = [Terminal::default(), Terminal::default()];
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        for terminal in &mut terminals {
+            terminal.advance(
+                b"history\r\n".repeat(150).as_slice(),
+                preferences.terminal_colors,
+            );
+        }
+        let mut draw = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.columns(2, |columns| {
+                            for (terminal, ui) in terminals.iter_mut().zip(columns) {
+                                terminal.show_input(ui, false, true, preferences);
+                            }
+                        });
+                    });
+                },
+            );
+            let offsets = terminals
+                .each_ref()
+                .map(|terminal| terminal.term.grid().display_offset());
+            (
+                offsets,
+                terminals[0].size.rows as usize,
+                terminals[0].term.grid().history_size(),
+            )
+        };
+        let event = |y, pressed| egui::Event::PointerButton {
+            pos: Pos2::new(284.0, y),
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (offsets, page, history) = draw(vec![]);
+        assert_eq!(offsets, [0, 0]);
+        assert_eq!(
+            draw(vec![event(100.0, true), event(100.0, false)]).0,
+            [page, 0]
+        );
+        draw(vec![event(315.0, true)]);
+        assert_eq!(
+            draw(vec![egui::Event::PointerMoved(Pos2::new(284.0, 12.0))]).0,
+            [history, 0]
+        );
+        assert_eq!(draw(vec![event(12.0, false)]).0, [history, 0]);
+        assert!(terminals[0].term.selection.is_none());
+    }
+
+    #[test]
+    fn scrollback_stays_on_the_same_lines_when_output_arrives_and_survives_alt_screen() {
+        let mut terminal = Terminal::default();
+        let scheme = TerminalColors::Dark;
+        terminal.advance(b"history\r\n".repeat(100).as_slice(), scheme);
+        assert_eq!(terminal.term.grid().display_offset(), 0);
+        terminal.term.scroll_display(Scroll::Delta(10));
+        terminal.advance(b"next line\r\n", scheme);
+        assert_eq!(terminal.term.grid().display_offset(), 11);
+        terminal.advance(b"\x1b[?1049h", scheme);
+        assert!(terminal.term.mode().contains(TermMode::ALT_SCREEN));
+        assert_eq!(terminal.term.grid().history_size(), 0);
+        terminal.advance(b"\x1b[?1049l", scheme);
+        assert_eq!(terminal.term.grid().display_offset(), 11);
     }
 
     #[test]
