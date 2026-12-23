@@ -418,6 +418,32 @@ impl FilePanel {
         status
     }
 
+    pub fn poll_batch(
+        &mut self,
+        ctx: &egui::Context,
+        client: Option<&Client>,
+        confirm_overwrite: bool,
+    ) {
+        self.apply_batch_overwrite_policy(confirm_overwrite);
+        self.poll(ctx, client);
+    }
+
+    fn apply_batch_overwrite_policy(&mut self, confirm_overwrite: bool) {
+        if self.confirm_overwrite == confirm_overwrite {
+            return;
+        }
+        self.confirm_overwrite = confirm_overwrite;
+        if !confirm_overwrite {
+            for transfer in self.queue.iter_mut().flat_map(Transfer::items_mut) {
+                if let TransferState::ConfirmOverwrite { destination, .. } = &transfer.state {
+                    transfer.state = TransferState::Finished(
+                        Error::DestinationExists(destination.clone()).to_string(),
+                    );
+                }
+            }
+        }
+    }
+
     pub fn cancel_batch(&mut self) {
         self.queue
             .iter_mut()
@@ -1986,6 +2012,28 @@ mod tests {
                 if remote == "/remote/file.txt"
         ));
         assert!(!panel.has_dialog());
+    }
+
+    #[test]
+    fn batch_refuses_existing_destination_when_overwrite_is_disabled() {
+        let mut batch = FilePanel::with_pending_overwrite();
+        let ctx = egui::Context::default();
+        batch.poll_batch(&ctx, None, true);
+        assert_eq!(
+            batch.batch_progress().conflict.as_deref(),
+            Some("/old-server/sample")
+        );
+
+        batch.poll_batch(&ctx, None, false);
+        batch.confirm_batch_overwrite(true);
+        let status = batch.batch_progress();
+        assert!(!batch.confirm_overwrite);
+        assert_eq!(status.finished, 1);
+        assert!(status.conflict.is_none());
+        assert_eq!(
+            status.error.as_deref(),
+            Some("old upload: O destino já existe: /old-server/sample")
+        );
     }
 
     #[test]

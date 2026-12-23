@@ -724,7 +724,7 @@ impl SshTabs {
                     .iter_mut()
                     .find(|host| host.id == id)
                 {
-                    host.poll(ctx, None);
+                    host.disconnect();
                 }
                 if let Some(mode) = &mut self.multi_exec {
                     mode.set_receiving(id, false);
@@ -833,6 +833,7 @@ impl SshTabs {
                         .as_ref()
                         .filter(|_| tab.connected())
                         .map(|c| &c.files),
+                    preferences.confirm_overwrite,
                 );
             } else {
                 host.invalidate();

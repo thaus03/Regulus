@@ -56,12 +56,20 @@ impl Host {
         }
     }
 
-    pub fn poll(&mut self, ctx: &egui::Context, client: Option<&Client>) {
-        if self.connected && client.is_none() {
+    pub fn disconnect(&mut self) {
+        if self.connected {
             self.queue.disconnected();
+            self.connected = false;
         }
-        self.connected = client.is_some();
-        self.queue.poll(ctx, client);
+    }
+
+    pub fn poll(&mut self, ctx: &egui::Context, client: Option<&Client>, confirm_overwrite: bool) {
+        if client.is_some() {
+            self.connected = true;
+        } else {
+            self.disconnect();
+        }
+        self.queue.poll_batch(ctx, client, confirm_overwrite);
     }
 
     pub fn invalidate(&mut self) {
