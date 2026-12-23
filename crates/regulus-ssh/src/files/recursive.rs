@@ -69,7 +69,7 @@ fn local_link(metadata: &std::fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
-async fn upload_source(path: &Path) -> Result<(File, std::fs::Metadata)> {
+async fn upload_source(path: &Path) -> Result<(File, std::fs::Metadata, u32)> {
     let mut options = File::options();
     options.read(true);
     #[cfg(unix)]
@@ -81,7 +81,14 @@ async fn upload_source(path: &Path) -> Result<(File, std::fs::Metadata)> {
     if !metadata.is_file() || local_link(&metadata) {
         return Err(Error::InvalidPath);
     }
-    Ok((file, metadata))
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        (metadata.permissions().mode() & 0o777) | 0o600
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    Ok((file, metadata, mode))
 }
 
 async fn parents(sftp: &SftpSession, local: &Path, remote: &str) -> Result<()> {
@@ -213,15 +220,20 @@ pub(super) async fn transfer(
         return Err(Error::DestinationExists(name()));
     }
 
-    let (mut input, total, stamp): (Box<dyn Input>, _, _) = if upload {
+    let (mut input, total, stamp, mode): (Box<dyn Input>, _, _, _) = if upload {
         let meta = local_metadata(local)
             .await?
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))?;
         if local_link(&meta) || !meta.is_file() {
             return Err(Error::InvalidPath);
         }
-        let (file, metadata) = upload_source(local).await?;
-        (Box::new(file), Some(metadata.len()), local_stamp(&metadata))
+        let (file, metadata, mode) = upload_source(local).await?;
+        (
+            Box::new(file),
+            Some(metadata.len()),
+            local_stamp(&metadata),
+            mode,
+        )
     } else {
         if !remote_destination(sftp, remote)
             .await?
@@ -238,6 +250,7 @@ pub(super) async fn transfer(
             Box::new(file),
             meta.size.filter(|&size| size != 0),
             remote_stamp(&meta),
+            0,
         )
     };
 
@@ -291,9 +304,13 @@ pub(super) async fn transfer(
             }
             let path = format!("{dir}/.regulus-{}", regulus_core::Uuid::new_v4());
             let file = sftp
-                .open_with_flags(
+                .open_with_flags_and_attributes(
                     &path,
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+                    FileAttributes {
+                        permissions: Some(mode),
+                        ..Default::default()
+                    },
                 )
                 .await?;
             (Box::new(file), Partial::Remote(path))

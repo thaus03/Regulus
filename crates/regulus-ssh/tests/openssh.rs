@@ -603,9 +603,9 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
     let (_server, endpoint) = sftp_fixture(root, &username(), None, " -u 027 -P setstat,fsetstat");
-    let port = endpoint.settings.connection.port;
     let client = SshClient::new().unwrap();
-    let connect = || {
+    let connect = |endpoint: &Endpoint| {
+        let port = endpoint.settings.connection.port;
         let mut connection = client.connect(
             endpoint.settings.clone(),
             None,
@@ -632,12 +632,17 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
     };
     let request =
         |connection: &Connection, command| file_result(connection.files.request(command).unwrap());
-    let mut connection = connect();
+    let mut connection = connect(&endpoint);
     let source = root.join("source");
     let remote = root.join("remote");
     let local = root.join("local");
     fs::create_dir_all(source.join("nested/empty")).unwrap();
     fs::write(source.join("nested/file"), b"contents").unwrap();
+    fs::set_permissions(
+        source.join("nested/file"),
+        fs::Permissions::from_mode(0o644),
+    )
+    .unwrap();
     fs::write(source.join("collision"), b"file").unwrap();
     fs::write(source.join("denied"), b"secret").unwrap();
     fs::set_permissions(source.join("denied"), fs::Permissions::from_mode(0o000)).unwrap();
@@ -823,7 +828,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
                 .expect("remote partial");
             let metadata = fs::metadata(&partial).unwrap();
             assert!(metadata.len() >= checkpoint);
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
             // Drop any unacknowledged tail to exercise the exact-offset resume path.
             fs::OpenOptions::new()
                 .write(true)
@@ -832,14 +837,14 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
                 .set_len(checkpoint)
                 .unwrap();
         }
-        connection = connect();
+        connection = connect(&endpoint);
         request(&connection, command).unwrap();
         assert_eq!(resume.status(), Some(expected));
         assert_eq!(fs::read(&target).unwrap(), fs::read(&large).unwrap());
         if read_only {
             assert_eq!(
                 fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-                0o640
+                0o600
             );
         }
         fs::remove_file(target).unwrap();
@@ -860,6 +865,33 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
     active.cancel();
     assert!(matches!(file_result(active), Err(FileError::Cancelled)));
     assert!(!target.exists());
+
+    let private_server_dir = tempfile::tempdir().unwrap();
+    let (_private_server, private_endpoint) = sftp_fixture(
+        private_server_dir.path(),
+        &username(),
+        None,
+        " -u 022 -P setstat,fsetstat",
+    );
+    let private_source = source.join("private");
+    let private_target = remote.join("private");
+    fs::write(&private_source, b"private").unwrap();
+    fs::set_permissions(&private_source, fs::Permissions::from_mode(0o600)).unwrap();
+    request(
+        &connect(&private_endpoint),
+        FileCommand::SftpTransfer {
+            local: private_source,
+            remote: private_target.display().to_string(),
+            upload: true,
+            overwrite: false,
+            resume: Resume::default(),
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        fs::metadata(private_target).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
 }
 
 #[test]
