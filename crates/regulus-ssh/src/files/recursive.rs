@@ -385,6 +385,7 @@ pub(super) async fn transfer(
         if matches!(latest, Observed::File(_)) && (!overwrite || observed != latest) {
             return Err(Error::DestinationExists(name()));
         }
+        cancelled(cancel)?;
         match partial {
             Partial::Remote(path) if overwrite && latest != Observed::Missing => {
                 replace_remote(sftp, &path, remote).await?
@@ -598,6 +599,10 @@ pub(super) async fn folder(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+    use russh_sftp::{
+        protocol::{Attrs, Handle, SftpHandle, SftpString, Status},
+        server::{self, Handler},
+    };
 
     #[tokio::test]
     async fn upload_open_rejects_a_replacement_symlink() {
@@ -610,5 +615,123 @@ mod tests {
         std::fs::remove_file(&source).unwrap();
         std::os::unix::fs::symlink(&target, &source).unwrap();
         assert!(upload_source(&source).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn cancellation_during_final_destination_check_discards_the_upload() {
+        struct CancellingServer {
+            cancel: Option<oneshot::Sender<()>>,
+            partial: Option<SftpString>,
+            closed: bool,
+            removed: Option<oneshot::Sender<()>>,
+        }
+
+        impl Handler for CancellingServer {
+            type Error = StatusCode;
+
+            fn unimplemented(&self) -> StatusCode {
+                StatusCode::OpUnsupported
+            }
+
+            async fn lstat(
+                &mut self,
+                id: u32,
+                path: SftpString,
+            ) -> std::result::Result<Attrs, StatusCode> {
+                if path == "target" {
+                    if self.closed {
+                        self.cancel.take().unwrap().send(()).unwrap();
+                    }
+                    return Err(StatusCode::NoSuchFile);
+                }
+                let permissions = if path == "." {
+                    0o040700
+                } else {
+                    assert_eq!(self.partial.as_ref(), Some(&path));
+                    0o100600
+                };
+                Ok(Attrs {
+                    id,
+                    attrs: FileAttributes {
+                        permissions: Some(permissions),
+                        ..Default::default()
+                    },
+                })
+            }
+
+            async fn open(
+                &mut self,
+                id: u32,
+                path: SftpString,
+                _: OpenFlags,
+                _: FileAttributes,
+            ) -> std::result::Result<Handle, StatusCode> {
+                self.partial = Some(path);
+                Ok(Handle {
+                    id,
+                    handle: SftpHandle::default(),
+                })
+            }
+
+            async fn close(
+                &mut self,
+                id: u32,
+                _: SftpHandle,
+            ) -> std::result::Result<Status, StatusCode> {
+                self.closed = true;
+                Ok(ok_status(id))
+            }
+
+            async fn remove(
+                &mut self,
+                id: u32,
+                path: SftpString,
+            ) -> std::result::Result<Status, StatusCode> {
+                assert_eq!(self.partial.take(), Some(path));
+                self.removed.take().unwrap().send(()).unwrap();
+                Ok(ok_status(id))
+            }
+        }
+
+        fn ok_status(id: u32) -> Status {
+            Status {
+                id,
+                status_code: StatusCode::Ok,
+                error_message: String::new(),
+                language_tag: String::new(),
+            }
+        }
+
+        let source = tempfile::NamedTempFile::new().unwrap();
+        let (cancel, mut cancelled) = oneshot::channel();
+        let (removed, removal) = oneshot::channel();
+        let (stream, peer) = tokio::io::duplex(1024);
+        tokio::spawn(server::run(
+            peer,
+            CancellingServer {
+                cancel: Some(cancel),
+                partial: None,
+                closed: false,
+                removed: Some(removed),
+            },
+        ));
+        let sftp = SftpSession::new(stream).await.unwrap();
+        let resume = Resume::default();
+        let (progress, _) = watch::channel(Progress::default());
+        assert!(matches!(
+            transfer(
+                &sftp,
+                (source.path(), "target"),
+                true,
+                false,
+                &resume,
+                &progress,
+                &mut cancelled
+            )
+            .await,
+            Err(Error::Cancelled)
+        ));
+        removal.await.unwrap();
+        assert!(resume.0.lock().unwrap().partial.is_none());
     }
 }
