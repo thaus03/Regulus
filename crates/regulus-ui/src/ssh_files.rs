@@ -85,6 +85,7 @@ enum Dialog {
         protocol: Protocol,
     },
     Download {
+        folder: bool,
         remote: String,
         local: String,
         #[cfg(feature = "scp")]
@@ -690,6 +691,7 @@ impl FilePanel {
             }
             if icon_button(ui, icons::DOWNLOAD_SIMPLE, "Baixar arquivo", true) {
                 self.dialog = Some(Dialog::Download {
+                    folder: false,
                     remote,
                     local: String::new(),
                     #[cfg(feature = "scp")]
@@ -723,11 +725,8 @@ impl FilePanel {
                                     .clicked()
                             {
                                 self.dialog = Some(Dialog::Download {
-                                    remote: if is_dir {
-                                        format!("{path}/")
-                                    } else {
-                                        path.clone()
-                                    },
+                                    folder: is_dir,
+                                    remote: path.clone(),
                                     local: String::new(),
                                     #[cfg(feature = "scp")]
                                     protocol: Protocol::Sftp,
@@ -983,12 +982,13 @@ impl FilePanel {
                     (command, "Adicionar à fila")
                 }
                 Dialog::Download {
+                    folder,
                     remote,
                     local,
                     #[cfg(feature = "scp")]
                     protocol,
                 } => {
-                    let folder = remote.ends_with('/');
+                    let folder = *folder;
                     ui.heading(if folder { "Baixar pasta" } else { "Baixar arquivo" });
                     if folder {
                         ui.label(remote.trim_end_matches('/'));
@@ -1002,11 +1002,11 @@ impl FilePanel {
                     }
                     #[cfg(not(feature = "scp"))]
                     let protocol = &Protocol::Sftp;
-                    let command = (!local.is_empty() && remote_name(remote.trim_end_matches('/'))).then(|| {
+                    let command = (!local.is_empty() && remote_name(remote)).then(|| {
                         if folder {
                             return Command::SftpFolder {
                                 local: PathBuf::from(&*local),
-                                remote: remote.trim_end_matches('/').into(),
+                                remote: remote.clone(),
                                 upload: false,
                             };
                         }
@@ -1540,6 +1540,29 @@ mod tests {
             || {},
         );
         (client, connection)
+    }
+
+    #[test]
+    fn download_file_shows_an_editable_remote_path_with_a_directory_prefix() {
+        let (_client, connection) = test_connection();
+        let mut panel = FilePanel {
+            dialog: Some(Dialog::Download {
+                folder: false,
+                remote: "/remote/".into(),
+                local: String::new(),
+                #[cfg(feature = "scp")]
+                protocol: Protocol::Sftp,
+            }),
+            ..Default::default()
+        };
+        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                panel.show_dialog(ui, egui::Id::new("download"), &connection.files);
+            });
+        });
+        assert!(output.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Arquivo remoto"
+        )));
     }
 
     #[test]
