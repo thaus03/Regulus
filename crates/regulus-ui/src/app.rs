@@ -215,9 +215,15 @@ impl RegulusApp {
                     } else {
                         egui::Layout::right_to_left(egui::Align::Center)
                     };
-                    ui.allocate_ui_with_layout(
+                    let rect = egui::Rect::from_min_size(
+                        ui.available_rect_before_wrap().min,
                         egui::vec2(ui.available_width(), 32.0),
-                        layout,
+                    );
+                    ui.scope_builder(
+                        egui::UiBuilder::new()
+                            .id("sidebar-toggle")
+                            .max_rect(rect)
+                            .layout(layout),
                         |ui| {
                             let toggle = ui.add(
                                 egui::Button::new(icons::SIDEBAR_SIMPLE)
@@ -2830,6 +2836,44 @@ mod tests {
         assert!(shows_connect(ProtocolFilter::default(), "Windows"));
         assert!(!shows_connect(ProtocolFilter::Rdp, "Windows"));
         assert!(!shows_connect(ProtocolFilter::default(), "RDP"));
+    }
+
+    #[test]
+    fn sidebar_toggle_keeps_keyboard_focus_between_layouts() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp::default();
+        let draw = |app: &mut RegulusApp, events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 650.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_sessions(ctx),
+            );
+        };
+        draw(&mut app, vec![]);
+        let toggle = egui::Id::new(egui::Id::new("sidebar-toggle").value().wrapping_add(1));
+        ctx.memory_mut(|memory| memory.request_focus(toggle));
+        for (key, collapsed) in [(egui::Key::Enter, true), (egui::Key::Space, false)] {
+            draw(
+                &mut app,
+                vec![egui::Event::Key {
+                    key,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+            );
+            draw(&mut app, vec![]);
+            assert!(ctx.memory(|memory| memory.has_focus(toggle)));
+            assert_eq!(app.preferences.sidebar_collapsed, collapsed);
+        }
     }
 
     #[test]
