@@ -327,6 +327,11 @@ impl RegulusApp {
 
     fn toggle_sidebar(&mut self, ctx: &egui::Context) {
         self.preferences.sidebar_collapsed = !self.preferences.sidebar_collapsed;
+        self.autosave_preferences();
+        ctx.request_repaint();
+    }
+
+    fn autosave_preferences(&mut self) {
         if !self.preferences_load_failed
             && let Some(path) = &self.theme_path
             && let Err(error) = self
@@ -335,7 +340,6 @@ impl RegulusApp {
         {
             self.error = Some(format!("Não foi possível salvar as preferências: {error}"));
         }
-        ctx.request_repaint();
     }
 
     fn hosts(&mut self, ui: &mut egui::Ui) {
@@ -1550,13 +1554,8 @@ impl RegulusApp {
             ui.ctx().request_repaint();
         }
         if showing_ssh {
-            if previous_width != self.preferences.sftp_panel_width
-                && let Some(path) = &self.theme_path
-                && let Err(error) = self
-                    .preferences
-                    .save(&path.with_file_name("preferences.toml"))
-            {
-                self.error = Some(format!("Não foi possível salvar as preferências: {error}"));
+            if previous_width != self.preferences.sftp_panel_width {
+                self.autosave_preferences();
             }
             return;
         }
@@ -2887,6 +2886,18 @@ mod tests {
         app.toggle_sidebar(&ctx);
         assert!(app.preferences.sidebar_collapsed);
         assert_eq!(std::fs::read_to_string(path).unwrap(), invalid);
+    }
+
+    #[test]
+    fn preferences_autosave_preserves_unreadable_file_after_sftp_resize() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let invalid = "sftp_panel_width = ???";
+        std::fs::write(&path, invalid).unwrap();
+        let mut app = RegulusApp::load(dir.path(), false, &egui::Context::default());
+        app.preferences.sftp_panel_width += 50.0;
+        app.autosave_preferences();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
 
     #[test]
