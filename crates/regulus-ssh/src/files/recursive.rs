@@ -327,6 +327,7 @@ pub(super) async fn transfer(
         state.destination = Some(observed);
     }
     let result = async {
+        const UPLOAD_CHECKPOINT_BYTES: u64 = 8 * 1024 * 1024;
         if offset > 0 {
             input.seek(io::SeekFrom::Start(offset)).await?;
             output.seek(io::SeekFrom::Start(offset)).await?;
@@ -337,6 +338,7 @@ pub(super) async fn transfer(
         });
         let mut buffer = vec![0; 256 * 1024];
         let mut input = input.take(total.map_or(u64::MAX, |n| n - offset));
+        let mut checkpoint = offset;
         loop {
             cancelled(cancel)?;
             let size = tokio::select! {
@@ -347,20 +349,28 @@ pub(super) async fn transfer(
             if size == 0 {
                 break;
             }
-            tokio::time::timeout(TIMEOUT, async {
-                output.write_all(&buffer[..size]).await?;
-                output.flush().await
-            })
-            .await??;
+            tokio::time::timeout(TIMEOUT, output.write_all(&buffer[..size])).await??;
             offset += size as u64;
-            resume.0.lock().unwrap().offset = offset;
+            if !upload || offset - checkpoint >= UPLOAD_CHECKPOINT_BYTES {
+                tokio::time::timeout(TIMEOUT, output.flush()).await??;
+                checkpoint = offset;
+                resume.0.lock().unwrap().offset = checkpoint;
+            }
             progress.send_replace(Progress {
-                bytes: offset,
+                bytes: checkpoint,
                 total,
             });
         }
         if total.is_some_and(|n| n != offset) {
             return Err(io::Error::from(io::ErrorKind::UnexpectedEof).into());
+        }
+        if checkpoint != offset || offset == 0 {
+            tokio::time::timeout(TIMEOUT, output.flush()).await??;
+            resume.0.lock().unwrap().offset = offset;
+            progress.send_replace(Progress {
+                bytes: offset,
+                total,
+            });
         }
         output.shutdown().await?;
         Ok(())

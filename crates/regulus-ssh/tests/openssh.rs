@@ -712,7 +712,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
     assert!(!local.join("remote-link").exists());
 
     let large = root.join("large");
-    let size = 8 * 1024 * 1024;
+    let size = 16 * 1024 * 1024;
     fs::File::create(&large).unwrap().set_len(size).unwrap();
     for (upload, change, expected) in [
         (false, false, "Retomado"),
