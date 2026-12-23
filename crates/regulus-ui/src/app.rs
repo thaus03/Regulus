@@ -2895,7 +2895,7 @@ mod tests {
         let invalid = "sftp_panel_width = ???";
         std::fs::write(&path, invalid).unwrap();
         let mut app = RegulusApp::load(dir.path(), false, &egui::Context::default());
-        app.preferences.sftp_panel_width += 50.0;
+        app.preferences.sftp_panel_width = Some(350);
         app.autosave_preferences();
         assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
