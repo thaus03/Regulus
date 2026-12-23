@@ -18,6 +18,7 @@ mod secret_input;
 mod sessions;
 mod ssh_files;
 mod ssh_monitor;
+mod ssh_multi_transfer;
 mod ssh_tabs;
 mod terminal;
 mod terminal_export;

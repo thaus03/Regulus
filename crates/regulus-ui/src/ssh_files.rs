@@ -75,6 +75,19 @@ enum TransferState {
         destination: String,
     },
     Finished(String),
+    Completed(String, Progress),
+}
+
+#[derive(Default)]
+pub struct BatchProgress {
+    pub finished: usize,
+    pub files: usize,
+    pub bytes: u64,
+    pub total: u64,
+    pub running: bool,
+    pub interrupted: bool,
+    pub conflict: Option<String>,
+    pub error: Option<String>,
 }
 
 enum Dialog {
@@ -159,7 +172,8 @@ impl FilePanel {
             } = &mut transfer.state
             {
                 if matches!(request.result.try_recv(), Ok(Ok(Response::Done))) {
-                    transfer.state = TransferState::Finished("Concluída".into());
+                    let progress = *request.progress.borrow();
+                    transfer.state = TransferState::Completed("Concluída".into(), progress);
                 } else if *cancelling || !command.can_resume() {
                     transfer.state = TransferState::Finished("Conexão encerrada.".into());
                 } else {
@@ -256,7 +270,8 @@ impl FilePanel {
                     .map(|status| format!("{status} · Concluída")),
                 _ => None,
             };
-            transfer.state = TransferState::Finished(match result {
+            let progress = *request.progress.borrow();
+            transfer.state = match result {
                 Ok(Response::Folder(items)) => {
                     refresh |= transfer.refresh;
                     transfer.state = TransferState::Folder(
@@ -276,10 +291,13 @@ impl FilePanel {
                 }
                 Ok(_) => {
                     refresh |= transfer.refresh;
-                    completion.unwrap_or_else(|| "Concluída".into())
+                    TransferState::Completed(
+                        completion.unwrap_or_else(|| "Concluída".into()),
+                        progress,
+                    )
                 }
-                Err(error) => error.to_string(),
-            });
+                Err(error) => TransferState::Finished(error.to_string()),
+            };
         }
         if refresh && self.pending.is_none() {
             self.reload(client);
@@ -344,6 +362,77 @@ impl FilePanel {
             });
         } else {
             self.message = Some("Fila cheia. Limpe as transferências encerradas.".into());
+        }
+    }
+
+    pub fn for_batch(commands: Vec<(String, Command)>) -> Self {
+        Self {
+            open: false,
+            queue: commands
+                .into_iter()
+                .map(|(label, command)| Transfer {
+                    label,
+                    state: TransferState::Queued(command),
+                    refresh: false,
+                })
+                .collect(),
+            ..Self::default()
+        }
+    }
+
+    pub fn batch_progress(&self) -> BatchProgress {
+        let mut status = BatchProgress::default();
+        for transfer in self.queue.iter().flat_map(Transfer::items) {
+            let progress = match &transfer.state {
+                TransferState::Completed(_, progress) => {
+                    status.finished += 1;
+                    *progress
+                }
+                TransferState::Finished(error) => {
+                    status.finished += 1;
+                    status
+                        .error
+                        .get_or_insert_with(|| format!("{}: {error}", transfer.label));
+                    Progress::default()
+                }
+                TransferState::Running { request, .. } => {
+                    status.running = true;
+                    *request.progress.borrow()
+                }
+                TransferState::ConfirmOverwrite { destination, .. } => {
+                    status.conflict = Some(destination.clone());
+                    Progress::default()
+                }
+                TransferState::Interrupted(_) => {
+                    status.interrupted = true;
+                    Progress::default()
+                }
+                _ => Progress::default(),
+            };
+            status.files += 1;
+            status.bytes = status.bytes.saturating_add(progress.bytes);
+            status.total = status
+                .total
+                .saturating_add(progress.total.unwrap_or(progress.bytes));
+        }
+        status
+    }
+
+    pub fn cancel_batch(&mut self) {
+        self.queue
+            .iter_mut()
+            .flat_map(Transfer::items_mut)
+            .for_each(Transfer::cancel);
+    }
+
+    pub fn confirm_batch_overwrite(&mut self, confirm: bool) {
+        if let Some(transfer) = self
+            .queue
+            .iter_mut()
+            .flat_map(Transfer::items_mut)
+            .find(|transfer| matches!(transfer.state, TransferState::ConfirmOverwrite { .. }))
+        {
+            transfer.resolve_overwrite(confirm);
         }
     }
 
@@ -896,7 +985,7 @@ impl Transfer {
                         *cancelling = true;
                     }
                 }
-                TransferState::Finished(text) => {
+                TransferState::Finished(text) | TransferState::Completed(text, _) => {
                     ui.label(text.as_str());
                 }
                 TransferState::ConfirmOverwrite { .. } => {
@@ -1155,8 +1244,12 @@ impl Transfer {
     }
 
     fn ended(&self) -> bool {
-        self.items()
-            .all(|item| matches!(item.state, TransferState::Finished(_)))
+        self.items().all(|item| {
+            matches!(
+                item.state,
+                TransferState::Finished(_) | TransferState::Completed(..)
+            )
+        })
     }
 
     fn cancel(&mut self) {
