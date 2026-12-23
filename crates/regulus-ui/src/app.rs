@@ -178,16 +178,70 @@ impl RegulusApp {
     }
 
     pub(crate) fn show_sessions(&mut self, ctx: &egui::Context) {
-        let width = (ctx.available_rect().width() * 0.30).min(230.0);
+        let collapsed = self.preferences.sidebar_collapsed;
+        let width = if collapsed {
+            58.0
+        } else {
+            (ctx.available_rect().width() * 0.30).min(230.0)
+        };
+        let margin = if collapsed {
+            8
+        } else if width > 120.0 {
+            16
+        } else {
+            4
+        };
         egui::SidePanel::left("navigation")
             .exact_width(width)
             .frame(
                 egui::Frame::side_top_panel(&ctx.style())
-                    .inner_margin(egui::Margin::same(if width > 120.0 { 16 } else { 4 }))
+                    .inner_margin(egui::Margin::same(margin))
                     .fill(ctx.style().visuals.extreme_bg_color),
             )
             .show(ctx, |ui| {
-                let show_profile = width > 140.0 && ui.available_height() >= 330.0;
+                let show_profile = !collapsed && width > 140.0 && ui.available_height() >= 330.0;
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    let label = if collapsed {
+                        "Expandir barra lateral"
+                    } else {
+                        ui.label(egui::RichText::new("NAVEGAÇÃO").size(10.0).strong().weak());
+                        "Recolher barra lateral"
+                    };
+                    let layout = if collapsed {
+                        egui::Layout::centered_and_justified(egui::Direction::LeftToRight)
+                    } else {
+                        egui::Layout::right_to_left(egui::Align::Center)
+                    };
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), 32.0),
+                        layout,
+                        |ui| {
+                            let toggle = ui.add(
+                                egui::Button::new(icons::SIDEBAR_SIMPLE)
+                                    .min_size(egui::vec2(32.0, 32.0)),
+                            );
+                            toggle.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    ui.is_enabled(),
+                                    label,
+                                )
+                            });
+                            if toggle.on_hover_text(label).clicked() {
+                                self.toggle_sidebar(ctx);
+                            }
+                        },
+                    );
+                });
+                let popup = |response: &egui::Response| {
+                    let popup = egui::Popup::menu(response);
+                    if collapsed {
+                        popup.align(egui::RectAlign::RIGHT_START)
+                    } else {
+                        popup
+                    }
+                };
                 let navigation_height =
                     (ui.available_height() - if show_profile { 70.0 } else { 0.0 }).max(0.0);
                 egui::ScrollArea::vertical()
@@ -195,31 +249,45 @@ impl RegulusApp {
                     .max_height(navigation_height)
                     .min_scrolled_height(0.0)
                     .show(ui, |ui| {
-                        ui.add_space(8.0);
-                        ui.label(egui::RichText::new("NAVEGAÇÃO").size(10.0).strong().weak());
                         ui.add_space(4.0);
                         let hosts = self.ssh.active().is_none()
                             && self.rdp.active().is_none()
                             && self.help.is_none();
-                        if design::aligned_item(ui, icons::CIRCLES_FOUR, "Hosts", hosts).clicked() {
+                        if design::sidebar_item(ui, icons::CIRCLES_FOUR, "Hosts", hosts, collapsed)
+                            .clicked()
+                        {
                             self.ssh.hide();
                             self.rdp.hide();
                         }
-                        let vault = design::menu_item(ui, icons::VAULT, "Cofre");
-                        egui::Popup::menu(&vault)
+                        let vault =
+                            design::sidebar_item(ui, icons::VAULT, "Cofre", false, collapsed);
+                        popup(&vault)
                             .layout(egui::Layout::top_down(egui::Align::Min))
                             .show(|ui| self.vault_menu(ui));
-                        if design::menu_item(ui, icons::SHIELD_CHECK, "Known hosts").clicked() {
+                        if design::sidebar_item(
+                            ui,
+                            icons::SHIELD_CHECK,
+                            "Known hosts",
+                            false,
+                            collapsed,
+                        )
+                        .clicked()
+                        {
                             self.help = Some(Help::KnownHosts);
                         }
-                        if design::menu_item(ui, icons::LIST_BULLETS, "Logs").clicked() {
+                        if design::sidebar_item(ui, icons::LIST_BULLETS, "Logs", false, collapsed)
+                            .clicked()
+                        {
                             self.help = Some(Help::Logs);
                         }
-                        if design::menu_item(ui, icons::GEAR, "Configurações").clicked() {
+                        if design::sidebar_item(ui, icons::GEAR, "Configurações", false, collapsed)
+                            .clicked()
+                        {
                             self.settings = Some((self.theme, self.preferences));
                         }
-                        let help = design::menu_item(ui, icons::QUESTION, "Ajuda");
-                        egui::Popup::menu(&help).show(|ui| self.help_menu(ui));
+                        let help =
+                            design::sidebar_item(ui, icons::QUESTION, "Ajuda", false, collapsed);
+                        popup(&help).show(|ui| self.help_menu(ui));
                     });
                 if show_profile {
                     ui.with_layout(egui::Layout::bottom_up(egui::Align::Min), |ui| {
@@ -247,6 +315,18 @@ impl RegulusApp {
                     });
                 }
             });
+    }
+
+    fn toggle_sidebar(&mut self, ctx: &egui::Context) {
+        self.preferences.sidebar_collapsed = !self.preferences.sidebar_collapsed;
+        if let Some(path) = &self.theme_path
+            && let Err(error) = self
+                .preferences
+                .save(&path.with_file_name("preferences.toml"))
+        {
+            self.error = Some(format!("Não foi possível salvar as preferências: {error}"));
+        }
+        ctx.request_repaint();
     }
 
     fn hosts(&mut self, ui: &mut egui::Ui) {
@@ -1150,6 +1230,9 @@ impl RegulusApp {
     }
 
     fn status_bar(&self, ctx: &egui::Context) {
+        if self.preferences.sidebar_collapsed {
+            return;
+        }
         let active = self.ssh.active().is_some() || self.rdp.active().is_some();
         let frame = egui::Frame::side_top_panel(&ctx.style())
             .fill(ctx.style().visuals.extreme_bg_color)
@@ -2741,6 +2824,52 @@ mod tests {
         assert!(shows_connect(ProtocolFilter::default(), "Windows"));
         assert!(!shows_connect(ProtocolFilter::Rdp, "Windows"));
         assert!(!shows_connect(ProtocolFilter::default(), "RDP"));
+    }
+
+    #[test]
+    fn sidebar_toggle_persists_and_hides_navigation_labels_profile_and_footer() {
+        use eframe::App as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            theme_path: Some(dir.path().join("theme")),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        for collapsed in [false, true, false] {
+            if collapsed != app.preferences.sidebar_collapsed {
+                app.toggle_sidebar(&ctx);
+            }
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(900.0, 650.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| app.update(ctx, &mut frame),
+            );
+            for label in [
+                "NAVEGAÇÃO",
+                "Known hosts",
+                "Perfil local",
+                "Nenhuma sessão ativa",
+            ] {
+                let visible = output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text().ends_with(label))
+                });
+                assert_eq!(visible, !collapsed, "{label}");
+            }
+            assert_eq!(
+                Preferences::load(&dir.path().join("preferences.toml"))
+                    .unwrap()
+                    .sidebar_collapsed,
+                collapsed
+            );
+        }
     }
 
     #[test]
