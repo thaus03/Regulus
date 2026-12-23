@@ -270,40 +270,13 @@ impl SessionEditor {
             let width = ui.available_width();
             text_field(ui, "Nome", &mut self.name, width);
             ui.strong("Sessão local");
-            ui.weak("Distribuição instalada");
-            match self.wsl_distros.poll(ui.ctx()) {
-                None => {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.weak("Listando distribuições WSL…");
-                    });
-                }
-                Some(Ok(distros)) if !distros.is_empty() => {
-                    let selected = if self.wsl_distro.is_empty() {
-                        "Selecionar distribuição…"
-                    } else {
-                        self.wsl_distro.as_str()
-                    };
-                    egui::ComboBox::from_id_salt("wsl-distro")
-                        .width(width)
-                        .selected_text(selected)
-                        .show_ui(ui, |ui| {
-                            for distro in distros {
-                                ui.selectable_value(&mut self.wsl_distro, distro.clone(), distro);
-                            }
-                        });
-                }
-                Some(result) => {
-                    ui.weak(
-                        result
-                            .err()
-                            .map_or("Nenhuma distribuição WSL instalada.", String::as_str),
-                    );
-                    if ui.button("Atualizar lista").clicked() {
-                        self.wsl_distros = Default::default();
-                        ui.ctx().request_repaint();
-                    }
-                }
+            let result = self
+                .wsl_distros
+                .poll(ui.ctx())
+                .map(|result| result.map_err(String::as_str));
+            if wsl_distro_picker(ui, &mut self.wsl_distro, result) {
+                self.wsl_distros = Default::default();
+                ui.ctx().request_repaint();
             }
             text_field(ui, "Usuário (opcional)", &mut self.wsl_user, width);
             text_field(
@@ -1005,6 +978,56 @@ impl SessionEditor {
     }
 }
 
+#[cfg(any(windows, test))]
+fn wsl_distro_picker(
+    ui: &mut egui::Ui,
+    distro: &mut String,
+    result: Option<Result<&[String], &str>>,
+) -> bool {
+    let distros = result.and_then(Result::ok).unwrap_or_default();
+    if matches!(result, Some(Ok(_))) && !distros.contains(distro) {
+        distro.clear();
+    }
+    ui.weak("Distribuição instalada");
+    let refresh = ui
+        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let refresh = ui.add_enabled(result.is_some(), egui::Button::new("Atualizar lista"));
+            ui.add_enabled_ui(!distros.is_empty(), |ui| {
+                egui::ComboBox::from_id_salt("wsl-distro")
+                    .width(ui.available_width())
+                    .truncate()
+                    .selected_text(if distro.is_empty() {
+                        "Selecionar distribuição…"
+                    } else {
+                        distro.as_str()
+                    })
+                    .show_ui(ui, |ui| {
+                        for installed in distros {
+                            ui.selectable_value(distro, installed.clone(), installed);
+                        }
+                    });
+            });
+            refresh.clicked()
+        })
+        .inner;
+    match result {
+        None => {
+            ui.horizontal(|ui| {
+                ui.spinner();
+                ui.weak("Listando distribuições WSL…");
+            });
+        }
+        Some(Ok([])) => {
+            ui.weak("Nenhuma distribuição WSL instalada.");
+        }
+        Some(Err(error)) => {
+            ui.weak(error);
+        }
+        Some(Ok(_)) => {}
+    }
+    refresh
+}
+
 fn saved_ssh<'a>(entries: &'a [Entry], result: &mut Vec<&'a Session>) {
     for entry in entries {
         match entry {
@@ -1051,6 +1074,46 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_picker_keeps_refresh_visible_and_preserves_installed_selection() {
+        let ctx = egui::Context::default();
+        let mut selected = "Ubuntu".to_owned();
+        let installed = ["Debian".to_owned(), selected.clone()];
+        for (result, expected) in [
+            (Some(Ok(installed.as_slice())), "Ubuntu"),
+            (None, "Ubuntu"),
+            (Some(Err("WSL indisponível")), "Ubuntu"),
+            (Some(Ok(installed.as_slice())), "Ubuntu"),
+            (Some(Ok(&installed[..1])), ""),
+            (Some(Ok(&[][..])), ""),
+        ] {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    assert!(!wsl_distro_picker(ui, &mut selected, result));
+                });
+            });
+            assert_eq!(selected, expected);
+            let position = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let combo = position(if expected.is_empty() {
+                "Selecionar distribuição…"
+            } else {
+                expected
+            });
+            let refresh = position("Atualizar lista");
+            assert!(refresh.x > combo.x);
+            assert!((refresh.y - combo.y).abs() < 1.0);
+        }
+    }
 
     #[test]
     fn startup_command_is_optional_and_only_saved_for_ssh() {
