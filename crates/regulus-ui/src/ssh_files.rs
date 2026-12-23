@@ -1555,11 +1555,25 @@ mod tests {
             }),
             ..Default::default()
         };
-        let output = egui::Context::default().run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
-                panel.show_dialog(ui, egui::Id::new("download"), &connection.files);
-            });
-        });
+        let ctx = egui::Context::default();
+        let mut frame = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(800.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        panel.show_dialog(ui, egui::Id::new("download"), &connection.files);
+                    });
+                },
+            )
+        };
+        let _ = frame();
+        let output = frame();
         assert!(output.shapes.iter().any(|shape| matches!(
             &shape.shape, egui::Shape::Text(text) if text.galley.text() == "Arquivo remoto"
         )));
