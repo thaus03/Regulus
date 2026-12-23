@@ -22,6 +22,7 @@ enum Auth {
     Password,
     Key,
     Agent,
+    Inherited,
 }
 
 fn auth_method_label(method: Option<Auth>) -> &'static str {
@@ -29,6 +30,7 @@ fn auth_method_label(method: Option<Auth>) -> &'static str {
         Some(Auth::Password) => "Senha",
         Some(Auth::Key) => "Chave SSH",
         Some(Auth::Agent) => "Agente SSH",
+        Some(Auth::Inherited) => "Herdar da pasta",
         None => "Credencial do cofre",
     }
 }
@@ -78,6 +80,7 @@ pub struct SessionEditor {
     show_validation: bool,
     auth: Auth,
     use_named_credential: bool,
+    inherit_credential: bool,
     named_credential_id: Option<Uuid>,
     prompt_for_password: bool,
     password: Zeroizing<String>,
@@ -109,6 +112,7 @@ impl SessionEditor {
             show_validation: false,
             auth: Auth::Password,
             use_named_credential: false,
+            inherit_credential: false,
             named_credential_id: None,
             prompt_for_password: false,
             password: Zeroizing::default(),
@@ -119,6 +123,8 @@ impl SessionEditor {
             editor.original_credential = session.credential_id;
             editor.named_credential_id = session.named_credential_id;
             editor.use_named_credential = editor.named_credential_id.is_some();
+            editor.inherit_credential = session.inherit_credential;
+            editor.use_named_credential |= session.inherit_credential;
             editor.prompt_for_password = session.prompt_for_password;
             editor.name.clone_from(&session.name);
             let connection = session.target.connection();
@@ -203,7 +209,7 @@ impl SessionEditor {
             let user_width = width - spacing * 2.0 - host_width - port_width;
             ui.horizontal(|ui| {
                 text_field(ui, "Host", &mut self.host, host_width);
-                self.show_username(ui, user_width, vault);
+                self.show_username(ui, user_width, entries, vault);
                 text_field(ui, "Porta", &mut self.port, port_width);
             });
             self.show_tabs(ui);
@@ -217,7 +223,7 @@ impl SessionEditor {
             .show(ui, |ui| match self.tab {
                 EditorTab::General => self.show_general(ui, entries, vault),
                 EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
-                EditorTab::Tunnels => self.show_tunnels(ui, vault),
+                EditorTab::Tunnels => self.show_tunnels(ui, entries, vault),
             });
     }
 
@@ -284,11 +290,19 @@ impl SessionEditor {
         }
     }
 
-    fn show_username(&mut self, ui: &mut egui::Ui, width: f32, vault: Option<&Vault>) {
+    fn show_username(
+        &mut self,
+        ui: &mut egui::Ui,
+        width: f32,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+    ) {
         if self.use_named_credential {
             let mut username = self
-                .named_credential_id
-                .and_then(|id| crate::credentials::lookup(vault, id).ok())
+                .credential_id(entries)
+                .and_then(|id| {
+                    crate::credentials::lookup_for(vault, id, self.protocol == Protocol::Rdp).ok()
+                })
                 .map_or("—", |credential| credential.username.as_str());
             ui.vertical(|ui| {
                 ui.weak("Usuário da credencial");
@@ -317,7 +331,7 @@ impl SessionEditor {
                 text_field(ui, "Porta", &mut self.port, narrow);
             });
             ui.horizontal(|ui| {
-                self.show_username(ui, wide, vault);
+                self.show_username(ui, wide, entries, vault);
                 let label = if self.use_named_credential {
                     "Sobrescrever domínio"
                 } else {
@@ -327,8 +341,8 @@ impl SessionEditor {
             });
             if self.use_named_credential {
                 let domain = self
-                    .named_credential_id
-                    .and_then(|id| crate::credentials::lookup(vault, id).ok())
+                    .credential_id(entries)
+                    .and_then(|id| crate::credentials::rdp_credential(vault, id).ok())
                     .and_then(|credential| credential.domain.as_deref())
                     .unwrap_or("nenhum");
                 ui.weak(format!("Em branco usa o domínio da credencial: {domain}."));
@@ -340,20 +354,34 @@ impl SessionEditor {
         let credential = ui
             .horizontal_top(|ui| {
                 ui.vertical(|ui| self.show_auth_method(ui, method_width));
-                self.use_named_credential.then(|| {
-                    ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
-                        .inner
-                })
+                if self.inherit_credential {
+                    ui.vertical(|ui| {
+                        ui.weak("Origem da credencial");
+                        let origin = match self.inherited_origin(entries, vault) {
+                            Ok(origin) | Err(origin) => origin,
+                        };
+                        ui.add_sized(
+                            [ui.available_width(), ui.spacing().interact_size.y],
+                            egui::Label::new(origin).truncate().selectable(false),
+                        );
+                    });
+                    None
+                } else {
+                    self.use_named_credential.then(|| {
+                        ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
+                            .inner
+                    })
+                }
             })
             .inner;
         match credential {
             Some(Ok(Some(uses))) => {
                 ui.horizontal_wrapped(|ui| {
                     ui.weak(format!(
-                        "{}  A senha é lida do cofre ao conectar.",
+                        "{}  O segredo é lido do cofre ao conectar.",
                         icons::VAULT
                     ));
-                    ui.weak(format!("·  Usada por {uses} host(s)"));
+                    ui.weak(format!("·  {uses} vínculo(s)"));
                 });
             }
             Some(Err(message)) => {
@@ -414,9 +442,24 @@ impl SessionEditor {
         let Some(credentials) = vault.and_then(|vault| vault.named_credentials().ok()) else {
             return Err("Abra o cofre para consultar ou escolher uma credencial.");
         };
-        let selected = self.named_credential_id.and_then(|id| credentials.get(&id));
+        let compatible = |credential: &regulus_vault::NamedCredential| {
+            self.protocol == Protocol::Ssh
+                || matches!(
+                    credential.secret,
+                    regulus_vault::CredentialSecret::Password(_)
+                )
+        };
+        let selected = self
+            .named_credential_id
+            .and_then(|id| credentials.get(&id))
+            .filter(|credential| compatible(credential));
         let label = |credential: &regulus_vault::NamedCredential| {
-            format!("{} ({} · senha)", credential.name, credential.username)
+            format!(
+                "{} ({} · {})",
+                credential.name,
+                credential.username,
+                credential.secret.kind()
+            )
         };
         ui.weak("Credencial");
         egui::ComboBox::from_id_salt("named-credential")
@@ -434,10 +477,23 @@ impl SessionEditor {
             ))
             .show_ui(ui, |ui| {
                 for (&id, credential) in credentials {
-                    ui.selectable_value(&mut self.named_credential_id, Some(id), label(credential));
+                    if compatible(credential) {
+                        ui.selectable_value(
+                            &mut self.named_credential_id,
+                            Some(id),
+                            label(credential),
+                        );
+                    }
                 }
             });
-        if credentials.is_empty() {
+        if self
+            .named_credential_id
+            .and_then(|id| credentials.get(&id))
+            .is_some_and(|credential| !compatible(credential))
+        {
+            return Err(crate::credentials::RDP_KEY_ERROR);
+        }
+        if !credentials.values().any(compatible) {
             return Err("Crie uma credencial em Cofre → Credenciais.");
         }
         Ok(self
@@ -465,7 +521,7 @@ impl SessionEditor {
                             "{} (salto de {}) · {}",
                             hop.name,
                             session.name,
-                            crate::credentials::origin(vault, hop.named_credential_id),
+                            crate::credentials::session_origin(vault, hop, entries),
                         ));
                     }
                 }
@@ -474,10 +530,7 @@ impl SessionEditor {
                         session.map_or("Host SSH indisponível", |session| session.name.as_str());
                     ui.label(format!("{}. {name}", index + 1));
                     if let Some(session) = session {
-                        ui.weak(crate::credentials::origin(
-                            vault,
-                            session.named_credential_id,
-                        ));
+                        ui.weak(crate::credentials::session_origin(vault, session, entries));
                     }
                     if ui
                         .add_enabled(index > 0, egui::Button::new("↑"))
@@ -502,11 +555,7 @@ impl SessionEditor {
         ui.weak(format!(
             "Destino: {} · {}",
             self.name,
-            crate::credentials::origin(
-                vault,
-                self.named_credential_id
-                    .filter(|_| self.use_named_credential),
-            )
+            self.credential_origin(entries, vault)
         ));
         if let Some(index) = remove {
             self.jump_hosts.remove(index);
@@ -548,16 +597,12 @@ impl SessionEditor {
         }
     }
 
-    fn show_tunnels(&mut self, ui: &mut egui::Ui, vault: Option<&Vault>) {
+    fn show_tunnels(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
         ui.separator();
         ui.strong("Túneis SSH");
         ui.weak(format!(
             "Os túneis usam a autenticação desta sessão ({})",
-            crate::credentials::origin(
-                vault,
-                self.named_credential_id
-                    .filter(|_| self.use_named_credential)
-            ),
+            self.credential_origin(entries, vault),
         ));
         ui.weak("Escuta em 127.0.0.1. Para -R, o servidor SSH precisa manter GatewayPorts desativado ou em clientspecified.");
         let mut remove = None;
@@ -643,12 +688,15 @@ impl SessionEditor {
     }
 
     fn show_auth_method(&mut self, ui: &mut egui::Ui, width: f32) -> egui::Response {
-        let mut method =
+        let mut method = if self.inherit_credential {
+            Some(Auth::Inherited)
+        } else {
             (!self.use_named_credential).then_some(if self.protocol == Protocol::Ssh {
                 self.auth
             } else {
                 Auth::Password
-            });
+            })
+        };
         let original = method;
         ui.weak("Método");
         let response = egui::ComboBox::from_id_salt("auth-method")
@@ -661,9 +709,10 @@ impl SessionEditor {
                         Some(Auth::Key),
                         Some(Auth::Agent),
                         None,
+                        Some(Auth::Inherited),
                     ]
                 } else {
-                    &[Some(Auth::Password), None]
+                    &[Some(Auth::Password), None, Some(Auth::Inherited)]
                 };
                 for &option in methods {
                     ui.selectable_value(&mut method, option, auth_method_label(option));
@@ -671,14 +720,47 @@ impl SessionEditor {
             })
             .response;
         if method != original {
-            self.use_named_credential = method.is_none();
+            self.inherit_credential = method == Some(Auth::Inherited);
+            self.use_named_credential = method.is_none() || self.inherit_credential;
             if self.protocol == Protocol::Ssh
-                && let Some(auth) = method
+                && let Some(auth) = method.filter(|auth| *auth != Auth::Inherited)
             {
                 self.auth = auth;
             }
         }
         response
+    }
+
+    fn credential_id(&self, entries: &[Entry]) -> Option<Uuid> {
+        if self.inherit_credential {
+            crate::credentials::inherited(entries, self.parent)
+                .ok()
+                .map(|(id, _)| id)
+        } else {
+            self.named_credential_id
+        }
+    }
+
+    fn credential_origin(&self, entries: &[Entry], vault: Option<&Vault>) -> String {
+        if self.inherit_credential {
+            match self.inherited_origin(entries, vault) {
+                Ok(origin) => format!("Herdada de: {origin}"),
+                Err(error) => error,
+            }
+        } else {
+            crate::credentials::origin(
+                vault,
+                self.named_credential_id
+                    .filter(|_| self.use_named_credential),
+            )
+        }
+    }
+
+    fn inherited_origin(&self, entries: &[Entry], vault: Option<&Vault>) -> Result<String, String> {
+        let (id, path) = crate::credentials::inherited(entries, self.parent)?;
+        crate::credentials::lookup_for(vault, id, self.protocol == Protocol::Rdp)
+            .map(|credential| format!("{path} → {}", credential.name))
+            .map_err(|error| format!("{path} — {error}"))
     }
 
     fn accepts_password(&self) -> bool {
@@ -716,7 +798,7 @@ impl SessionEditor {
             .map_err(|_| "Informe um keepalive entre 0 e 65535 segundos.")?;
         let auth = match self.auth {
             _ if self.use_named_credential => SshAuth::Password,
-            Auth::Password => SshAuth::Password,
+            Auth::Password | Auth::Inherited => SshAuth::Password,
             Auth::Agent => SshAuth::Agent,
             Auth::Key => {
                 if self.key_path.trim().is_empty() {
@@ -731,7 +813,7 @@ impl SessionEditor {
     }
 
     pub(super) fn session(&self) -> Result<Session, EditorError> {
-        let named_credential_id = if self.use_named_credential {
+        let named_credential_id = if self.use_named_credential && !self.inherit_credential {
             Some(
                 self.named_credential_id
                     .ok_or_else(|| EditorError::general("Selecione uma credencial."))?,
@@ -784,6 +866,7 @@ impl SessionEditor {
                 None
             },
             named_credential_id,
+            inherit_credential: self.inherit_credential,
             prompt_for_password: self.prompt_for_password
                 && self.accepts_password()
                 && self.password().is_none(),
@@ -979,6 +1062,62 @@ mod tests {
     }
 
     #[test]
+    fn inherited_origin_is_displayed_beside_the_authentication_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut vault = Vault::new(dir.path().join("vault.bin"));
+        vault.create("master").unwrap();
+        let credential = Uuid::new_v4();
+        vault
+            .set_named_credential(
+                credential,
+                regulus_vault::NamedCredential {
+                    name: "prod-root".into(),
+                    username: "root".into(),
+                    domain: None,
+                    secret: regulus_vault::CredentialSecret::Password(Zeroizing::new(
+                        "demo".into(),
+                    )),
+                },
+            )
+            .unwrap();
+        let folder = Uuid::new_v4();
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: folder,
+            name: "Produção".into(),
+            entries: Vec::new(),
+            default_credential_id: Some(credential),
+        })];
+        for protocol in [Protocol::Ssh, Protocol::Rdp] {
+            let mut editor = SessionEditor::new(Some(folder), None);
+            editor.protocol = protocol;
+            editor.inherit_credential = true;
+            editor.use_named_credential = true;
+            let ctx = egui::Context::default();
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    ui.set_width(520.0);
+                    editor.show_general(ui, &entries, Some(&vault));
+                });
+            });
+            let position = |label: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => Some(text.pos),
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {label}"))
+            };
+            let method = position("Método");
+            let origin = position("Origem da credencial");
+            assert!(origin.x > method.x);
+            assert!((origin.y - method.y).abs() < 1.0);
+            position("Produção → prod-root");
+        }
+    }
+
+    #[test]
     fn renaming_legacy_ssh_key_session_keeps_its_vault_reference() {
         let credential_id = Uuid::new_v4();
         let session = Session {
@@ -986,6 +1125,7 @@ mod tests {
             name: "Original".into(),
             credential_id: Some(credential_id),
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {

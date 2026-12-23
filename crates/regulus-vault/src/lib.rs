@@ -19,7 +19,25 @@ pub struct NamedCredential {
     pub name: String,
     pub username: String,
     pub domain: Option<String>,
-    pub password: Zeroizing<String>,
+    pub secret: CredentialSecret,
+}
+
+#[derive(Clone)]
+pub enum CredentialSecret {
+    Password(Zeroizing<String>),
+    SshKey {
+        private_key: Zeroizing<String>,
+        passphrase: Option<Zeroizing<String>>,
+    },
+}
+
+impl CredentialSecret {
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Self::Password(_) => "senha",
+            Self::SshKey { .. } => "chave SSH",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -165,8 +183,18 @@ impl Vault {
         credential: NamedCredential,
     ) -> Result<(), VaultError> {
         let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
+        if matches!(credential.secret, CredentialSecret::SshKey { .. })
+            && credential.domain.is_some()
+        {
+            return Err(VaultError::InvalidFormat);
+        }
+        let version = if matches!(credential.secret, CredentialSecret::SshKey { .. }) {
+            format::V3
+        } else {
+            state.version.max(format::V2)
+        };
         let previous = state.contents.named.insert(id, credential);
-        if let Err(error) = state.save(&self.path, format::V2) {
+        if let Err(error) = state.save(&self.path, version) {
             state.contents.named.remove(&id);
             state
                 .contents
@@ -180,7 +208,7 @@ impl Vault {
     pub fn remove_named_credential(&mut self, id: Uuid) -> Result<(), VaultError> {
         let state = self.unlocked.as_mut().ok_or(VaultError::Locked)?;
         if let Some(credential) = state.contents.named.remove(&id)
-            && let Err(error) = state.save(&self.path, format::V2)
+            && let Err(error) = state.save(&self.path, state.version.max(format::V2))
         {
             state.contents.named.insert(id, credential);
             return Err(error);
@@ -192,7 +220,7 @@ impl Vault {
 impl Unlocked {
     fn save(&mut self, path: &Path, version: u8) -> Result<(), VaultError> {
         let sealed = format::seal(&self.kdf, &self.key, &self.contents, version)?;
-        if self.version == format::V1 && version == format::V2 {
+        if self.version == format::V1 && version != format::V1 {
             backup_v1(path, &fs::read(path)?)?;
         }
         write_atomic(path, &sealed, true)?;
@@ -239,8 +267,46 @@ mod tests {
             name: "Produção".into(),
             username: "root".into(),
             domain: Some("EXAMPLE".into()),
-            password: Zeroizing::new("named secret".into()),
+            secret: CredentialSecret::Password(Zeroizing::new("named secret".into())),
         }
+    }
+
+    #[test]
+    fn shared_key_upgrades_v2_and_keeps_both_credential_kinds() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("vault.bin");
+        let mut vault = Vault::new(path.clone());
+        vault.create("master").unwrap();
+        let password_id = Uuid::new_v4();
+        let key_id = Uuid::new_v4();
+        vault.set_named_credential(password_id, named()).unwrap();
+        assert_eq!(fs::read(&path).unwrap()[8], format::V2);
+        vault
+            .set_named_credential(
+                key_id,
+                NamedCredential {
+                    domain: None,
+                    secret: CredentialSecret::SshKey {
+                        private_key: Zeroizing::new("test-only serialized key".into()),
+                        passphrase: Some(Zeroizing::new("test-only passphrase".into())),
+                    },
+                    ..named()
+                },
+            )
+            .unwrap();
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(bytes[8], format::V3);
+        assert!(!bytes.windows(10).any(|window| window == b"test-only "));
+        vault.set_named_credential(password_id, named()).unwrap();
+        vault.lock();
+        vault.unlock("master").unwrap();
+        let credentials = vault.named_credentials().unwrap();
+        assert!(
+            matches!(&credentials[&password_id].secret, CredentialSecret::Password(value) if value.as_str() == "named secret")
+        );
+        assert!(
+            matches!(&credentials[&key_id].secret, CredentialSecret::SshKey { private_key, passphrase: Some(passphrase) } if private_key.as_str() == "test-only serialized key" && passphrase.as_str() == "test-only passphrase")
+        );
     }
 
     #[test]
@@ -275,7 +341,9 @@ mod tests {
         assert_eq!(vault.get_password(id).unwrap(), Some("private"));
         let credentials = vault.named_credentials().unwrap();
         assert_eq!(credentials[&id].domain.as_deref(), Some("EXAMPLE"));
-        assert_eq!(credentials[&id].password.as_str(), "named secret");
+        assert!(
+            matches!(&credentials[&id].secret, CredentialSecret::Password(value) if value.as_str() == "named secret")
+        );
         vault.remove_password(id).unwrap();
         assert!(vault.named_credentials().unwrap().contains_key(&id));
         vault.remove_named_credential(id).unwrap();

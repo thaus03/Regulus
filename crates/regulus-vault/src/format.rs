@@ -3,11 +3,12 @@ use chacha20poly1305::{KeyInit, Tag, XChaCha20Poly1305, XNonce, aead::AeadInPlac
 use regulus_core::Uuid;
 use zeroize::Zeroizing;
 
-use crate::{Contents, NamedCredential, Secrets, Unlocked, VaultError};
+use crate::{Contents, CredentialSecret, NamedCredential, Secrets, Unlocked, VaultError};
 
 const MAGIC: &[u8; 8] = b"REGVAULT";
 pub(crate) const V1: u8 = 1;
 pub(crate) const V2: u8 = 2;
+pub(crate) const V3: u8 = 3;
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
 const TAG_LEN: usize = 16;
@@ -76,7 +77,7 @@ pub(crate) fn seal(
     let mut plaintext = if version == V1 {
         encode_secrets(&contents.private)?
     } else {
-        encode_contents(contents)?
+        encode_contents(contents, version)?
     };
     let cipher = XChaCha20Poly1305::new(key.into());
     let tag = cipher
@@ -88,7 +89,10 @@ pub(crate) fn seal(
 }
 
 pub(crate) fn open(bytes: &[u8], password: &str) -> Result<Unlocked, VaultError> {
-    if bytes.len() < HEADER_LEN + TAG_LEN || &bytes[..8] != MAGIC || !matches!(bytes[8], V1 | V2) {
+    if bytes.len() < HEADER_LEN + TAG_LEN
+        || &bytes[..8] != MAGIC
+        || !matches!(bytes[8], V1 | V2 | V3)
+    {
         return Err(VaultError::InvalidFormat);
     }
     let (header, payload) = bytes.split_at(HEADER_LEN);
@@ -117,7 +121,7 @@ pub(crate) fn open(bytes: &[u8], password: &str) -> Result<Unlocked, VaultError>
             ..Contents::default()
         }
     } else {
-        decode_contents(&plaintext)?
+        decode_contents(&plaintext, version)?
     };
     Ok(Unlocked {
         kdf,
@@ -127,7 +131,7 @@ pub(crate) fn open(bytes: &[u8], password: &str) -> Result<Unlocked, VaultError>
     })
 }
 
-fn encode_contents(contents: &Contents) -> Result<Zeroizing<Vec<u8>>, VaultError> {
+fn encode_contents(contents: &Contents, version: u8) -> Result<Zeroizing<Vec<u8>>, VaultError> {
     let private = encode_secrets(&contents.private)?;
     let length = contents
         .named
@@ -138,8 +142,9 @@ fn encode_contents(contents: &Contents) -> Result<Zeroizing<Vec<u8>>, VaultError
                 .checked_add(4)
                 .ok_or(VaultError::InvalidFormat)?,
             |length, credential| {
-                credential_fields(credential)
+                credential_fields(credential, version)
                     .into_iter()
+                    .flatten()
                     .try_fold(length.checked_add(16)?, |length, field| {
                         length.checked_add(4)?.checked_add(field.len())
                     })
@@ -150,19 +155,32 @@ fn encode_contents(contents: &Contents) -> Result<Zeroizing<Vec<u8>>, VaultError
     append_field(&mut bytes, &private)?;
     for (id, credential) in &contents.named {
         bytes.extend_from_slice(id.as_bytes());
-        for field in credential_fields(credential) {
+        for field in credential_fields(credential, version).into_iter().flatten() {
             append_field(&mut bytes, field.as_bytes())?;
         }
     }
     Ok(bytes)
 }
 
-fn credential_fields(credential: &NamedCredential) -> [&str; 4] {
+fn credential_fields(credential: &NamedCredential, version: u8) -> [Option<&str>; 6] {
+    let (tag, secret, passphrase) = match &credential.secret {
+        CredentialSecret::Password(password) => ("password", password.as_str(), ""),
+        CredentialSecret::SshKey {
+            private_key,
+            passphrase,
+        } => (
+            "ssh-key",
+            private_key.as_str(),
+            passphrase.as_ref().map_or("", |value| value.as_str()),
+        ),
+    };
     [
-        &credential.name,
-        &credential.username,
-        credential.domain.as_deref().unwrap_or(""),
-        &credential.password,
+        Some(&credential.name),
+        Some(&credential.username),
+        Some(credential.domain.as_deref().unwrap_or("")),
+        (version == V3).then_some(tag),
+        Some(secret),
+        (version == V3).then_some(passphrase),
     ]
 }
 
@@ -188,7 +206,7 @@ fn take_text<'a>(bytes: &mut &'a [u8]) -> Result<&'a str, VaultError> {
     std::str::from_utf8(take_field(bytes)?).map_err(|_| VaultError::InvalidFormat)
 }
 
-fn decode_contents(mut bytes: &[u8]) -> Result<Contents, VaultError> {
+fn decode_contents(mut bytes: &[u8], version: u8) -> Result<Contents, VaultError> {
     let mut contents = Contents {
         private: decode_secrets(take_field(&mut bytes)?)?,
         ..Contents::default()
@@ -201,7 +219,25 @@ fn decode_contents(mut bytes: &[u8]) -> Result<Contents, VaultError> {
         let name = take_text(&mut bytes)?.to_owned();
         let username = take_text(&mut bytes)?.to_owned();
         let domain = take_text(&mut bytes)?;
-        let password = Zeroizing::new(take_text(&mut bytes)?.to_owned());
+        let tag = if version == V3 {
+            take_text(&mut bytes)?
+        } else {
+            "password"
+        };
+        let material = Zeroizing::new(take_text(&mut bytes)?.to_owned());
+        let passphrase = if version == V3 {
+            take_text(&mut bytes)?
+        } else {
+            ""
+        };
+        let secret = match tag {
+            "password" if passphrase.is_empty() => CredentialSecret::Password(material),
+            "ssh-key" if domain.is_empty() => CredentialSecret::SshKey {
+                private_key: material,
+                passphrase: (!passphrase.is_empty()).then(|| Zeroizing::new(passphrase.to_owned())),
+            },
+            _ => return Err(VaultError::InvalidFormat),
+        };
         if contents
             .named
             .insert(
@@ -210,7 +246,7 @@ fn decode_contents(mut bytes: &[u8]) -> Result<Contents, VaultError> {
                     name,
                     username,
                     domain: (!domain.is_empty()).then(|| domain.to_owned()),
-                    password,
+                    secret,
                 },
             )
             .is_some()

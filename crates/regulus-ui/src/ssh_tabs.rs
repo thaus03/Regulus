@@ -258,13 +258,13 @@ impl Tab {
             .map_err(|error| error.to_string())?
             .into_iter()
             .map(|hop| {
-                endpoint(hop, vault).map_err(|mut error| {
+                endpoint(hop, entries, vault).map_err(|mut error| {
                     error.message = format!("Salto SSH «{}»: {}", hop.name, error.message);
                     error
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
-        let mut destination = endpoint(&self.session, vault)?;
+        let mut destination = endpoint(&self.session, entries, vault)?;
         if multi_exec_active {
             destination.settings.startup_command = None;
         }
@@ -561,12 +561,18 @@ fn remote_tunnel_port_warning(requested: u16, reported: Option<u32>) -> Option<S
         .map(|port| format!("O servidor informou a porta {port}, diferente da solicitada."))
 }
 
-fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartError> {
+fn endpoint(
+    session: &Session,
+    entries: &[Entry],
+    vault: Option<&Vault>,
+) -> Result<Endpoint, StartError> {
     let SessionTarget::Ssh(settings) = &session.target else {
         return Err("A sessão não usa SSH.".to_owned().into());
     };
     let mut settings = settings.clone();
-    let password = if let Some(id) = session.named_credential_id {
+    let reference = crate::credentials::reference(session, entries)?;
+    let mut shared_key = None;
+    let password = if let Some((id, _)) = reference {
         let vault = vault
             .filter(|vault| vault.is_unlocked())
             .ok_or_else(|| StartError {
@@ -583,7 +589,19 @@ fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartE
             })?;
         settings.connection.username = Some(credential.username.clone());
         settings.auth = SshAuth::Password;
-        Some(credential.password.clone())
+        match &credential.secret {
+            regulus_vault::CredentialSecret::Password(password) => Some(password.clone()),
+            regulus_vault::CredentialSecret::SshKey {
+                private_key,
+                passphrase,
+            } => {
+                shared_key = Some(regulus_ssh::SharedKey {
+                    private_key: private_key.clone(),
+                    passphrase: passphrase.clone(),
+                });
+                None
+            }
+        }
     } else if matches!(settings.auth, SshAuth::Password) && !session.prompt_for_password {
         let id = session
             .credential_id
@@ -605,7 +623,8 @@ fn endpoint(session: &Session, vault: Option<&Vault>) -> Result<Endpoint, StartE
     Ok(Endpoint {
         settings,
         password,
-        prompt_for_password: session.named_credential_id.is_none() && session.prompt_for_password,
+        shared_key,
+        prompt_for_password: reference.is_none() && session.prompt_for_password,
     })
 }
 
@@ -1167,7 +1186,8 @@ mod tests {
         let destination_id = Uuid::new_v4();
         let hop_id = Uuid::new_v4();
         destination.named_credential_id = Some(destination_id);
-        hop.named_credential_id = Some(hop_id);
+        hop.named_credential_id = None;
+        hop.inherit_credential = true;
         let save = |vault: &mut Vault, id, username: &str, password: &str| {
             vault
                 .set_named_credential(
@@ -1176,7 +1196,9 @@ mod tests {
                         name: username.into(),
                         username: username.into(),
                         domain: None,
-                        password: Zeroizing::new(password.into()),
+                        secret: regulus_vault::CredentialSecret::Password(Zeroizing::new(
+                            password.into(),
+                        )),
                     },
                 )
                 .unwrap();
@@ -1192,19 +1214,45 @@ mod tests {
             unreachable!()
         };
         settings.jump_hosts = vec![hop.id];
-        let entries = [Entry::Session(hop)];
+        let entries = [Entry::Folder(regulus_core::Folder {
+            id: Uuid::new_v4(),
+            name: "Bastions".into(),
+            entries: vec![Entry::Session(hop)],
+            default_credential_id: Some(hop_id),
+        })];
         let [hop] = resolve_jump_hosts(&entries, &destination)
             .unwrap()
             .try_into()
             .unwrap();
-        let resolved_hop = endpoint(hop, Some(&vault)).unwrap();
+        let resolved_hop = endpoint(hop, &entries, Some(&vault)).unwrap();
         assert_eq!(
             resolved_hop.settings.connection.username.as_deref(),
             Some("hop")
         );
         assert_eq!(resolved_hop.password.unwrap().as_str(), "hop password");
+        vault
+            .set_named_credential(
+                hop_id,
+                NamedCredential {
+                    name: "hop".into(),
+                    username: "key-user".into(),
+                    domain: None,
+                    secret: regulus_vault::CredentialSecret::SshKey {
+                        private_key: Zeroizing::new("synthetic key".into()),
+                        passphrase: None,
+                    },
+                },
+            )
+            .unwrap();
+        let resolved_hop = endpoint(hop, &entries, Some(&vault)).unwrap();
+        assert_eq!(
+            resolved_hop.settings.connection.username.as_deref(),
+            Some("key-user")
+        );
+        assert!(resolved_hop.password.is_none());
+        assert!(resolved_hop.shared_key.is_some());
         save(&mut vault, destination_id, "destination", "rotated");
-        let resolved = endpoint(&destination, Some(&vault)).unwrap();
+        let resolved = endpoint(&destination, &[], Some(&vault)).unwrap();
         assert_eq!(
             resolved.settings.connection.username.as_deref(),
             Some("destination")
@@ -1212,7 +1260,7 @@ mod tests {
         assert_eq!(resolved.password.unwrap().as_str(), "rotated");
         vault.lock();
         assert!(matches!(
-            endpoint(&destination, Some(&vault)),
+            endpoint(&destination, &[], Some(&vault)),
             Err(StartError { unlock: true, .. })
         ));
     }
@@ -1247,6 +1295,7 @@ mod tests {
                         name: format!("Host {index}"),
                         credential_id: None,
                         named_credential_id: None,
+                        inherit_credential: false,
                         prompt_for_password: false,
                         target: SessionTarget::Ssh(SshSettings {
                             connection: ConnectionSettings {
@@ -1642,6 +1691,7 @@ mod tests {
             name: "SSH".into(),
             credential_id: Some(Uuid::new_v4()),
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
@@ -1809,6 +1859,7 @@ mod tests {
             name: "SSH".into(),
             credential_id: None,
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
@@ -1866,6 +1917,7 @@ mod tests {
                     name: "SSH".into(),
                     credential_id: None,
                     named_credential_id: None,
+                    inherit_credential: false,
                     prompt_for_password: false,
                     target: SessionTarget::Ssh(SshSettings {
                         connection: ConnectionSettings {
@@ -1986,6 +2038,7 @@ mod tests {
             name: "SSH".into(),
             credential_id: Some(Uuid::new_v4()),
             named_credential_id: None,
+            inherit_credential: false,
             prompt_for_password: false,
             target: SessionTarget::Ssh(SshSettings {
                 connection: ConnectionSettings {
