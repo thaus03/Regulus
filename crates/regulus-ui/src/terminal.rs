@@ -275,8 +275,21 @@ impl Terminal {
             surface.max.x = track.min.x;
         }
         let response = ui.interact(surface, id, egui::Sense::click_and_drag());
+        let scrollbar = show_scrollbar
+            .then(|| ui.interact(track, id.with("scrollback"), egui::Sense::click_and_drag()));
         self.focus_id = Some(response.id);
-        if focus || response.clicked() || response.drag_started() {
+        if focus
+            || response.clicked()
+            || response.drag_started()
+            || scrollbar.as_ref().is_some_and(|bar| {
+                let primary = egui::PointerButton::Primary;
+                bar.clicked_by(primary)
+                    || bar.dragged_by(primary)
+                    || bar.drag_stopped_by(primary)
+                    || (bar.is_pointer_button_down_on()
+                        && ui.input(|input| input.pointer.primary_down()))
+            })
+        {
             response.request_focus();
         }
         let default_size = f32::from(preferences.terminal_size);
@@ -347,8 +360,6 @@ impl Terminal {
             height: u32::from(rows) * (cell.y * scale).round() as u32,
         };
         self.restore_size(size);
-        let scrollbar = show_scrollbar
-            .then(|| ui.interact(track, id.with("scrollback"), egui::Sense::click_and_drag()));
         if response.hovered() || scrollbar.as_ref().is_some_and(egui::Response::hovered) {
             let scroll = ui.input_mut(|input| {
                 let scroll = input.smooth_scroll_delta.y;
@@ -1201,6 +1212,48 @@ mod tests {
         );
         assert_eq!(draw(vec![event(12.0, false)]).0, [history, 0]);
         assert!(terminals[0].term.selection.is_none());
+    }
+
+    #[test]
+    fn scrollbar_click_preserves_terminal_keyboard_input() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        terminal.advance(&b"history\r\n".repeat(100), TerminalColors::Dark);
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        let mut draw = |events| {
+            let mut input = Vec::new();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        input = terminal.show_input(ui, false, true, preferences);
+                    });
+                },
+            );
+            (terminal.has_focus, input)
+        };
+        let click = |pos: Pos2| {
+            [true, false].map(|pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: Modifiers::NONE,
+            })
+        };
+        draw(vec![]);
+        assert!(draw(click(Pos2::new(100.0, 100.0)).into()).0);
+        let mut events = click(Pos2::new(284.0, 100.0)).to_vec();
+        events.push(egui::Event::Text("x".into()));
+        let (focused, input) = draw(events);
+        assert!(focused);
+        assert!(matches!(input.as_slice(), [TerminalInput::Bytes(bytes)] if bytes == b"x"));
     }
 
     #[test]
