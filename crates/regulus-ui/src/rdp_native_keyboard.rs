@@ -27,8 +27,8 @@ use windows_sys::Win32::{
             KeyboardAndMouse::{
                 GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
                 VK_F11, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
-                VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RMENU, VK_RSHIFT,
-                VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
+                VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+                VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
             },
             RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
         },
@@ -612,7 +612,7 @@ fn key_down(key: VIRTUAL_KEY) -> bool {
 }
 
 fn workspace_shortcut(vk: VIRTUAL_KEY, focused: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
-    if !matches!(vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT)
+    if !matches!(vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT | VK_RIGHT)
         || !down(VK_CONTROL)
         || down(VK_MENU)
         || down(VK_LWIN)
@@ -620,10 +620,10 @@ fn workspace_shortcut(vk: VIRTUAL_KEY, focused: bool, down: impl Fn(VIRTUAL_KEY)
     {
         return false;
     }
-    if vk == VK_F11 {
-        down(VK_SHIFT)
-    } else {
-        focused && !down(VK_SHIFT)
+    match vk {
+        VK_F11 => down(VK_SHIFT),
+        VK_RIGHT => focused && down(VK_SHIFT),
+        _ => focused && !down(VK_SHIFT),
     }
 }
 
@@ -754,6 +754,14 @@ impl Keys {
 mod tests {
     use super::*;
     use windows_sys::Win32::UI::WindowsAndMessaging::LLKHF_INJECTED;
+
+    #[test]
+    fn native_next_tab_shortcut_is_local_only_in_focus_mode() {
+        let ctrl_shift = |key| matches!(key, VK_CONTROL | VK_SHIFT);
+        assert!(workspace_shortcut(VK_RIGHT, true, ctrl_shift));
+        assert!(!workspace_shortcut(VK_RIGHT, false, ctrl_shift));
+        assert!(!workspace_shortcut(VK_RIGHT, true, |key| key == VK_CONTROL));
+    }
 
     #[test]
     fn window_fallback_preserves_keypad_positions_without_taking_main_keys() {
