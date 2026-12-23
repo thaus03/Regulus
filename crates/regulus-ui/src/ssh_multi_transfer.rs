@@ -298,7 +298,13 @@ impl MultiTransfer {
         ui.columns(2, |cols| {
             Self::source_summary(&mut cols[0], &self.sources);
             cols[1].weak("Destino em cada host");
-            cols[1].label(&self.destination);
+            cols[1]
+                .add(
+                    egui::Label::new(&self.destination)
+                        .truncate()
+                        .show_tooltip_when_elided(false),
+                )
+                .on_hover_text(&self.destination);
         });
         ui.add_space(8.0);
         ui.strong("Progresso por host");
@@ -369,6 +375,36 @@ fn commands(sources: &[PathBuf], destination: &str) -> Result<Vec<(String, Comma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn progress_destination_stays_on_one_line() {
+        let ctx = egui::Context::default();
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400.0, 300.0));
+        for (destination, elided) in [
+            ("/srv/release".to_owned(), false),
+            (format!("/srv/{}/release", "publication/".repeat(8)), true),
+        ] {
+            let mut transfer = MultiTransfer {
+                destination,
+                ..Default::default()
+            };
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| transfer.progress(ui));
+                },
+            );
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text)
+                    if text.galley.text() == transfer.destination
+                    && text.galley.rows.len() == 1
+                    && text.galley.elided == elided)
+            }));
+        }
+    }
 
     #[test]
     fn selecting_files_or_a_folder_builds_only_unconfirmed_sftp_uploads() {
