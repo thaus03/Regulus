@@ -384,18 +384,26 @@ impl Terminal {
                         id == response.id && cell == point && now - time < delay
                     }) {
                         let grid = self.term.grid();
-                        let mut character = point;
-                        if grid[character]
-                            .flags
-                            .contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                        {
-                            character = self.term.expand_wide(character, Direction::Right);
-                        }
-                        if grid[character].flags.contains(Flags::WIDE_CHAR_SPACER) {
-                            character.column -= 1;
-                        }
-                        let ch = grid[character].c;
-                        if !ch.is_whitespace() && !self.term.semantic_escape_chars().contains(ch) {
+                        let character =
+                            if grid[point].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) {
+                                (point.line < grid.bottommost_line())
+                                    .then(|| self.term.expand_wide(point, Direction::Right))
+                            } else {
+                                Some(point)
+                            };
+                        if character.is_some_and(|mut character| {
+                            if grid[character].flags.contains(Flags::WIDE_CHAR_SPACER) {
+                                let Some(column) = character.column.0.checked_sub(1) else {
+                                    return false;
+                                };
+                                character.column.0 = column;
+                                if !grid[character].flags.contains(Flags::WIDE_CHAR) {
+                                    return false;
+                                }
+                            }
+                            let ch = grid[character].c;
+                            !ch.is_whitespace() && !self.term.semantic_escape_chars().contains(ch)
+                        }) {
                             self.term.selection =
                                 Some(Selection::new(SelectionType::Semantic, point, side));
                             word_selection = true;
@@ -909,6 +917,73 @@ mod tests {
                     .any(|command| matches!(command, egui::OutputCommand::CopyText(_)))
             );
         }
+    }
+
+    #[test]
+    fn double_click_ignores_an_orphaned_wide_spacer_at_the_bottom() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            copy_selection: true,
+            ..Preferences::default()
+        };
+        let draw = |terminal: &mut Terminal, time, events| {
+            let mut last_cell = Pos2::ZERO;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 400.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        let origin = ui.available_rect_before_wrap().min + Vec2::splat(PADDING);
+                        terminal.show_input(ui, false, true, preferences);
+                        let font = terminal.font(preferences);
+                        let cell = ui.fonts_mut(|fonts| {
+                            Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font))
+                        });
+                        last_cell = origin
+                            + cell
+                                * Vec2::new(
+                                    terminal.size.cols as f32 - 0.5,
+                                    terminal.size.rows as f32 - 0.5,
+                                );
+                    });
+                },
+            );
+            (last_cell, output.platform_output.commands)
+        };
+        let (pos, _) = draw(&mut terminal, 0.0, vec![]);
+        let sequence = format!(
+            "\x1b[{};{}H界\x1b[H\x1b[L",
+            terminal.size.rows - 1,
+            terminal.size.cols
+        );
+        terminal.advance(sequence.as_bytes(), preferences.terminal_colors);
+        let grid = terminal.term.grid();
+        let point = Point::new(grid.bottommost_line(), grid.last_column());
+        assert!(grid[point].flags.contains(Flags::LEADING_WIDE_CHAR_SPACER));
+        let click = || {
+            [true, false]
+                .map(|pressed| egui::Event::PointerButton {
+                    pos,
+                    pressed,
+                    button: egui::PointerButton::Primary,
+                    modifiers: Modifiers::NONE,
+                })
+                .into()
+        };
+        draw(&mut terminal, 0.1, click());
+        let (_, commands) = draw(&mut terminal, 0.2, click());
+        assert!(terminal.term.selection.is_none());
+        assert!(
+            !commands
+                .iter()
+                .any(|command| matches!(command, egui::OutputCommand::CopyText(_)))
+        );
     }
 
     #[test]
