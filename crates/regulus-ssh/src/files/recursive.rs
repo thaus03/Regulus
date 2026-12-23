@@ -287,7 +287,12 @@ pub(super) async fn transfer(
 
     let (mut output, partial): (Box<dyn Output>, _) = match partial {
         Some(Partial::Remote(path)) => {
-            let file = sftp.open_with_flags(&path, OpenFlags::WRITE).await?;
+            let flags = if total == Some(offset) {
+                OpenFlags::READ
+            } else {
+                OpenFlags::WRITE
+            };
+            let file = sftp.open_with_flags(&path, flags).await?;
             (Box::new(file), Partial::Remote(path))
         }
         Some(Partial::Local(path)) => {
@@ -308,7 +313,7 @@ pub(super) async fn transfer(
                     &path,
                     OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
                     FileAttributes {
-                        permissions: Some(mode),
+                        permissions: Some(0o600),
                         ..Default::default()
                     },
                 )
@@ -385,6 +390,17 @@ pub(super) async fn transfer(
         if matches!(latest, Observed::File(_)) && (!overwrite || observed != latest) {
             return Err(Error::DestinationExists(name()));
         }
+        if let Partial::Remote(path) = &partial {
+            sftp.set_metadata(
+                path,
+                FileAttributes {
+                    permissions: Some(mode),
+                    ..Default::default()
+                },
+            )
+            .await?;
+        }
+        cancelled(cancel)?;
         match partial {
             Partial::Remote(path) if overwrite && latest != Observed::Missing => {
                 replace_remote(sftp, &path, remote).await?

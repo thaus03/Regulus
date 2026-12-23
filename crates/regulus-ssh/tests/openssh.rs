@@ -718,7 +718,12 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
         (false, false, "Retomado"),
         (false, true, "Reiniciado"),
         (true, true, "Reiniciado"),
+        (true, false, "Retomado"),
     ] {
+        let read_only = upload && !change;
+        if read_only {
+            fs::set_permissions(&large, fs::Permissions::from_mode(0o400)).unwrap();
+        }
         let target = if upload {
             remote.join("large")
         } else {
@@ -743,15 +748,15 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
         };
         let mut request_active = connection.files.request(command.clone()).unwrap();
         let deadline = Instant::now() + Duration::from_secs(8);
-        loop {
+        let checkpoint = loop {
             let bytes = request_active.progress.borrow().bytes;
             if bytes > 0 {
                 assert!(bytes < size, "must interrupt during the copy");
-                break;
+                break bytes;
             }
             assert!(Instant::now() < deadline, "transfer did not start");
             thread::sleep(Duration::from_millis(1));
-        }
+        };
         drop(connection);
         let deadline = Instant::now() + Duration::from_secs(8);
         loop {
@@ -779,10 +784,40 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
                 .write_all(b"changed")
                 .unwrap();
         }
+        if read_only {
+            let partial = fs::read_dir(&remote)
+                .unwrap()
+                .filter_map(|entry| {
+                    let entry = entry.unwrap();
+                    entry
+                        .file_name()
+                        .to_string_lossy()
+                        .starts_with(".regulus-")
+                        .then_some(entry.path())
+                })
+                .next()
+                .expect("remote partial");
+            let metadata = fs::metadata(&partial).unwrap();
+            assert!(metadata.len() >= checkpoint);
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            // Drop any unacknowledged tail to exercise the exact-offset resume path.
+            fs::OpenOptions::new()
+                .write(true)
+                .open(partial)
+                .unwrap()
+                .set_len(checkpoint)
+                .unwrap();
+        }
         connection = connect();
         request(&connection, command).unwrap();
         assert_eq!(resume.status(), Some(expected));
         assert_eq!(fs::read(&target).unwrap(), fs::read(&large).unwrap());
+        if read_only {
+            assert_eq!(
+                fs::metadata(&target).unwrap().permissions().mode() & 0o777,
+                0o400
+            );
+        }
         fs::remove_file(target).unwrap();
     }
     let target = local.join("cancelled");
