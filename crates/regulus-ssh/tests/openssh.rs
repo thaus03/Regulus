@@ -52,7 +52,7 @@ fn start_server(
     username: &str,
     next_hop: Option<u16>,
     tunnels: bool,
-    sftp_args: &str,
+    sftp_args: Option<&str>,
 ) -> (Sshd, u16) {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
@@ -109,8 +109,12 @@ fn start_server(
                 "-o",
                 "LogLevel=VERBOSE",
             ])
-            .arg("-o")
-            .arg(format!("Subsystem=sftp internal-sftp{sftp_args}"))
+            .args(sftp_args.into_iter().flat_map(|args| {
+                [
+                    "-o".to_owned(),
+                    format!("Subsystem=sftp internal-sftp{args}"),
+                ]
+            }))
             .args(forwarding)
             .stdin(Stdio::null())
             .spawn()
@@ -369,7 +373,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
-    let (_server, port) = start_server(root, &user, None, false, "");
+    let (_server, port) = start_server(root, &user, None, false, Some(""));
     let client = SshClient::new().unwrap();
     let paths = KnownHosts {
         openssh: None,
@@ -491,14 +495,14 @@ fn wait_for_monitor(connection: &mut Connection) {
 }
 
 fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, Endpoint) {
-    sftp_fixture(dir, username, next_hop, "")
+    sftp_fixture(dir, username, next_hop, Some(""))
 }
 
 fn sftp_fixture(
     dir: &Path,
     username: &str,
     next_hop: Option<u16>,
-    sftp_args: &str,
+    sftp_args: Option<&str>,
 ) -> (Sshd, Endpoint) {
     make_key(&dir.join("host"), "");
     make_key(&dir.join("user"), PASSPHRASE);
@@ -596,13 +600,89 @@ fn localhost_runs_startup_command_on_every_connection_and_keeps_shell_open() {
 
 #[test]
 #[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_sftp_uploads_to_two_destinations_independently() {
+    let writable = tempfile::tempdir().unwrap();
+    let readonly = tempfile::tempdir().unwrap();
+    let (_writable_server, writable_host) =
+        sftp_fixture(writable.path(), &username(), None, Some(""));
+    let (_readonly_server, readonly_host) =
+        sftp_fixture(readonly.path(), &username(), None, Some(" -R"));
+    let disabled = tempfile::tempdir().unwrap();
+    let (_disabled_server, disabled_host) = sftp_fixture(disabled.path(), &username(), None, None);
+    let client = SshClient::new().unwrap();
+    let connect = |endpoint: Endpoint, root: &Path| {
+        let mut connection = client.connect(
+            endpoint.settings,
+            None,
+            KnownHosts {
+                openssh: None,
+                regulus: root.join("known_hosts"),
+            },
+            Size::default(),
+            || {},
+        );
+        loop {
+            match next(&mut connection) {
+                Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Always).is_ok()),
+                Event::Passphrase { reply, .. } => {
+                    assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok())
+                }
+                Event::Connected { .. } => return connection,
+                Event::Closed(result) => panic!("SSH connection failed: {result:?}"),
+                Event::Output(_) => {}
+                _ => panic!("unexpected SSH event"),
+            }
+        }
+    };
+    let good = connect(writable_host, writable.path());
+    let bad = connect(readonly_host, readonly.path());
+    let source = writable.path().join("source");
+    let good_target = writable.path().join("target");
+    let bad_target = readonly.path().join("target");
+    fs::write(&source, b"multi-transfer").unwrap();
+    let upload = |target: &Path| {
+        FileCommand::Upload {
+            protocol: Protocol::Sftp,
+            local: source.clone(),
+            remote: target.display().to_string(),
+            overwrite: false,
+        }
+        .resumable()
+    };
+    let failing = bad.files.request(upload(&bad_target)).unwrap();
+    let successful = good.files.request(upload(&good_target)).unwrap();
+    let good_progress = successful.progress.clone();
+    let bad_progress = failing.progress.clone();
+    assert!(file_result(failing).is_err());
+    assert!(matches!(file_result(successful), Ok(Response::Done)));
+    assert_eq!(good_progress.borrow().bytes, 14);
+    assert_eq!(bad_progress.borrow().bytes, 0);
+    assert_eq!(fs::read(good_target).unwrap(), b"multi-transfer");
+    assert!(!bad_target.exists());
+
+    let mut no_sftp = connect(disabled_host, disabled.path());
+    let refused_target = disabled.path().join("target");
+    let refused = no_sftp.files.request(upload(&refused_target)).unwrap();
+    let error = file_result(refused).err().expect("SFTP must be refused");
+    assert!(no_sftp.input(b"printf '\\nregulus-%s\\n' shell-still-open\r".to_vec()));
+    wait_for_line(&mut no_sftp, "regulus-shell-still-open");
+    assert!(
+        !regulus_ssh::files::is_connection_error(&error),
+        "{error:?}"
+    );
+    assert!(!refused_target.exists());
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
 fn localhost_recursive_sftp_and_resume_after_disconnect() {
     use regulus_ssh::files::Resume;
     use std::os::unix::fs::symlink;
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (_server, endpoint) = sftp_fixture(root, &username(), None, " -u 027 -P setstat,fsetstat");
+    let (_server, endpoint) =
+        sftp_fixture(root, &username(), None, Some(" -u 027 -P setstat,fsetstat"));
     let client = SshClient::new().unwrap();
     let connect = |endpoint: &Endpoint| {
         let port = endpoint.settings.connection.port;
@@ -871,7 +951,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
         private_server_dir.path(),
         &username(),
         None,
-        " -u 022 -P setstat,fsetstat",
+        Some(" -u 022 -P setstat,fsetstat"),
     );
     let private_source = source.join("private");
     let private_target = remote.join("private");
@@ -1083,7 +1163,7 @@ fn check_tunnels(via_jump: bool) {
     make_key(&root.join("host_rsa"), "");
     make_key(&root.join("user"), "");
     let user = username();
-    let (_server, ssh_port) = start_server(root, &user, None, true, "");
+    let (_server, ssh_port) = start_server(root, &user, None, true, Some(""));
     let jump_dir = via_jump.then(|| tempfile::tempdir().unwrap());
     let (jump_server, jumps) = match &jump_dir {
         Some(dir) => {

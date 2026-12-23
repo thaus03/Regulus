@@ -24,6 +24,7 @@ use crate::{
     sessions,
     ssh_files::FilePanel,
     ssh_monitor::Monitor,
+    ssh_multi_transfer::{Batch, Host, MultiTransfer, host_label},
     terminal::{Terminal, TerminalInput},
     terminal_export::TerminalExport,
 };
@@ -37,6 +38,8 @@ pub struct SshTabs {
     rename: Option<(Uuid, String)>,
     export: Option<(Uuid, TerminalExport)>,
     multi_exec: Option<MultiExec>,
+    multi_transfer: MultiTransfer,
+    transfer_routes: Vec<(Uuid, Option<Vec<FileEndpoint>>)>,
     unlock_request: Option<Uuid>,
 }
 
@@ -93,7 +96,7 @@ struct Tab {
     file_route: Option<Vec<FileEndpoint>>,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct FileEndpoint {
     connection: ConnectionSettings,
     auth: SshAuth,
@@ -715,6 +718,14 @@ impl SshTabs {
         self.focus = true;
         match result {
             Ok(()) => {
+                if let Some(host) = self
+                    .multi_transfer
+                    .hosts
+                    .iter_mut()
+                    .find(|host| host.id == id)
+                {
+                    host.disconnect();
+                }
                 if let Some(mode) = &mut self.multi_exec {
                     mode.set_receiving(id, false);
                 }
@@ -808,6 +819,26 @@ impl SshTabs {
                 mode.set_receiving(tab.id, false);
             }
         }
+        for host in &mut self.multi_transfer.hosts {
+            let tab = self.tabs.iter().find(|tab| tab.id == host.id);
+            if let Some(tab) = tab
+                && self
+                    .transfer_routes
+                    .iter()
+                    .any(|(id, route)| *id == tab.id && *route == tab.file_route)
+            {
+                host.poll(
+                    ctx,
+                    tab.connection
+                        .as_ref()
+                        .filter(|_| tab.connected())
+                        .map(|c| &c.files),
+                    preferences.confirm_overwrite,
+                );
+            } else {
+                host.invalidate();
+            }
+        }
     }
 
     pub fn hide(&mut self) {
@@ -841,6 +872,7 @@ impl SshTabs {
     pub fn has_modal(&self) -> bool {
         self.rename.is_some()
             || self.export.is_some()
+            || self.multi_transfer.open
             || self.tabs.iter().any(|tab| {
                 tab.prompt.is_some()
                     || (Some(tab.id) == self.active
@@ -972,6 +1004,65 @@ impl SshTabs {
                 .clicked()
         {
             tab.files.open = !tab.files.open;
+        }
+    }
+
+    pub fn has_multi_transfer_toggle(&self) -> bool {
+        self.ssh_hosts().next().is_some() || !self.multi_transfer.hosts.is_empty()
+    }
+
+    fn ssh_hosts(&self) -> impl Iterator<Item = &Tab> {
+        self.tabs.iter().filter(|tab| tab.connected())
+    }
+
+    pub fn multi_transfer_toggle(&mut self, ui: &mut egui::Ui) {
+        if ui
+            .button("Multi-SFTP")
+            .on_hover_text("Multi-transferência SFTP")
+            .clicked()
+        {
+            self.multi_transfer.open = true;
+        }
+    }
+
+    fn show_multi_transfer(&mut self, ctx: &egui::Context) {
+        let hosts = self
+            .tabs
+            .iter()
+            .filter(|tab| tab.connected())
+            .filter_map(|tab| {
+                let connection = &tab.file_route.as_ref()?.last()?.connection;
+                let name = tab.alias.as_deref().unwrap_or(&tab.session.name);
+                Some((tab.id, host_label(name, connection)))
+            })
+            .collect::<Vec<_>>();
+        if let Some(Batch {
+            sources,
+            destination,
+            commands,
+            selected,
+        }) = self.multi_transfer.show(ctx, &hosts)
+        {
+            self.transfer_routes.clear();
+            self.multi_transfer.sources = sources;
+            self.multi_transfer.destination = destination;
+            self.multi_transfer.hosts = self
+                .tabs
+                .iter()
+                .filter(|tab| tab.connected() && selected.contains(&tab.id))
+                .map(|tab| {
+                    self.transfer_routes.push((tab.id, tab.file_route.clone()));
+                    Host::new(
+                        tab.id,
+                        tab.alias.as_deref().unwrap_or(&tab.session.name).to_owned(),
+                        commands
+                            .iter()
+                            .map(|(label, command)| (label.clone(), command.clone().resumable()))
+                            .collect(),
+                    )
+                })
+                .collect();
+            ctx.request_repaint();
         }
     }
 
@@ -1157,6 +1248,7 @@ impl SshTabs {
         let allow_input = !blocked
             && self.rename.is_none()
             && self.export.is_none()
+            && !self.multi_transfer.open
             && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if self.multi_exec.is_some() {
             self.multi_exec_workspace(ui, allow_input, *preferences);
@@ -1198,6 +1290,7 @@ impl SshTabs {
             return;
         }
         let Some(tab) = self.tabs.iter_mut().find(|tab| tab.prompt.is_some()) else {
+            self.show_multi_transfer(ctx);
             return;
         };
         let Some(mut prompt) = tab.prompt.take() else {

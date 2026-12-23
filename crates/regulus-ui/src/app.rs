@@ -1513,6 +1513,7 @@ impl RegulusApp {
                 ui.spacing_mut().interact_size.y = design::TAB_HEIGHT;
                 ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
                 let sftp = !compact && self.ssh.has_sftp_toggle();
+                let multi_sftp = !compact && self.ssh.has_multi_transfer_toggle();
                 let multi_exec = !compact && self.ssh.has_multi_exec_toggle();
                 let count = multi
                     .then(|| format!("{} terminais recebendo", self.ssh.multi_exec_recipients()));
@@ -1530,6 +1531,11 @@ impl RegulusApp {
                 };
                 let width = (ui.available_width()
                     - if sftp { 92.0 } else { 0.0 }
+                    - if multi_sftp {
+                        action_width("Multi-SFTP")
+                    } else {
+                        0.0
+                    }
                     - if multi_exec { 92.0 } else { 0.0 }
                     - if has_session && !multi {
                         action_width(focus_label)
@@ -1608,6 +1614,9 @@ impl RegulusApp {
                 }
                 if sftp {
                     self.ssh.sftp_toggle(ui);
+                }
+                if multi_sftp {
+                    self.ssh.multi_transfer_toggle(ui);
                 }
                 if let Some(count) = count {
                     self.ssh.multi_exec_controls(ui, &count);
