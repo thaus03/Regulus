@@ -383,7 +383,8 @@ mod tests {
         let duty = folder(&city.entries[1], "Plantão");
         let ssh = session(&duty.entries[0], "SSH = plantão")
             .target
-            .connection();
+            .connection()
+            .unwrap();
         assert_eq!(ssh.host, "2001:db8::5");
         assert_eq!(ssh.port, 2222);
         assert_eq!(ssh.username, None);
@@ -411,6 +412,7 @@ mod tests {
             session(&operations.entries[0], "Conexão")
                 .target
                 .connection()
+                .unwrap()
                 .port,
             22
         );

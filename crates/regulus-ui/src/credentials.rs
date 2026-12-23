@@ -151,7 +151,9 @@ pub fn detach(entries: &mut [Entry], id: Uuid, credential: &NamedCredential) {
 }
 
 fn uses(session: &Session, inherited: Option<Uuid>, id: Uuid) -> bool {
-    if session.inherit_credential {
+    if matches!(session.target, SessionTarget::Wsl(_)) {
+        false
+    } else if session.inherit_credential {
         inherited == Some(id)
     } else {
         session.named_credential_id == Some(id)
@@ -181,6 +183,7 @@ fn detach_from(
                             settings.domain.clone_from(&credential.domain);
                         }
                     }
+                    SessionTarget::Wsl(_) => {}
                 }
             }
             Entry::Folder(folder) => {

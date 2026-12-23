@@ -23,6 +23,8 @@ mod ssh_tabs;
 mod terminal;
 mod terminal_export;
 mod vault_dialog;
+#[cfg(any(windows, test))]
+mod wsl;
 
 use eframe::egui;
 

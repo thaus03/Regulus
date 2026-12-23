@@ -15,6 +15,7 @@ use crate::{
 enum Protocol {
     Ssh,
     Rdp,
+    Wsl,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -85,6 +86,14 @@ pub struct SessionEditor {
     prompt_for_password: bool,
     password: Zeroizing<String>,
     forget_password: bool,
+    #[cfg(windows)]
+    wsl_distro: String,
+    #[cfg(windows)]
+    wsl_user: String,
+    #[cfg(windows)]
+    wsl_directory: String,
+    #[cfg(windows)]
+    wsl_distros: crate::wsl::Discovery,
 }
 
 impl SessionEditor {
@@ -117,6 +126,14 @@ impl SessionEditor {
             prompt_for_password: false,
             password: Zeroizing::default(),
             forget_password: false,
+            #[cfg(windows)]
+            wsl_distro: String::new(),
+            #[cfg(windows)]
+            wsl_user: String::new(),
+            #[cfg(windows)]
+            wsl_directory: String::new(),
+            #[cfg(windows)]
+            wsl_distros: Default::default(),
         };
         if let Some(session) = session {
             editor.existing = Some(session.id);
@@ -127,10 +144,11 @@ impl SessionEditor {
             editor.use_named_credential |= session.inherit_credential;
             editor.prompt_for_password = session.prompt_for_password;
             editor.name.clone_from(&session.name);
-            let connection = session.target.connection();
-            editor.host.clone_from(&connection.host);
-            editor.port = connection.port.to_string();
-            editor.username = connection.username.clone().unwrap_or_default();
+            if let Some(connection) = session.target.connection() {
+                editor.host.clone_from(&connection.host);
+                editor.port = connection.port.to_string();
+                editor.username = connection.username.clone().unwrap_or_default();
+            }
             match &session.target {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
@@ -152,6 +170,17 @@ impl SessionEditor {
                 SessionTarget::Rdp(settings) => {
                     editor.protocol = Protocol::Rdp;
                     editor.domain = settings.domain.clone().unwrap_or_default();
+                }
+                SessionTarget::Wsl(settings) => {
+                    editor.protocol = Protocol::Wsl;
+                    #[cfg(windows)]
+                    {
+                        editor.wsl_distro.clone_from(&settings.distro);
+                        editor.wsl_user = settings.username.clone().unwrap_or_default();
+                        editor.wsl_directory = settings.directory.clone().unwrap_or_default();
+                    }
+                    #[cfg(not(windows))]
+                    let _ = settings;
                 }
             }
         }
@@ -180,7 +209,12 @@ impl SessionEditor {
             design::segmented(
                 ui,
                 &mut protocol,
-                &[(Protocol::Ssh, "SSH"), (Protocol::Rdp, "RDP")],
+                &[
+                    (Protocol::Ssh, "SSH"),
+                    (Protocol::Rdp, "RDP"),
+                    #[cfg(windows)]
+                    (Protocol::Wsl, "WSL local"),
+                ],
             );
             ui.weak(format!("{}  Pasta: {folder}", icons::FOLDER_SIMPLE));
         });
@@ -221,10 +255,65 @@ impl SessionEditor {
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
             .show(ui, |ui| match self.tab {
+                EditorTab::General if self.protocol == Protocol::Wsl => self.show_wsl(ui),
                 EditorTab::General => self.show_general(ui, entries, vault),
                 EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
                 EditorTab::Tunnels => self.show_tunnels(ui, entries, vault),
             });
+    }
+
+    fn show_wsl(&mut self, ui: &mut egui::Ui) {
+        #[cfg(not(windows))]
+        ui.weak("Sessões WSL locais estão disponíveis apenas no Windows.");
+        #[cfg(windows)]
+        {
+            let width = ui.available_width();
+            text_field(ui, "Nome", &mut self.name, width);
+            ui.strong("Sessão local");
+            ui.weak("Distribuição instalada");
+            match self.wsl_distros.poll(ui.ctx()) {
+                None => {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.weak("Listando distribuições WSL…");
+                    });
+                }
+                Some(Ok(distros)) if !distros.is_empty() => {
+                    let selected = if self.wsl_distro.is_empty() {
+                        "Selecionar distribuição…"
+                    } else {
+                        self.wsl_distro.as_str()
+                    };
+                    egui::ComboBox::from_id_salt("wsl-distro")
+                        .width(width)
+                        .selected_text(selected)
+                        .show_ui(ui, |ui| {
+                            for distro in distros {
+                                ui.selectable_value(&mut self.wsl_distro, distro.clone(), distro);
+                            }
+                        });
+                }
+                Some(result) => {
+                    ui.weak(
+                        result
+                            .err()
+                            .map_or("Nenhuma distribuição WSL instalada.", String::as_str),
+                    );
+                    if ui.button("Atualizar lista").clicked() {
+                        self.wsl_distros = Default::default();
+                        ui.ctx().request_repaint();
+                    }
+                }
+            }
+            text_field(ui, "Usuário (opcional)", &mut self.wsl_user, width);
+            text_field(
+                ui,
+                "Diretório inicial (opcional)",
+                &mut self.wsl_directory,
+                width,
+            );
+            ui.weak("Em branco, usa o usuário e o diretório padrão da distribuição.");
+        }
     }
 
     fn show_tabs(&mut self, ui: &mut egui::Ui) {
@@ -579,7 +668,9 @@ impl SessionEditor {
             .selected_text("Adicionar salto…")
             .show_ui(ui, |ui| {
                 for session in choices {
-                    let address = session.target.connection();
+                    let Some(address) = session.target.connection() else {
+                        continue;
+                    };
                     if ui
                         .selectable_label(
                             false,
@@ -764,7 +855,8 @@ impl SessionEditor {
     }
 
     fn accepts_password(&self) -> bool {
-        !self.use_named_credential
+        self.protocol != Protocol::Wsl
+            && !self.use_named_credential
             && (self.protocol == Protocol::Rdp || self.auth == Auth::Password)
     }
 
@@ -813,6 +905,9 @@ impl SessionEditor {
     }
 
     pub(super) fn session(&self) -> Result<Session, EditorError> {
+        if self.protocol == Protocol::Wsl {
+            return self.wsl_session();
+        }
         let named_credential_id = if self.use_named_credential && !self.inherit_credential {
             Some(
                 self.named_credential_id
@@ -848,6 +943,7 @@ impl SessionEditor {
                 connection,
                 domain: optional_field(&self.domain),
             }),
+            Protocol::Wsl => unreachable!(),
         };
         let retains_credential = if self.original_ssh_key {
             self.protocol == Protocol::Ssh && self.auth == Auth::Key
@@ -872,6 +968,35 @@ impl SessionEditor {
                 && self.password().is_none(),
             target,
         })
+    }
+
+    fn wsl_session(&self) -> Result<Session, EditorError> {
+        #[cfg(not(windows))]
+        return Err(EditorError::general(
+            "Sessões WSL locais estão disponíveis apenas no Windows.",
+        ));
+        #[cfg(windows)]
+        {
+            if self.name.trim().is_empty() {
+                return Err(EditorError::general("Preencha o nome da sessão."));
+            }
+            let settings = regulus_core::WslSettings {
+                distro: self.wsl_distro.clone(),
+                username: optional_field(&self.wsl_user),
+                directory: optional_field(&self.wsl_directory),
+            };
+            crate::wsl::arguments(&settings, self.wsl_distros.installed())
+                .map_err(EditorError::general)?;
+            Ok(Session {
+                id: self.existing.unwrap_or_else(Uuid::new_v4),
+                name: self.name.trim().into(),
+                credential_id: None,
+                named_credential_id: None,
+                inherit_credential: false,
+                prompt_for_password: false,
+                target: SessionTarget::Wsl(settings),
+            })
+        }
     }
 
     pub fn password(&self) -> Option<&Zeroizing<String>> {

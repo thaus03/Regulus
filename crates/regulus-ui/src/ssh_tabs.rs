@@ -85,6 +85,8 @@ struct Tab {
     session: Session,
     alias: Option<String>,
     connection: Option<Connection>,
+    #[cfg(windows)]
+    wsl: Option<crate::wsl::Connection>,
     terminal: Terminal,
     files: FilePanel,
     monitor: Monitor,
@@ -162,13 +164,53 @@ enum Prompt {
 
 impl Tab {
     fn connected(&self) -> bool {
-        self.connection.is_some() && matches!(self.status, Status::Connected { .. })
+        self.has_transport() && matches!(self.status, Status::Connected { .. })
+    }
+
+    fn has_transport(&self) -> bool {
+        #[cfg(windows)]
+        if self.wsl.is_some() {
+            return true;
+        }
+        self.connection.is_some()
+    }
+
+    fn ssh_connected(&self) -> bool {
+        self.connection.is_some() && self.connected()
+    }
+
+    fn same_terminal_type(&self, target: &SessionTarget) -> bool {
+        matches!(
+            (&self.session.target, target),
+            (SessionTarget::Ssh(_), SessionTarget::Ssh(_))
+                | (SessionTarget::Wsl(_), SessionTarget::Wsl(_))
+        )
+    }
+
+    fn input(&self, bytes: Vec<u8>) -> bool {
+        #[cfg(windows)]
+        if let Some(wsl) = &self.wsl {
+            return wsl.input(bytes);
+        }
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| connection.input(bytes))
+    }
+
+    fn resize(&self, size: regulus_ssh::Size) {
+        #[cfg(windows)]
+        if let Some(wsl) = &self.wsl {
+            wsl.resize(size);
+        }
+        if let Some(connection) = &self.connection {
+            connection.resize(size);
+        }
     }
 
     fn send_user_input(&mut self, ctx: &egui::Context, events: &[TerminalInput]) {
-        if let Some(connection) = &self.connection {
+        if self.has_transport() {
             for data in self.terminal.encode_input(events) {
-                if !connection.input(data) {
+                if !self.input(data) {
                     self.input_busy = Some(Instant::now());
                     ctx.request_repaint();
                     break;
@@ -179,9 +221,7 @@ impl Tab {
 
     fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
         match sessions::locate(entries, self.session.id, None) {
-            Some((_, Entry::Session(session)))
-                if matches!(session.target, SessionTarget::Ssh(_)) =>
-            {
+            Some((_, Entry::Session(session))) if self.same_terminal_type(&session.target) => {
                 if let (SessionTarget::Ssh(old), SessionTarget::Ssh(new)) =
                     (&self.session.target, &session.target)
                     && (old.connection != new.connection
@@ -195,12 +235,20 @@ impl Tab {
                 self.session = session.clone();
                 Ok(())
             }
+            _ if matches!(self.session.target, SessionTarget::Wsl(_)) => {
+                Err("A sessão WSL não está mais disponível.".into())
+            }
             _ => Err("A sessão SSH não está mais disponível.".into()),
         }
     }
 
     fn ready(&mut self, ctx: &egui::Context, preferences: Preferences) {
-        if matches!(self.status, Status::Connected { .. }) {
+        #[cfg(windows)]
+        if self.wsl.is_some() {
+            self.ready_wsl(ctx, preferences);
+            return;
+        }
+        if self.ssh_connected() {
             self.files.poll(
                 ctx,
                 self.connection.as_ref().map(|connection| &connection.files),
@@ -286,6 +334,51 @@ impl Tab {
             }
         }
         ctx.request_repaint();
+    }
+
+    #[cfg(windows)]
+    fn ready_wsl(&mut self, ctx: &egui::Context, preferences: Preferences) {
+        let wsl = self.wsl.as_ref().unwrap();
+        for _ in 0..64 {
+            let error = match wsl.events.try_recv() {
+                Ok(crate::wsl::Event::Connected) => {
+                    self.status = Status::Connected { compressed: false };
+                    continue;
+                }
+                Ok(crate::wsl::Event::Output(bytes)) => {
+                    for reply in self.terminal.advance(&bytes, preferences.terminal_colors) {
+                        if !wsl.input(reply) {
+                            self.input_busy = Some(Instant::now());
+                        }
+                    }
+                    continue;
+                }
+                Ok(crate::wsl::Event::Closed(error)) => error,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    "A sessão WSL foi encerrada.".into()
+                }
+            };
+            self.wsl = None;
+            self.status = Status::Closed(error);
+            return;
+        }
+        ctx.request_repaint();
+    }
+
+    #[cfg(windows)]
+    fn start_wsl(
+        &mut self,
+        ctx: &egui::Context,
+        settings: regulus_core::WslSettings,
+    ) -> Result<(), StartError> {
+        let connection = crate::wsl::Connection::open(ctx, settings, self.terminal.size)?;
+        self.wsl = Some(connection);
+        self.terminal.reset_for_connection();
+        self.status = Status::Connecting;
+        self.input_busy = None;
+        self.reconnect_error = None;
+        Ok(())
     }
 
     fn start(
@@ -379,7 +472,7 @@ impl Tab {
         };
         let online = matches!(self.status, Status::Connected { .. });
         self.show_input_warning(ui);
-        if !compact {
+        if !compact && matches!(self.session.target, SessionTarget::Ssh(_)) {
             let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
             let monitor_height = match &self.session.target {
                 SessionTarget::Ssh(settings) if settings.remote_monitor => {
@@ -415,10 +508,10 @@ impl Tab {
             !compact && self.files.path_has_focus(ui.ctx()),
             *preferences,
         );
-        if let Some(connection) = &self.connection {
-            connection.resize(self.terminal.size);
+        if self.has_transport() {
+            self.resize(self.terminal.size);
             for data in output {
-                if !connection.input(data) {
+                if !self.input(data) {
                     self.input_busy = Some(Instant::now());
                     ui.ctx().request_repaint();
                     break;
@@ -516,9 +609,7 @@ impl Tab {
                     connected && allow_input,
                     preferences,
                 );
-                if let Some(connection) = &self.connection {
-                    connection.resize(self.terminal.size);
-                }
+                self.resize(self.terminal.size);
                 input
             })
             .inner
@@ -703,6 +794,17 @@ impl SshTabs {
             return false;
         };
         let result = (|| {
+            if let SessionTarget::Wsl(settings) = &tab.session.target {
+                #[cfg(windows)]
+                return tab.start_wsl(ctx, settings.clone());
+                #[cfg(not(windows))]
+                {
+                    let _ = settings;
+                    return Err("Sessões WSL locais estão disponíveis apenas no Windows."
+                        .to_owned()
+                        .into());
+                }
+            }
             if self.client.is_none() {
                 self.client = Some(SshClient::new().map_err(|error| error.to_string())?);
             }
@@ -735,7 +837,7 @@ impl SshTabs {
                 if error.unlock {
                     self.unlock_request = Some(id);
                 }
-                if tab.connection.is_some() {
+                if tab.has_transport() {
                     tab.reconnect_error = Some(error.message);
                 } else {
                     tab.status = Status::Closed(error.message);
@@ -767,13 +869,17 @@ impl SshTabs {
                     && let Some(tab) = self
                         .tabs
                         .iter_mut()
-                        .find(|tab| tab.id == id && tab.connection.is_some())
+                        .find(|tab| tab.id == id && tab.has_transport())
                 {
                     tab.session = previous;
                 }
             }
             Err(error) => {
                 tab.connection = None;
+                #[cfg(windows)]
+                {
+                    tab.wsl = None;
+                }
                 tab.files.disconnected();
                 tab.prompt = None;
                 tab.reconnect_error = None;
@@ -796,6 +902,8 @@ impl SshTabs {
             session,
             alias: None,
             connection: None,
+            #[cfg(windows)]
+            wsl: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
             monitor: Monitor::default(),
@@ -831,7 +939,7 @@ impl SshTabs {
                     ctx,
                     tab.connection
                         .as_ref()
-                        .filter(|_| tab.connected())
+                        .filter(|_| tab.ssh_connected())
                         .map(|c| &c.files),
                     preferences.confirm_overwrite,
                 );
@@ -971,7 +1079,7 @@ impl SshTabs {
                     if let Some(dir) = dir
                         && let Some((_, Entry::Session(session))) =
                             sessions::locate(entries, tab.session.id, None)
-                        && matches!(session.target, SessionTarget::Ssh(_))
+                        && tab.same_terminal_type(&session.target)
                     {
                         let session = session.clone();
                         self.open(ui.ctx(), session, entries, vault, dir);
@@ -992,6 +1100,7 @@ impl SshTabs {
 
     pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| Some(tab.id) == self.active)
+            && matches!(tab.session.target, SessionTarget::Ssh(_))
             && matches!(tab.status, Status::Connected { .. })
             && ui
                 .add_enabled(
@@ -1012,7 +1121,7 @@ impl SshTabs {
     }
 
     fn ssh_hosts(&self) -> impl Iterator<Item = &Tab> {
-        self.tabs.iter().filter(|tab| tab.connected())
+        self.tabs.iter().filter(|tab| tab.ssh_connected())
     }
 
     pub fn multi_transfer_toggle(&mut self, ui: &mut egui::Ui) {
@@ -1027,9 +1136,7 @@ impl SshTabs {
 
     fn show_multi_transfer(&mut self, ctx: &egui::Context) {
         let hosts = self
-            .tabs
-            .iter()
-            .filter(|tab| tab.connected())
+            .ssh_hosts()
             .filter_map(|tab| {
                 let connection = &tab.file_route.as_ref()?.last()?.connection;
                 let name = tab.alias.as_deref().unwrap_or(&tab.session.name);
@@ -1049,7 +1156,7 @@ impl SshTabs {
             self.multi_transfer.hosts = self
                 .tabs
                 .iter()
-                .filter(|tab| tab.connected() && selected.contains(&tab.id))
+                .filter(|tab| tab.ssh_connected() && selected.contains(&tab.id))
                 .map(|tab| {
                     self.transfer_routes.push((tab.id, tab.file_route.clone()));
                     Host::new(
@@ -1101,9 +1208,7 @@ impl SshTabs {
             for (id, size) in mode.previous_sizes {
                 if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
                     tab.terminal.restore_size(size);
-                    if let Some(connection) = &tab.connection {
-                        connection.resize(size);
-                    }
+                    tab.resize(size);
                 }
             }
         }
@@ -1231,7 +1336,9 @@ impl SshTabs {
 
     pub fn has_sftp_toggle(&self) -> bool {
         self.tabs.iter().any(|tab| {
-            Some(tab.id) == self.active && matches!(tab.status, Status::Connected { .. })
+            Some(tab.id) == self.active
+                && matches!(tab.session.target, SessionTarget::Ssh(_))
+                && matches!(tab.status, Status::Connected { .. })
         })
     }
 
@@ -1513,6 +1620,8 @@ mod tests {
                     },
                     alias: None,
                     connection: None,
+                    #[cfg(windows)]
+                    wsl: None,
                     terminal: Terminal::default(),
                     files: FilePanel::default(),
                     monitor: Monitor::default(),
@@ -2127,6 +2236,8 @@ mod tests {
             id: Uuid::new_v4(),
             session: saved.clone(),
             connection: None,
+            #[cfg(windows)]
+            wsl: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
             monitor: Monitor::default(),
@@ -2229,6 +2340,8 @@ mod tests {
                 },
                 alias: None,
                 connection: None,
+                #[cfg(windows)]
+                wsl: None,
                 terminal: Terminal::default(),
                 files: FilePanel::default(),
                 monitor: Monitor::default(),
@@ -2355,6 +2468,8 @@ mod tests {
             id: Uuid::new_v4(),
             session: saved.clone(),
             connection: None,
+            #[cfg(windows)]
+            wsl: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
             monitor: Monitor::default(),

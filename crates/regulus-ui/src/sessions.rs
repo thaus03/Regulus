@@ -37,16 +37,24 @@ pub enum ProtocolFilter {
     All,
     Ssh,
     Rdp,
+    #[cfg(windows)]
+    Wsl,
 }
 
 impl ProtocolFilter {
-    pub const CHOICES: [(Self, &'static str); 3] = [
+    pub const CHOICES: &'static [(Self, &'static str)] = &[
         (Self::All, "Todos os protocolos"),
         (Self::Ssh, "SSH"),
         (Self::Rdp, "RDP"),
+        #[cfg(windows)]
+        (Self::Wsl, "WSL local"),
     ];
 
     fn accepts(self, session: &Session) -> bool {
+        #[cfg(windows)]
+        if self == Self::Wsl {
+            return matches!(session.target, SessionTarget::Wsl(_));
+        }
         matches!(
             (self, &session.target),
             (Self::All, _)
@@ -229,6 +237,7 @@ pub fn protocol(session: &Session) -> (&'static str, &'static str) {
     match session.target {
         SessionTarget::Ssh(_) => ("SSH", icons::TERMINAL_WINDOW),
         SessionTarget::Rdp(_) => ("RDP", icons::WINDOWS_LOGO),
+        SessionTarget::Wsl(_) => ("WSL", icons::TERMINAL_WINDOW),
     }
 }
 
@@ -249,7 +258,11 @@ pub fn matches_tree(entry: &Entry, query: &str) -> bool {
     match entry {
         Entry::Session(session) => {
             name_matches(&session.name, query)
-                || name_matches(&session.target.connection().host, query)
+                || match &session.target {
+                    SessionTarget::Ssh(settings) => name_matches(&settings.connection.host, query),
+                    SessionTarget::Rdp(settings) => name_matches(&settings.connection.host, query),
+                    SessionTarget::Wsl(settings) => name_matches(&settings.distro, query),
+                }
         }
         Entry::Folder(folder) => {
             name_matches(&folder.name, query)

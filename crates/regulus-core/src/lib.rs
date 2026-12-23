@@ -16,6 +16,30 @@ mod tests {
     }
 
     #[test]
+    fn local_wsl_session_round_trips_without_network_settings() {
+        let target = SessionTarget::Wsl(WslSettings {
+            distro: "Ubuntu-24.04".into(),
+            username: None,
+            directory: Some("/home/ana/meus projetos".into()),
+        });
+        assert!(target.connection().is_none());
+        let config = Config {
+            entries: vec![Entry::Session(Session {
+                id: Uuid::new_v4(),
+                name: "Ubuntu".into(),
+                credential_id: None,
+                named_credential_id: None,
+                inherit_credential: false,
+                prompt_for_password: false,
+                target,
+            })],
+        };
+        let encoded = config.to_toml().unwrap();
+        assert!(encoded.contains("protocol = \"wsl\""));
+        assert_eq!(Config::from_toml(&encoded).unwrap(), config);
+    }
+
+    #[test]
     fn ssh_and_rdp_sessions_round_trip() {
         let config = Config {
             entries: vec![Entry::Folder(Folder {
@@ -201,7 +225,7 @@ mod tests {
         );
         let mut rdp = first.clone();
         rdp.target = SessionTarget::Rdp(RdpSettings {
-            connection: rdp.target.connection().clone(),
+            connection: rdp.target.connection().unwrap().clone(),
             domain: None,
         });
         assert_eq!(
