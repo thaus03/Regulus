@@ -596,6 +596,65 @@ fn localhost_runs_startup_command_on_every_connection_and_keeps_shell_open() {
 
 #[test]
 #[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
+fn localhost_sftp_uploads_to_two_destinations_independently() {
+    let writable = tempfile::tempdir().unwrap();
+    let readonly = tempfile::tempdir().unwrap();
+    let (_writable_server, writable_host) = sftp_fixture(writable.path(), &username(), None, "");
+    let (_readonly_server, readonly_host) = sftp_fixture(readonly.path(), &username(), None, " -R");
+    let client = SshClient::new().unwrap();
+    let connect = |endpoint: Endpoint, root: &Path| {
+        let mut connection = client.connect(
+            endpoint.settings,
+            None,
+            KnownHosts {
+                openssh: None,
+                regulus: root.join("known_hosts"),
+            },
+            Size::default(),
+            || {},
+        );
+        loop {
+            match next(&mut connection) {
+                Event::VerifyHost { reply, .. } => assert!(reply.send(Trust::Always).is_ok()),
+                Event::Passphrase { reply, .. } => {
+                    assert!(reply.send(Some(Zeroizing::new(PASSPHRASE.into()))).is_ok())
+                }
+                Event::Connected { .. } => return connection,
+                Event::Closed(result) => panic!("SSH connection failed: {result:?}"),
+                Event::Output(_) => {}
+                _ => panic!("unexpected SSH event"),
+            }
+        }
+    };
+    let good = connect(writable_host, writable.path());
+    let bad = connect(readonly_host, readonly.path());
+    let source = writable.path().join("source");
+    let good_target = writable.path().join("target");
+    let bad_target = readonly.path().join("target");
+    fs::write(&source, b"multi-transfer").unwrap();
+    let upload = |target: &Path| {
+        FileCommand::Upload {
+            protocol: Protocol::Sftp,
+            local: source.clone(),
+            remote: target.display().to_string(),
+            overwrite: false,
+        }
+        .resumable()
+    };
+    let failing = bad.files.request(upload(&bad_target)).unwrap();
+    let successful = good.files.request(upload(&good_target)).unwrap();
+    let good_progress = successful.progress.clone();
+    let bad_progress = failing.progress.clone();
+    assert!(file_result(failing).is_err());
+    assert!(matches!(file_result(successful), Ok(Response::Done)));
+    assert_eq!(good_progress.borrow().bytes, 14);
+    assert_eq!(bad_progress.borrow().bytes, 0);
+    assert_eq!(fs::read(good_target).unwrap(), b"multi-transfer");
+    assert!(!bad_target.exists());
+}
+
+#[test]
+#[ignore = "requires openssh-server, ssh-keygen and permission to launch the fixture with sudo -n"]
 fn localhost_recursive_sftp_and_resume_after_disconnect() {
     use regulus_ssh::files::Resume;
     use std::os::unix::fs::symlink;
