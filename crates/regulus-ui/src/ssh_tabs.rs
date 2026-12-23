@@ -24,6 +24,7 @@ use crate::{
     ssh_files::FilePanel,
     ssh_monitor::Monitor,
     terminal::{Terminal, TerminalInput},
+    terminal_export::TerminalExport,
 };
 
 #[derive(Default)]
@@ -33,6 +34,7 @@ pub struct SshTabs {
     focus: bool,
     client: Option<SshClient>,
     rename: Option<(Uuid, String)>,
+    export: Option<(Uuid, TerminalExport)>,
     multi_exec: Option<MultiExec>,
     unlock_request: Option<Uuid>,
 }
@@ -785,6 +787,7 @@ impl SshTabs {
 
     pub fn has_modal(&self) -> bool {
         self.rename.is_some()
+            || self.export.is_some()
             || self.tabs.iter().any(|tab| {
                 tab.prompt.is_some()
                     || (Some(tab.id) == self.active
@@ -824,7 +827,10 @@ impl SshTabs {
                     self.active == Some(tab.id),
                     status,
                     detail,
-                    focus_action,
+                    design::TabMenu {
+                        focus: focus_action,
+                        terminal_export: true,
+                    },
                 );
                 if clicked {
                     self.active = Some(tab.id);
@@ -867,6 +873,14 @@ impl SshTabs {
                 TabAction::Rename => {
                     self.rename =
                         Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
+                }
+                TabAction::Export => {
+                    self.export = Some((
+                        id,
+                        TerminalExport::new(
+                            tab.alias.as_ref().unwrap_or(&tab.session.name).clone(),
+                        ),
+                    ));
                 }
                 TabAction::Duplicate => {
                     if let Some(dir) = dir
@@ -1087,8 +1101,10 @@ impl SshTabs {
         let Some(id) = self.active else {
             return (false, None);
         };
-        let allow_input =
-            !blocked && self.rename.is_none() && !self.tabs.iter().any(|tab| tab.prompt.is_some());
+        let allow_input = !blocked
+            && self.rename.is_none()
+            && self.export.is_none()
+            && !self.tabs.iter().any(|tab| tab.prompt.is_some());
         if self.multi_exec.is_some() {
             self.multi_exec_workspace(ui, allow_input, *preferences);
             return (true, None);
@@ -1107,6 +1123,18 @@ impl SshTabs {
     }
 
     pub fn prompt(&mut self, ctx: &egui::Context) {
+        if let Some((id, export)) = &mut self.export {
+            if self
+                .tabs
+                .iter()
+                .find(|tab| tab.id == *id)
+                .is_none_or(|tab| export.show(ctx, &tab.terminal))
+            {
+                self.export = None;
+                self.focus = true;
+            }
+            return;
+        }
         if let Some((id, draft)) = &mut self.rename {
             if let Some(save) = design::rename_tab(ctx, *id, draft) {
                 if save && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == *id) {

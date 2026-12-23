@@ -339,10 +339,16 @@ pub enum TabAction {
     Rename,
     Reconnect,
     Focus,
+    Export,
     Close,
 }
 
 pub const TAB_HEIGHT: f32 = 32.0;
+
+pub struct TabMenu<'a> {
+    pub focus: Option<&'a str>,
+    pub terminal_export: bool,
+}
 
 pub fn connection_tab(
     ui: &mut egui::Ui,
@@ -351,7 +357,7 @@ pub fn connection_tab(
     selected: bool,
     status: ConnectionStatus,
     detail: &str,
-    focus_action: Option<&str>,
+    menu: TabMenu<'_>,
 ) -> (bool, Option<TabAction>) {
     let (label, color) = match status {
         ConnectionStatus::Connected => ("Conectado", hex(0x38ab7c)),
@@ -425,7 +431,15 @@ pub fn connection_tab(
                 (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
             ]
             .into_iter()
-            .chain(focus_action.map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)))
+            .chain(
+                menu.focus
+                    .map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)),
+            )
+            .chain(menu.terminal_export.then_some((
+                icons::FLOPPY_DISK,
+                "Salvar saída como .txt…",
+                TabAction::Export,
+            )))
             .chain([(icons::X, "Fechar", TabAction::Close)])
             {
                 if menu_item(ui, icon, label).clicked() {

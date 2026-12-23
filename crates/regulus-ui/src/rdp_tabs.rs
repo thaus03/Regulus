@@ -256,7 +256,10 @@ impl RdpTabs {
                     self.active == Some(tab.id),
                     status,
                     &tab.status,
-                    focus_action,
+                    design::TabMenu {
+                        focus: focus_action,
+                        terminal_export: false,
+                    },
                 );
                 if clicked {
                     select = Some(tab.id);
@@ -282,7 +285,7 @@ impl RdpTabs {
             && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
         {
             match item {
-                TabAction::Close | TabAction::Focus => {}
+                TabAction::Close | TabAction::Focus | TabAction::Export => {}
                 TabAction::Rename => {
                     self.rename =
                         Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))

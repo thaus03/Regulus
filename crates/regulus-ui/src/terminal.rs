@@ -4,9 +4,14 @@ use alacritty_terminal::{
     Term,
     event::{Event, EventListener, WindowSize},
     grid::{Dimensions, Scroll},
-    index::{Direction, Point, Side},
+    index::{Column, Direction, Line, Point, Side},
     selection::{Selection, SelectionType},
-    term::{TermMode, cell::Flags, color::Colors, viewport_to_point},
+    term::{
+        TermMode,
+        cell::{Flags, LineLength},
+        color::Colors,
+        viewport_to_point,
+    },
     vte::ansi::{Color, CursorShape, NamedColor, Processor, Rgb},
 };
 use eframe::egui::{self, Color32, FontId, Key, Modifiers, Pos2, Rect, Vec2};
@@ -65,6 +70,13 @@ pub enum TerminalInput {
     Paste(String),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportScope {
+    Screen,
+    History,
+    Selection,
+}
+
 enum ZoomInput {
     ActiveTab {
         allowed: bool,
@@ -99,6 +111,50 @@ impl Default for Terminal {
 }
 
 impl Terminal {
+    pub fn export_text(&self, scope: ExportScope) -> Option<String> {
+        let mut text = String::new();
+        let grid = self.term.grid();
+        let (start, end) = match scope {
+            ExportScope::Selection => {
+                let mut text = self.term.selection_to_string()?;
+                text.retain(plain_text_character);
+                return (!text.is_empty()).then_some(text);
+            }
+            ExportScope::Screen => {
+                let start = -(grid.display_offset() as i32);
+                (start, start + grid.screen_lines() as i32 - 1)
+            }
+            ExportScope::History => (grid.topmost_line().0, grid.bottommost_line().0),
+        };
+        for line in start..=end {
+            let row = &grid[Line(line)];
+            for column in 0..row.line_length().0 {
+                let cell = &row[Column(column)];
+                if cell
+                    .flags
+                    .intersects(Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER)
+                {
+                    continue;
+                }
+                if plain_text_character(cell.c) {
+                    text.push(cell.c);
+                }
+                text.extend(
+                    cell.zerowidth()
+                        .into_iter()
+                        .flatten()
+                        .copied()
+                        .filter(|&c| plain_text_character(c)),
+                );
+            }
+            if !row[grid.last_column()].flags.contains(Flags::WRAPLINE) {
+                text.push('\n');
+            }
+        }
+        text.truncate(text.trim_end_matches('\n').len());
+        Some(text)
+    }
+
     pub fn restore_size(&mut self, size: Size) {
         if size.cols != self.size.cols || size.rows != self.size.rows {
             self.term.resize(GridSize(size));
@@ -756,6 +812,10 @@ impl Terminal {
     }
 }
 
+fn plain_text_character(character: char) -> bool {
+    character == '\n' || character == '\t' || !character.is_control()
+}
+
 fn terminal_color(value: Color, colors: &Colors, scheme: TerminalColors) -> Color32 {
     let rgb = match value {
         Color::Spec(rgb) => rgb,
@@ -950,6 +1010,43 @@ fn key_bytes(key: Key, modifiers: Modifiers, mode: TermMode) -> Option<Vec<u8>> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exports_only_text_from_the_requested_terminal_range() {
+        let mut terminal = Terminal::default();
+        terminal.restore_size(Size {
+            cols: 8,
+            rows: 2,
+            ..Size::default()
+        });
+        terminal.advance(
+            "antigo\r\n\x1b[31m界e\u{301}\x1b[0m\r\n0123456789".as_bytes(),
+            TerminalColors::Dark,
+        );
+        assert_eq!(
+            terminal.export_text(ExportScope::History).as_deref(),
+            Some("antigo\n界e\u{301}\n0123456789")
+        );
+        assert_eq!(
+            terminal.export_text(ExportScope::Screen).as_deref(),
+            Some("0123456789")
+        );
+        terminal.term.scroll_display(Scroll::Top);
+        assert_eq!(
+            terminal.export_text(ExportScope::Screen).as_deref(),
+            Some("antigo\n界e\u{301}")
+        );
+        assert_eq!(terminal.export_text(ExportScope::Selection), None);
+        terminal.term.selection = Some(Selection::new(
+            SelectionType::Semantic,
+            Point::new(Line(-1), Column(0)),
+            Side::Left,
+        ));
+        assert_eq!(
+            terminal.export_text(ExportScope::Selection).as_deref(),
+            Some("界e\u{301}")
+        );
+    }
 
     fn selection_after_two_clicks(
         text: &str,
