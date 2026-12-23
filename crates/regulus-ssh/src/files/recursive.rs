@@ -69,6 +69,28 @@ fn local_link(metadata: &std::fs::Metadata) -> bool {
     metadata.is_symlink()
 }
 
+async fn upload_source(path: &Path) -> Result<(File, std::fs::Metadata, u32)> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    #[cfg(windows)]
+    options.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    let file = options.open(path).await?;
+    let metadata = file.metadata().await?;
+    if !metadata.is_file() || local_link(&metadata) {
+        return Err(Error::InvalidPath);
+    }
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        metadata.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    Ok((file, metadata, mode))
+}
+
 async fn parents(sftp: &SftpSession, local: &Path, remote: &str) -> Result<()> {
     if remote.contains('\0')
         || remote.split('/').any(|s| s == "..")
@@ -205,9 +227,13 @@ pub(super) async fn transfer(
         if local_link(&meta) || !meta.is_file() {
             return Err(Error::InvalidPath);
         }
-        let (file, total, mode) = local_source(local).await?;
-        let stamp = local_stamp(&file.metadata().await?);
-        (Box::new(file), Some(total), stamp, mode)
+        let (file, metadata, mode) = upload_source(local).await?;
+        (
+            Box::new(file),
+            Some(metadata.len()),
+            local_stamp(&metadata),
+            mode,
+        )
     } else {
         if !remote_destination(sftp, remote)
             .await?
@@ -557,4 +583,22 @@ pub(super) async fn folder(
     }
     items.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(items)
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn upload_open_rejects_a_replacement_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        let target = root.path().join("target");
+        std::fs::write(&source, "source").unwrap();
+        std::fs::write(&target, "target").unwrap();
+        assert!(local_metadata(&source).await.unwrap().unwrap().is_file());
+        std::fs::remove_file(&source).unwrap();
+        std::os::unix::fs::symlink(&target, &source).unwrap();
+        assert!(upload_source(&source).await.is_err());
+    }
 }
