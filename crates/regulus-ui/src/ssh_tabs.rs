@@ -298,7 +298,7 @@ impl Tab {
         let jumps = resolve_jump_hosts(entries, &self.session)
             .map_err(|error| error.to_string())?
             .into_iter()
-            .map(|hop| {
+            .map(|hop| -> Result<Endpoint, StartError> {
                 let resolved = endpoint(hop, entries, vault).map_err(|mut error| {
                     error.message = format!("Salto SSH «{}»: {}", hop.name, error.message);
                     error
