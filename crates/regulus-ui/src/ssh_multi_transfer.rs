@@ -1,10 +1,24 @@
 use std::{collections::HashSet, path::PathBuf};
 
 use eframe::egui;
-use regulus_core::Uuid;
+use regulus_core::{ConnectionSettings, Uuid};
 use regulus_ssh::files::{Client, Command, Protocol, remote_child};
 
 use crate::{design, ssh_files::FilePanel};
+
+pub fn host_label(name: &str, connection: &ConnectionSettings) -> String {
+    let host = &connection.host;
+    let port = connection.port;
+    let address = if host.contains(':') && !host.starts_with('[') {
+        format!("[{host}]:{port}")
+    } else {
+        format!("{host}:{port}")
+    };
+    match &connection.username {
+        Some(username) => format!("{name} · {username}@{address}"),
+        None => format!("{name} · {address}"),
+    }
+}
 
 #[derive(Default)]
 pub struct MultiTransfer {
@@ -108,7 +122,7 @@ impl Host {
 }
 
 impl MultiTransfer {
-    pub fn show(&mut self, ctx: &egui::Context, connected: &[(Uuid, &str)]) -> Option<Batch> {
+    pub fn show(&mut self, ctx: &egui::Context, connected: &[(Uuid, String)]) -> Option<Batch> {
         if !self.open {
             return None;
         }
@@ -154,7 +168,7 @@ impl MultiTransfer {
         modal.inner
     }
 
-    fn select(&mut self, ui: &mut egui::Ui, connected: &[(Uuid, &str)]) {
+    fn select(&mut self, ui: &mut egui::Ui, connected: &[(Uuid, String)]) {
         ui.label("Selecione os hosts SSH conectados que devem receber os arquivos.");
         ui.add_space(6.0);
         ui.columns(2, |cols| {
@@ -212,9 +226,9 @@ impl MultiTransfer {
         for (id, name) in connected {
             ui.separator();
             ui.push_id(id, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     let mut selected = self.selected.contains(id);
-                    if ui.checkbox(&mut selected, *name).changed() {
+                    if ui.checkbox(&mut selected, name).changed() {
                         if selected {
                             self.selected.insert(*id);
                         } else {
@@ -375,6 +389,36 @@ fn commands(sources: &[PathBuf], destination: &str) -> Result<Vec<(String, Comma
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn duplicate_names_are_distinguishable_in_the_selector() {
+        let ctx = egui::Context::default();
+        let mut transfer = MultiTransfer::default();
+        let hosts = [
+            ConnectionSettings {
+                username: Some("deploy".into()),
+                host: "release-a".into(),
+                port: 22,
+            },
+            ConnectionSettings {
+                username: Some("ops".into()),
+                host: "release-b".into(),
+                port: 2222,
+            },
+        ]
+        .map(|connection| (Uuid::new_v4(), host_label("Publicação", &connection)));
+        let output = ctx.run(Default::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| transfer.select(ui, &hosts));
+        });
+        for expected in [
+            "Publicação · deploy@release-a:22",
+            "Publicação · ops@release-b:2222",
+        ] {
+            assert!(output.shapes.iter().any(|shape| {
+                matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == expected)
+            }));
+        }
+    }
 
     #[test]
     fn progress_destination_stays_on_one_line() {

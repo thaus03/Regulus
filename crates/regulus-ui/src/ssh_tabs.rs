@@ -24,7 +24,7 @@ use crate::{
     sessions,
     ssh_files::FilePanel,
     ssh_monitor::Monitor,
-    ssh_multi_transfer::{Batch, Host, MultiTransfer},
+    ssh_multi_transfer::{Batch, Host, MultiTransfer, host_label},
     terminal::{Terminal, TerminalInput},
     terminal_export::TerminalExport,
 };
@@ -1029,7 +1029,11 @@ impl SshTabs {
             .tabs
             .iter()
             .filter(|tab| tab.connected())
-            .map(|tab| (tab.id, tab.alias.as_deref().unwrap_or(&tab.session.name)))
+            .filter_map(|tab| {
+                let connection = &tab.file_route.as_ref()?.last()?.connection;
+                let name = tab.alias.as_deref().unwrap_or(&tab.session.name);
+                Some((tab.id, host_label(name, connection)))
+            })
             .collect::<Vec<_>>();
         if let Some(Batch {
             sources,
