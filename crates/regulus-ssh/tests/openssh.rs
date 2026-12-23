@@ -47,7 +47,13 @@ fn username() -> String {
     String::from_utf8(output.stdout).unwrap().trim().into()
 }
 
-fn start_server(dir: &Path, username: &str, next_hop: Option<u16>, tunnels: bool) -> (Sshd, u16) {
+fn start_server(
+    dir: &Path,
+    username: &str,
+    next_hop: Option<u16>,
+    tunnels: bool,
+    sftp_args: &str,
+) -> (Sshd, u16) {
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
@@ -102,9 +108,9 @@ fn start_server(dir: &Path, username: &str, next_hop: Option<u16>, tunnels: bool
                 "GatewayPorts=no",
                 "-o",
                 "LogLevel=VERBOSE",
-                "-o",
-                "Subsystem=sftp internal-sftp",
             ])
+            .arg("-o")
+            .arg(format!("Subsystem=sftp internal-sftp{sftp_args}"))
             .args(forwarding)
             .stdin(Stdio::null())
             .spawn()
@@ -363,7 +369,7 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
     make_key(&root.join("user"), PASSPHRASE);
     let user = username();
     assert_ne!(user, "root", "run the test as a non-root login user");
-    let (_server, port) = start_server(root, &user, None, false);
+    let (_server, port) = start_server(root, &user, None, false, "");
     let client = SshClient::new().unwrap();
     let paths = KnownHosts {
         openssh: None,
@@ -485,9 +491,18 @@ fn wait_for_monitor(connection: &mut Connection) {
 }
 
 fn jump_fixture(dir: &Path, username: &str, next_hop: Option<u16>) -> (Sshd, Endpoint) {
+    sftp_fixture(dir, username, next_hop, "")
+}
+
+fn sftp_fixture(
+    dir: &Path,
+    username: &str,
+    next_hop: Option<u16>,
+    sftp_args: &str,
+) -> (Sshd, Endpoint) {
     make_key(&dir.join("host"), "");
     make_key(&dir.join("user"), PASSPHRASE);
-    let (server, port) = start_server(dir, username, next_hop, false);
+    let (server, port) = start_server(dir, username, next_hop, false, sftp_args);
     let endpoint = Endpoint {
         shared_key: None,
         prompt_for_password: false,
@@ -587,7 +602,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
 
     let dir = tempfile::tempdir().unwrap();
     let root = dir.path();
-    let (_server, endpoint) = jump_fixture(root, &username(), None);
+    let (_server, endpoint) = sftp_fixture(root, &username(), None, " -u 027 -P setstat,fsetstat");
     let port = endpoint.settings.connection.port;
     let client = SshClient::new().unwrap();
     let connect = || {
@@ -667,17 +682,26 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
             else {
                 panic!("expected file transfer");
             };
+            assert_eq!(
+                fs::metadata(&remote).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
+            fs::set_permissions(&remote, fs::Permissions::from_mode(0o600)).unwrap();
             request(
                 &connection,
                 FileCommand::SftpTransfer {
                     local,
-                    remote,
+                    remote: remote.clone(),
                     upload,
                     resume,
                     overwrite: true,
                 },
             )
             .unwrap();
+            assert_eq!(
+                fs::metadata(remote).unwrap().permissions().mode() & 0o777,
+                0o640
+            );
         }
     }
     assert!(!remote.join("source-link").exists());
@@ -799,7 +823,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
                 .expect("remote partial");
             let metadata = fs::metadata(&partial).unwrap();
             assert!(metadata.len() >= checkpoint);
-            assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+            assert_eq!(metadata.permissions().mode() & 0o777, 0o640);
             // Drop any unacknowledged tail to exercise the exact-offset resume path.
             fs::OpenOptions::new()
                 .write(true)
@@ -815,7 +839,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
         if read_only {
             assert_eq!(
                 fs::metadata(&target).unwrap().permissions().mode() & 0o777,
-                0o400
+                0o640
             );
         }
         fs::remove_file(target).unwrap();
@@ -1027,7 +1051,7 @@ fn check_tunnels(via_jump: bool) {
     make_key(&root.join("host_rsa"), "");
     make_key(&root.join("user"), "");
     let user = username();
-    let (_server, ssh_port) = start_server(root, &user, None, true);
+    let (_server, ssh_port) = start_server(root, &user, None, true, "");
     let jump_dir = via_jump.then(|| tempfile::tempdir().unwrap());
     let (jump_server, jumps) = match &jump_dir {
         Some(dir) => {
