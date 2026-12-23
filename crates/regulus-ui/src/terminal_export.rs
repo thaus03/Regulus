@@ -46,43 +46,47 @@ impl TerminalExport {
                     self.scope = ExportScope::Screen;
                 }
                 let modal = design::modal(ctx, id).show(ctx, |ui| {
-                    ui.set_width(448.0);
+                    ui.set_width((ctx.content_rect().width() - 32.0).clamp(1.0, 448.0));
                     let close = design::dialog_heading(ui, icons::FLOPPY_DISK, "Salvar saída como .txt", "TERMINAL SSH");
-                    ui.label(format!("Escolha o que salvar da sessão {}.", self.name));
-                    ui.add_space(8.0);
-                    ui.strong("Conteúdo");
-                    for (scope, label, detail) in [
-                        (ExportScope::Screen, "Tela visível", "Somente o conteúdo visível no terminal."),
-                        (ExportScope::History, "Histórico completo", "Todo o histórico disponível, incluindo a tela atual."),
-                        (ExportScope::Selection, "Seleção", "Somente o trecho já selecionado no terminal da aba."),
-                    ] {
-                        let selected = self.scope == scope;
-                        let visual = if selected { ui.visuals().selection } else {
-                            egui::style::Selection { bg_fill: ui.visuals().extreme_bg_color, stroke: ui.visuals().widgets.inactive.bg_stroke }
-                        };
-                        egui::Frame::new()
-                            .fill(visual.bg_fill)
-                            .stroke(visual.stroke)
-                            .corner_radius(5)
-                            .inner_margin(egui::Margin::symmetric(8, 3))
-                            .show(ui, |ui| {
-                                ui.set_width(ui.available_width());
-                                ui.add_enabled_ui(scope != ExportScope::Selection || has_selection, |ui| {
-                                    let text = egui::RichText::new(format!("{label}\n{detail}"));
-                                    if ui.radio(selected, text).clicked() {
-                                        self.scope = scope;
-                                    }
+                    let footer_height = ui.spacing().interact_size.y + 24.0;
+                    let body_height = (ctx.content_rect().height() - ui.min_rect().height() - footer_height - 32.0).max(1.0);
+                    egui::ScrollArea::vertical().max_height(body_height).auto_shrink([false, true]).show(ui, |ui| {
+                        ui.label(format!("Escolha o que salvar da sessão {}.", self.name));
+                        ui.add_space(8.0);
+                        ui.strong("Conteúdo");
+                        for (scope, label, detail) in [
+                            (ExportScope::Screen, "Tela visível", "Somente o conteúdo visível no terminal."),
+                            (ExportScope::History, "Histórico completo", "Todo o histórico disponível, incluindo a tela atual."),
+                            (ExportScope::Selection, "Seleção", "Somente o trecho já selecionado no terminal da aba."),
+                        ] {
+                            let selected = self.scope == scope;
+                            let visual = if selected { ui.visuals().selection } else {
+                                egui::style::Selection { bg_fill: ui.visuals().extreme_bg_color, stroke: ui.visuals().widgets.inactive.bg_stroke }
+                            };
+                            egui::Frame::new()
+                                .fill(visual.bg_fill)
+                                .stroke(visual.stroke)
+                                .corner_radius(5)
+                                .inner_margin(egui::Margin::symmetric(8, 3))
+                                .show(ui, |ui| {
+                                    ui.set_width(ui.available_width());
+                                    ui.add_enabled_ui(scope != ExportScope::Selection || has_selection, |ui| {
+                                        let text = egui::RichText::new(format!("{label}\n{detail}"));
+                                        if ui.radio(selected, text).clicked() {
+                                            self.scope = scope;
+                                        }
+                                    });
                                 });
-                            });
-                    }
-                    ui.add_space(8.0);
-                    ui.strong("Nome sugerido");
-                    ui.add(design::input(egui::TextEdit::singleline(&mut self.filename)
-                        .font(egui::TextStyle::Monospace)
-                        .interactive(false)
-                        .desired_width(f32::INFINITY)));
-                    ui.add_space(4.0);
-                    ui.weak("Texto puro em UTF-8, sem cores nem sequências de controle. Na próxima etapa, escolha onde salvar; um arquivo existente só será substituído após confirmação.");
+                        }
+                        ui.add_space(8.0);
+                        ui.strong("Nome sugerido");
+                        ui.add(design::input(egui::TextEdit::singleline(&mut self.filename)
+                            .font(egui::TextStyle::Monospace)
+                            .interactive(false)
+                            .desired_width(f32::INFINITY)));
+                        ui.add_space(4.0);
+                        ui.weak("Texto puro em UTF-8, sem cores nem sequências de controle. Na próxima etapa, escolha onde salvar; um arquivo existente só será substituído após confirmação.");
+                    });
                     ui.separator();
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let choose = ui.add(design::primary(ui, "Escolher destino…")).clicked();
@@ -210,6 +214,33 @@ fn write_text(path: &Path, text: &str, overwrite: bool) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn destination_button_is_visible_in_a_short_window() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let terminal = Terminal::default();
+        let mut dialog = TerminalExport::new("Gateway".into());
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(700.0, 320.0));
+        let mut draw = || {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert!(!dialog.show(ctx, &terminal));
+                },
+            )
+        };
+        draw();
+        let output = draw();
+        assert!(output.shapes.iter().any(|shape| {
+            matches!(&shape.shape, egui::Shape::Text(text)
+                if text.galley.text() == "Escolher destino…"
+                && screen.intersect(shape.clip_rect).contains_rect(text.visual_bounding_rect()))
+        }));
+    }
 
     #[test]
     fn export_never_overwrites_without_confirmation() {
