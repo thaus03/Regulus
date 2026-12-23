@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ptr,
     sync::{
         Arc, Mutex,
@@ -109,6 +110,7 @@ struct Capture {
     root: HWND,
     pending: SyncSender<Packet>,
     overflow: Arc<AtomicBool>,
+    workspace_keys: RefCell<WorkspaceKeys>,
 }
 
 struct HookCapture {
@@ -136,6 +138,11 @@ struct Packet {
 struct ShortcutState {
     left_ctrl_press: Option<u32>,
     right_alt_is_altgr: Option<bool>,
+}
+
+#[derive(Default)]
+struct WorkspaceKeys {
+    local_by_scan: BTreeMap<u16, bool>,
 }
 
 #[derive(Default)]
@@ -254,6 +261,7 @@ impl SessionCapture {
                     root,
                     pending: send.clone(),
                     overflow: overflow.clone(),
+                    workspace_keys: RefCell::default(),
                 },
                 worker: worker.clone(),
                 diagnostics: diagnostics.clone(),
@@ -308,6 +316,7 @@ impl Worker {
                             root: root as HWND,
                             pending: send,
                             overflow,
+                            workspace_keys: RefCell::default(),
                         },
                         worker: worker.clone(),
                         diagnostics: stats.clone(),
@@ -462,7 +471,7 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 let local = shortcuts.is_local_shortcut(packet, key_down);
                 state.shortcuts.set(shortcuts);
                 if local
-                    || workspace_shortcut(
+                    || state.keys.workspace_keys.borrow_mut().route_local(
                         packet,
                         state.worker.focus_mode.load(Ordering::Relaxed),
                         key_down,
@@ -525,7 +534,7 @@ fn on_window_key(message: &MSG) -> bool {
             }) else {
                 return false;
             };
-            if workspace_shortcut(
+            if state.keys.workspace_keys.borrow_mut().route_local(
                 packet,
                 state.worker.focus_mode.load(Ordering::Relaxed),
                 key_down,
@@ -625,6 +634,27 @@ fn workspace_shortcut(packet: Packet, focused: bool, down: impl Fn(VIRTUAL_KEY) 
         VK_F11 => down(VK_SHIFT),
         VK_RIGHT => focused && down(VK_SHIFT),
         _ => focused && !down(VK_SHIFT),
+    }
+}
+
+impl WorkspaceKeys {
+    fn route_local(
+        &mut self,
+        packet: Packet,
+        focused: bool,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        if !matches!(packet.vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT | VK_RIGHT) {
+            return false;
+        }
+        if packet.pressed {
+            *self
+                .local_by_scan
+                .entry(packet.scan)
+                .or_insert_with(|| workspace_shortcut(packet, focused, down))
+        } else {
+            self.local_by_scan.remove(&packet.scan).unwrap_or(false)
+        }
     }
 }
 
@@ -754,6 +784,7 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
     use windows_sys::Win32::UI::WindowsAndMessaging::LLKHF_INJECTED;
 
     #[test]
@@ -779,9 +810,10 @@ mod tests {
             time: 0,
         };
         let ctrl = |key| key == VK_CONTROL;
-        assert!(!workspace_shortcut(page_down, true, |_| false));
-        assert!(workspace_shortcut(page_down, true, ctrl));
-        assert!(!workspace_shortcut(
+        let mut keys = WorkspaceKeys::default();
+        assert!(!keys.route_local(page_down, true, |_| false));
+        assert!(!keys.route_local(page_down, true, ctrl));
+        assert!(!keys.route_local(
             Packet {
                 pressed: false,
                 ..page_down
@@ -789,6 +821,64 @@ mod tests {
             true,
             ctrl
         ));
+        assert!(keys.route_local(page_down, true, ctrl));
+    }
+
+    #[test]
+    fn native_focus_toggle_sends_two_complete_presses_to_egui() {
+        let mut keys = WorkspaceKeys::default();
+        let ctrl_shift = |key| matches!(key, VK_CONTROL | VK_SHIFT);
+        let press = Packet {
+            vk: VK_F11,
+            scan: 0x57,
+            pressed: true,
+            time: 0,
+        };
+        let release = Packet {
+            pressed: false,
+            ..press
+        };
+        let ctx = egui::Context::default();
+        for focused in [false, true] {
+            assert!(keys.route_local(press, focused, ctrl_shift));
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::F11,
+                        physical_key: Some(egui::Key::F11),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert!(ctx.input(|input| input.events.iter().any(|event| matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::F11,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    ))))
+                },
+            );
+            assert!(keys.route_local(release, !focused, |_| false));
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::F11,
+                        physical_key: Some(egui::Key::F11),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| assert!(!ctx.input(|input| input.key_down(egui::Key::F11))),
+            );
+        }
     }
 
     #[test]
