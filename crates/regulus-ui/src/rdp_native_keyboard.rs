@@ -1,5 +1,6 @@
 use std::{
     cell::{Cell, RefCell},
+    collections::BTreeMap,
     ptr,
     sync::{
         Arc, Mutex,
@@ -26,9 +27,9 @@ use windows_sys::Win32::{
         Input::{
             KeyboardAndMouse::{
                 GetAsyncKeyState, VIRTUAL_KEY, VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_ESCAPE, VK_F4,
-                VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NUMLOCK,
-                VK_PACKET, VK_PAUSE, VK_RCONTROL, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SCROLL,
-                VK_SHIFT, VK_TAB,
+                VK_F11, VK_INSERT, VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_NEXT,
+                VK_NUMLOCK, VK_PACKET, VK_PAUSE, VK_PRIOR, VK_RCONTROL, VK_RIGHT, VK_RMENU,
+                VK_RSHIFT, VK_RWIN, VK_SCROLL, VK_SHIFT, VK_TAB,
             },
             RAWINPUTDEVICE, RIDEV_REMOVE, RegisterRawInputDevices,
         },
@@ -94,6 +95,7 @@ struct Worker {
     stopped: AtomicBool,
     installed: AtomicBool,
     rearm_requested: AtomicBool,
+    focus_mode: AtomicBool,
 }
 
 struct SessionCapture {
@@ -108,6 +110,7 @@ struct Capture {
     root: HWND,
     pending: SyncSender<Packet>,
     overflow: Arc<AtomicBool>,
+    workspace_keys: RefCell<WorkspaceKeys>,
 }
 
 struct HookCapture {
@@ -138,6 +141,11 @@ struct ShortcutState {
 }
 
 #[derive(Default)]
+struct WorkspaceKeys {
+    local_by_scan: BTreeMap<u16, bool>,
+}
+
+#[derive(Default)]
 struct Keys {
     held: std::collections::BTreeSet<u16>,
     surrogate: Option<u16>,
@@ -151,7 +159,7 @@ pub enum Input {
 }
 
 impl Keyboard {
-    pub fn enable(&mut self, window: HWND) -> bool {
+    pub fn enable(&mut self, window: HWND, focus_mode: bool) -> bool {
         let root = unsafe { GetAncestor(window, GA_ROOT) };
         if !is_foreground(root) {
             self.disable();
@@ -170,12 +178,9 @@ impl Keyboard {
             self.disable();
             self.capture = Some(SessionCapture::start(window, root, &self.diagnostics));
         }
-        self.capture
-            .as_ref()
-            .unwrap()
-            .worker
-            .installed
-            .load(Ordering::Relaxed)
+        let worker = &self.capture.as_ref().unwrap().worker;
+        worker.focus_mode.store(focus_mode, Ordering::Relaxed);
+        worker.installed.load(Ordering::Relaxed)
     }
 
     pub fn disable(&mut self) {
@@ -256,6 +261,7 @@ impl SessionCapture {
                     root,
                     pending: send.clone(),
                     overflow: overflow.clone(),
+                    workspace_keys: RefCell::default(),
                 },
                 worker: worker.clone(),
                 diagnostics: diagnostics.clone(),
@@ -310,6 +316,7 @@ impl Worker {
                             root: root as HWND,
                             pending: send,
                             overflow,
+                            workspace_keys: RefCell::default(),
                         },
                         worker: worker.clone(),
                         diagnostics: stats.clone(),
@@ -463,7 +470,13 @@ unsafe extern "system" fn on_key(code: i32, wparam: WPARAM, lparam: LPARAM) -> L
                 let mut shortcuts = state.shortcuts.get();
                 let local = shortcuts.is_local_shortcut(packet, key_down);
                 state.shortcuts.set(shortcuts);
-                if local {
+                if local
+                    || state.keys.workspace_keys.borrow_mut().route_local(
+                        packet,
+                        state.worker.focus_mode.load(Ordering::Relaxed),
+                        key_down,
+                    )
+                {
                     return false;
                 }
                 let queued =
@@ -521,6 +534,13 @@ fn on_window_key(message: &MSG) -> bool {
             }) else {
                 return false;
             };
+            if state.keys.workspace_keys.borrow_mut().route_local(
+                packet,
+                state.worker.focus_mode.load(Ordering::Relaxed),
+                key_down,
+            ) {
+                return false;
+            }
             let queued = state.keys.enqueue(packet);
             if queued {
                 state.diagnostics.window.fetch_add(1, Ordering::Relaxed);
@@ -598,6 +618,44 @@ fn updates_local_state(vk: VIRTUAL_KEY) -> bool {
 
 fn key_down(key: VIRTUAL_KEY) -> bool {
     (unsafe { GetAsyncKeyState(i32::from(key)) }) < 0
+}
+
+fn workspace_shortcut(packet: Packet, focused: bool, down: impl Fn(VIRTUAL_KEY) -> bool) -> bool {
+    if !packet.pressed
+        || !matches!(packet.vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT | VK_RIGHT)
+        || !down(VK_CONTROL)
+        || down(VK_MENU)
+        || down(VK_LWIN)
+        || down(VK_RWIN)
+    {
+        return false;
+    }
+    match packet.vk {
+        VK_F11 => down(VK_SHIFT),
+        VK_RIGHT => focused && down(VK_SHIFT),
+        _ => focused && !down(VK_SHIFT),
+    }
+}
+
+impl WorkspaceKeys {
+    fn route_local(
+        &mut self,
+        packet: Packet,
+        focused: bool,
+        down: impl Fn(VIRTUAL_KEY) -> bool,
+    ) -> bool {
+        if !matches!(packet.vk, VK_F11 | VK_TAB | VK_PRIOR | VK_NEXT | VK_RIGHT) {
+            return false;
+        }
+        if packet.pressed {
+            *self
+                .local_by_scan
+                .entry(packet.scan)
+                .or_insert_with(|| workspace_shortcut(packet, focused, down))
+        } else {
+            self.local_by_scan.remove(&packet.scan).unwrap_or(false)
+        }
+    }
 }
 
 impl ShortcutState {
@@ -726,7 +784,102 @@ impl Keys {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui;
     use windows_sys::Win32::UI::WindowsAndMessaging::LLKHF_INJECTED;
+
+    #[test]
+    fn native_next_tab_shortcut_is_local_only_in_focus_mode() {
+        let ctrl_shift = |key| matches!(key, VK_CONTROL | VK_SHIFT);
+        let right = Packet {
+            vk: VK_RIGHT,
+            scan: 0xe04d,
+            pressed: true,
+            time: 0,
+        };
+        assert!(workspace_shortcut(right, true, ctrl_shift));
+        assert!(!workspace_shortcut(right, false, ctrl_shift));
+        assert!(!workspace_shortcut(right, true, |key| key == VK_CONTROL));
+    }
+
+    #[test]
+    fn native_focus_shortcut_does_not_consume_a_remote_key_release() {
+        let page_down = Packet {
+            vk: VK_NEXT,
+            scan: 0xe051,
+            pressed: true,
+            time: 0,
+        };
+        let ctrl = |key| key == VK_CONTROL;
+        let mut keys = WorkspaceKeys::default();
+        assert!(!keys.route_local(page_down, true, |_| false));
+        assert!(!keys.route_local(page_down, true, ctrl));
+        assert!(!keys.route_local(
+            Packet {
+                pressed: false,
+                ..page_down
+            },
+            true,
+            ctrl
+        ));
+        assert!(keys.route_local(page_down, true, ctrl));
+    }
+
+    #[test]
+    fn native_focus_toggle_sends_two_complete_presses_to_egui() {
+        let mut keys = WorkspaceKeys::default();
+        let ctrl_shift = |key| matches!(key, VK_CONTROL | VK_SHIFT);
+        let press = Packet {
+            vk: VK_F11,
+            scan: 0x57,
+            pressed: true,
+            time: 0,
+        };
+        let release = Packet {
+            pressed: false,
+            ..press
+        };
+        let ctx = egui::Context::default();
+        for focused in [false, true] {
+            assert!(keys.route_local(press, focused, ctrl_shift));
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::F11,
+                        physical_key: Some(egui::Key::F11),
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::CTRL | egui::Modifiers::SHIFT,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| {
+                    assert!(ctx.input(|input| input.events.iter().any(|event| matches!(
+                        event,
+                        egui::Event::Key {
+                            key: egui::Key::F11,
+                            pressed: true,
+                            repeat: false,
+                            ..
+                        }
+                    ))))
+                },
+            );
+            assert!(keys.route_local(release, !focused, |_| false));
+            let _ = ctx.run(
+                egui::RawInput {
+                    events: vec![egui::Event::Key {
+                        key: egui::Key::F11,
+                        physical_key: Some(egui::Key::F11),
+                        pressed: false,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    ..Default::default()
+                },
+                |ctx| assert!(!ctx.input(|input| input.key_down(egui::Key::F11))),
+            );
+        }
+    }
 
     #[test]
     fn window_fallback_preserves_keypad_positions_without_taking_main_keys() {
@@ -768,7 +921,7 @@ mod tests {
     #[test]
     fn missing_window_does_not_activate_native_capture() {
         let mut keyboard = Keyboard::default();
-        assert!(!keyboard.enable(ptr::null_mut()));
+        assert!(!keyboard.enable(ptr::null_mut(), false));
         assert!(keyboard.take_input().is_empty());
     }
 
@@ -856,7 +1009,7 @@ mod tests {
         let wait_for_install = |keyboard: &mut Keyboard, expected_installs| {
             let deadline = std::time::Instant::now() + Duration::from_secs(2);
             while std::time::Instant::now() < deadline {
-                if keyboard.enable(window.0)
+                if keyboard.enable(window.0, false)
                     && keyboard.diagnostics.installs.load(Ordering::Relaxed) >= expected_installs
                 {
                     return;

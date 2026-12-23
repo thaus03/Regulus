@@ -41,6 +41,7 @@ struct Certificate {
 }
 
 struct TabInput<'a> {
+    compact: bool,
     allowed: bool,
     system_client_confirmation: &'a mut Option<RdpSettings>,
     #[cfg(windows)]
@@ -211,11 +212,16 @@ impl RdpTabs {
     }
 
     pub fn blocks_shortcuts(&self) -> bool {
+        self.has_modal() || self.tabs.iter().any(|tab| tab.input_active)
+    }
+
+    pub fn has_modal(&self) -> bool {
         self.rename.is_some()
             || self.system_client_confirmation.is_some()
-            || self.tabs.iter().any(|tab| {
-                tab.certificate.is_some() || tab.password_prompt.is_some() || tab.input_active
-            })
+            || self
+                .tabs
+                .iter()
+                .any(|tab| tab.certificate.is_some() || tab.password_prompt.is_some())
     }
 
     pub fn poll(&mut self, ctx: &egui::Context) {
@@ -230,10 +236,8 @@ impl RdpTabs {
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: Option<&Path>,
-    ) -> bool {
-        if self.tabs.is_empty() {
-            return false;
-        }
+        focus_action: Option<&str>,
+    ) -> (bool, bool) {
         let mut action = None;
         let mut select = None;
         for tab in &self.tabs {
@@ -252,6 +256,7 @@ impl RdpTabs {
                     self.active == Some(tab.id),
                     status,
                     &tab.status,
+                    focus_action,
                 );
                 if clicked {
                     select = Some(tab.id);
@@ -267,11 +272,17 @@ impl RdpTabs {
                 self.active = None;
             }
         }
+        if let Some((id, TabAction::Focus)) = action {
+            if self.active != Some(id) {
+                self.select(id);
+            }
+            return (true, true);
+        }
         if let Some((id, item)) = action
             && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
         {
             match item {
-                TabAction::Close => {}
+                TabAction::Close | TabAction::Focus => {}
                 TabAction::Rename => {
                     self.rename =
                         Some((id, tab.alias.as_ref().unwrap_or(&tab.session.name).clone()))
@@ -285,7 +296,7 @@ impl RdpTabs {
                         let session = session.clone();
                         self.hide();
                         self.open(ui.ctx(), session, entries, vault, dir);
-                        return true;
+                        return (true, false);
                     }
                 }
                 TabAction::Reconnect => {
@@ -305,7 +316,7 @@ impl RdpTabs {
         if let Some(id) = select {
             self.select(id);
         }
-        select.is_some()
+        (select.is_some(), false)
     }
 
     pub fn workspace(
@@ -314,6 +325,7 @@ impl RdpTabs {
         entries: &[Entry],
         vault: Option<&Vault>,
         blocked: bool,
+        compact: bool,
     ) -> bool {
         let allow_input = !blocked
             && self.rename.is_none()
@@ -335,6 +347,7 @@ impl RdpTabs {
                 entries,
                 vault,
                 TabInput {
+                    compact,
                     allowed: allow_input,
                     system_client_confirmation: &mut self.system_client_confirmation,
                     #[cfg(windows)]
@@ -785,6 +798,7 @@ impl Tab {
         entries: &[Entry],
         vault: Option<&Vault>,
         TabInput {
+            compact,
             allowed: allow_input,
             system_client_confirmation,
             #[cfg(windows)]
@@ -799,27 +813,29 @@ impl Tab {
         let mut focus_canvas = false;
         #[cfg(not(any(windows, target_os = "linux")))]
         let focus_canvas = false;
-        ui.horizontal(|ui| {
-            ui.label(&self.status);
-            if let Some(details) = &self.error_details {
-                ui.label("Detalhes").on_hover_text(details);
-            }
-            restart = self.connection.is_none() && ui.button("Reconectar").clicked();
-            fallback = ui.button("Abrir no cliente do sistema").clicked();
-            if self.connected && allow_input {
-                let share = ui.button("Enviar área de transferência");
-                share_clipboard = share.clicked();
-                toolbar_key_activation = share_clipboard && activated_without_pointer(&share);
-                #[cfg(any(windows, target_os = "linux"))]
-                {
-                    let ime = ui.checkbox(&mut self.use_ime, "IME local");
-                    #[cfg(windows)]
-                    let ime = ime.on_hover_text(self.native_keyboard.diagnostic());
-                    focus_canvas = ime.changed();
-                    toolbar_key_activation |= focus_canvas && activated_without_pointer(&ime);
+        if !compact || !self.connected {
+            ui.horizontal(|ui| {
+                ui.label(&self.status);
+                if let Some(details) = &self.error_details {
+                    ui.label("Detalhes").on_hover_text(details);
                 }
-            }
-        });
+                restart = self.connection.is_none() && ui.button("Reconectar").clicked();
+                fallback = ui.button("Abrir no cliente do sistema").clicked();
+                if self.connected && allow_input {
+                    let share = ui.button("Enviar área de transferência");
+                    share_clipboard = share.clicked();
+                    toolbar_key_activation = share_clipboard && activated_without_pointer(&share);
+                    #[cfg(any(windows, target_os = "linux"))]
+                    {
+                        let ime = ui.checkbox(&mut self.use_ime, "IME local");
+                        #[cfg(windows)]
+                        let ime = ime.on_hover_text(self.native_keyboard.diagnostic());
+                        focus_canvas = ime.changed();
+                        toolbar_key_activation |= focus_canvas && activated_without_pointer(&ime);
+                    }
+                }
+            });
+        }
         if fallback {
             let result = match sessions::locate(entries, self.session.id, None) {
                 Some((_, Entry::Session(session)))
@@ -890,7 +906,12 @@ impl Tab {
             self.release_input();
             return;
         };
-        let (canvas, response) = ui.allocate_exact_size(space, egui::Sense::click_and_drag());
+        let (_, canvas) = ui.allocate_space(space);
+        let response = ui.interact(
+            canvas,
+            ui.make_persistent_id(("rdp-canvas", self.id)),
+            egui::Sense::click_and_drag(),
+        );
         let fit = (canvas.width() / f32::from(remote.width))
             .min(canvas.height() / f32::from(remote.height));
         let rect = egui::Rect::from_center_size(
@@ -935,7 +956,7 @@ impl Tab {
                 self.native_keyboard.disable();
                 false
             } else {
-                self.native_keyboard.enable(native_window)
+                self.native_keyboard.enable(native_window, compact)
             };
             let changed = self.native_active != native;
             if changed {
@@ -1426,7 +1447,7 @@ mod tests {
                 egui::ColorImage::filled([2, 2], egui::Color32::BLACK),
                 Default::default(),
             ));
-            let mut draw = |input| {
+            let mut draw = |input, compact| {
                 let _ = ctx.run(input, |ctx| {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         tabs.tabs[0].show(
@@ -1435,6 +1456,7 @@ mod tests {
                             &[],
                             None,
                             TabInput {
+                                compact,
                                 allowed: true,
                                 system_client_confirmation: &mut tabs.system_client_confirmation,
                                 #[cfg(windows)]
@@ -1446,19 +1468,22 @@ mod tests {
                 tabs.blocks_shortcuts()
             };
 
-            assert!(!draw(egui::RawInput::default()));
+            assert!(!draw(egui::RawInput::default(), false));
             let pos = egui::pos2(100.0, 100.0);
-            assert!(draw(egui::RawInput {
-                events: [true, false]
-                    .map(|pressed| egui::Event::PointerButton {
-                        pos,
-                        button,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    })
-                    .into(),
-                ..Default::default()
-            }));
+            assert!(draw(
+                egui::RawInput {
+                    events: [true, false]
+                        .map(|pressed| egui::Event::PointerButton {
+                            pos,
+                            button,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        })
+                        .into(),
+                    ..Default::default()
+                },
+                false
+            ));
             let modifiers = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
             for event in [
                 egui::Event::Key {
@@ -1474,13 +1499,21 @@ mod tests {
                     modifiers,
                 },
             ] {
-                assert!(draw(egui::RawInput {
-                    modifiers,
-                    events: vec![egui::Event::PointerMoved(pos), event],
-                    ..Default::default()
-                }));
-                draw(egui::RawInput::default());
+                assert!(draw(
+                    egui::RawInput {
+                        modifiers,
+                        events: vec![egui::Event::PointerMoved(pos), event],
+                        ..Default::default()
+                    },
+                    false
+                ));
+                draw(egui::RawInput::default(), false);
                 assert_eq!(ctx.zoom_factor(), 1.0);
+            }
+            let canvas = ctx.memory(|memory| memory.focused()).unwrap();
+            for compact in [true, false] {
+                assert!(draw(egui::RawInput::default(), compact));
+                assert!(ctx.memory(|memory| memory.has_focus(canvas)));
             }
         }
     }
