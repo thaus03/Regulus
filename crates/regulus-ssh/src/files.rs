@@ -275,7 +275,7 @@ async fn open_channel(
         match request {
             ChannelRequest::Sftp => channel.request_subsystem(true, "sftp").await?,
             #[cfg(feature = "scp")]
-            ChannelRequest::Exec(command) => channel.exec(true, command).await?,
+            ChannelRequest::Exec(ref command) => channel.exec(true, command.as_bytes()).await?,
         }
         while let Some(message) = channel.wait().await {
             match message {
