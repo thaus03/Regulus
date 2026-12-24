@@ -13,8 +13,7 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Entry, Session, SessionTarget};
-use uuid::Uuid;
+use regulus_core::{Entry, Session, SessionTarget, Uuid};
 
 use crate::design::{self, icons};
 
