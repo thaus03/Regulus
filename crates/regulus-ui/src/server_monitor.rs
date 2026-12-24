@@ -380,7 +380,8 @@ fn ping(address: SocketAddr, budget: Duration, stop: &AtomicBool) -> Ping {
     let Some(mut command) = system_ping() else {
         return Ping::Unavailable;
     };
-    let deadline = Instant::now() + budget;
+    let started = Instant::now();
+    let deadline = started + budget;
     let Ok(mut child) = command
         .arg(ping_address(address))
         .stdin(Stdio::null())
@@ -403,14 +404,12 @@ fn ping(address: SocketAddr, budget: Duration, stop: &AtomicBool) -> Ping {
                 if let Some(mut stdout) = child.stdout.take() {
                     let _ = stdout.read_to_end(&mut output);
                 }
-                if let Some(latency) = ping_latency(&String::from_utf8_lossy(&output)) {
-                    return Ping::Reply(latency);
-                }
-                return if status.success() || status.code() == Some(1) {
-                    Ping::NoReply
-                } else {
-                    Ping::Unavailable
-                };
+                return ping_result(
+                    status.code(),
+                    &String::from_utf8_lossy(&output),
+                    started.elapsed(),
+                    cfg!(windows) && address.is_ipv4(),
+                );
             }
             Ok(None) => thread::sleep(remaining.min(Duration::from_millis(25))),
             Err(_) => {
@@ -419,6 +418,17 @@ fn ping(address: SocketAddr, budget: Duration, stop: &AtomicBool) -> Ping {
                 return Ping::Unavailable;
             }
         }
+    }
+}
+
+fn ping_result(code: Option<i32>, output: &str, elapsed: Duration, require_ttl: bool) -> Ping {
+    match code {
+        Some(0) if !require_ttl || output.contains("TTL=") => Ping::Reply(
+            ping_latency(output)
+                .unwrap_or_else(|| format!("~{:.1} ms", elapsed.as_secs_f64() * 1000.0)),
+        ),
+        Some(0 | 1) => Ping::NoReply,
+        _ => Ping::Unavailable,
     }
 }
 
@@ -545,6 +555,32 @@ mod tests {
         assert_eq!(
             ping_latency("Reply from 192.0.2.1: Destination host unreachable."),
             None
+        );
+    }
+
+    #[test]
+    fn windows_ipv4_requires_success_and_ttl_but_not_an_english_rtt_unit() {
+        let rtt = Duration::from_millis(17);
+        let localized = "Ответ от 127.0.0.1: число байт=32 время<1мс TTL=128";
+        assert_eq!(ping_latency(localized), None);
+        assert_eq!(
+            ping_result(Some(0), localized, rtt, true),
+            Ping::Reply("~17.0 ms".into())
+        );
+        assert_eq!(ping_result(Some(1), localized, rtt, true), Ping::NoReply);
+        assert_eq!(
+            ping_result(
+                Some(0),
+                "Reply from 192.0.2.1: Destination host unreachable.",
+                rtt,
+                true
+            ),
+            Ping::NoReply
+        );
+        let ipv6 = "Resposta de ::1: tempo<1ms";
+        assert_eq!(
+            ping_result(Some(0), ipv6, rtt, false),
+            Ping::Reply("<1 ms".into())
         );
     }
 }
