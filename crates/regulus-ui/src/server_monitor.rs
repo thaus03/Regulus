@@ -269,9 +269,9 @@ fn probe(host: &str, port: u16, start: Instant, stop: &AtomicBool) -> Sample {
         .into_iter()
         .flatten()
         .collect();
-    let (ping, port) = if let Some(address) = addresses.first() {
+    let (ping, port) = if !addresses.is_empty() {
         thread::scope(|scope| {
-            let ping = scope.spawn(|| ping(address.ip(), stop));
+            let ping = scope.spawn(|| ping_addresses(&addresses, stop, ping));
             let port = tcp(&addresses, stop);
             (ping.join().unwrap_or(Ping::Unavailable), port)
         })
@@ -285,18 +285,51 @@ fn probe(host: &str, port: u16, start: Instant, stop: &AtomicBool) -> Sample {
     }
 }
 
-fn tcp(addresses: &[SocketAddr], stop: &AtomicBool) -> Port {
+fn try_addresses<T>(
+    addresses: &[SocketAddr],
+    stop: &AtomicBool,
+    mut attempt: impl FnMut(SocketAddr, Duration) -> Option<T>,
+) -> Option<T> {
     let deadline = Instant::now() + PROBE_TIMEOUT;
-    for address in addresses {
+    for (index, &address) in addresses.iter().enumerate() {
         let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() || stop.load(Ordering::Relaxed) {
+        let budget = remaining / (addresses.len() - index) as u32;
+        if budget.is_zero() || stop.load(Ordering::Relaxed) {
             break;
         }
-        if TcpStream::connect_timeout(address, remaining).is_ok() {
-            return Port::Open;
+        if let Some(reply) = attempt(address, budget) {
+            return Some(reply);
         }
     }
-    Port::NoConnection
+    None
+}
+
+fn tcp(addresses: &[SocketAddr], stop: &AtomicBool) -> Port {
+    try_addresses(addresses, stop, |address, budget| {
+        TcpStream::connect_timeout(&address, budget)
+            .ok()
+            .map(|_| Port::Open)
+    })
+    .unwrap_or(Port::NoConnection)
+}
+
+fn ping_addresses(
+    addresses: &[SocketAddr],
+    stop: &AtomicBool,
+    mut attempt: impl FnMut(IpAddr, Duration, &AtomicBool) -> Ping,
+) -> Ping {
+    let mut fallback = Ping::Unavailable;
+    try_addresses(addresses, stop, |address, budget| {
+        match attempt(address.ip(), budget, stop) {
+            reply @ Ping::Reply(_) => Some(reply),
+            Ping::NoReply => {
+                fallback = Ping::NoReply;
+                None
+            }
+            Ping::Unavailable => None,
+        }
+    })
+    .unwrap_or(fallback)
 }
 
 #[cfg(windows)]
@@ -331,13 +364,14 @@ fn system_ping() -> Option<Command> {
     Some(command)
 }
 
-fn ping(ip: IpAddr, stop: &AtomicBool) -> Ping {
+fn ping(ip: IpAddr, budget: Duration, stop: &AtomicBool) -> Ping {
     if stop.load(Ordering::Relaxed) {
         return Ping::Unavailable;
     }
     let Some(mut command) = system_ping() else {
         return Ping::Unavailable;
     };
+    let deadline = Instant::now() + budget;
     let Ok(mut child) = command
         .arg(ip.to_string())
         .stdin(Stdio::null())
@@ -347,9 +381,9 @@ fn ping(ip: IpAddr, stop: &AtomicBool) -> Ping {
     else {
         return Ping::Unavailable;
     };
-    let deadline = Instant::now() + PROBE_TIMEOUT;
     loop {
-        if stop.load(Ordering::Relaxed) || Instant::now() >= deadline {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if stop.load(Ordering::Relaxed) || remaining.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
             return Ping::NoReply;
@@ -369,7 +403,7 @@ fn ping(ip: IpAddr, stop: &AtomicBool) -> Ping {
                     Ping::Unavailable
                 };
             }
-            Ok(None) => thread::sleep(Duration::from_millis(25)),
+            Ok(None) => thread::sleep(remaining.min(Duration::from_millis(25))),
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
@@ -456,6 +490,30 @@ mod tests {
         assert_eq!(tcp(&[address], &stop), Port::Open);
         stop.store(true, Ordering::Relaxed);
         assert_eq!(tcp(&[address], &stop), Port::NoConnection);
+    }
+
+    #[test]
+    fn probes_fall_back_in_order_without_spending_the_whole_budget_on_the_first_address() {
+        let stop = AtomicBool::new(false);
+        let closed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addresses = [closed.local_addr().unwrap(), listener.local_addr().unwrap()];
+        drop(closed);
+        assert_eq!(tcp(&addresses[..1], &stop), Port::NoConnection);
+        assert_eq!(tcp(&addresses, &stop), Port::Open);
+        let addresses = ["127.0.0.2:22".parse::<SocketAddr>().unwrap(), addresses[1]];
+        let mut attempts = Vec::new();
+        let reply = ping_addresses(&addresses, &stop, |ip, budget, _| {
+            attempts.push(ip);
+            if ip == addresses[0].ip() {
+                assert!(budget <= PROBE_TIMEOUT / 2, "{budget:?}");
+                Ping::NoReply
+            } else {
+                Ping::Reply("0.1 ms".into())
+            }
+        });
+        assert_eq!(attempts, addresses.map(|address| address.ip()));
+        assert_eq!(reply, Ping::Reply("0.1 ms".into()));
     }
 
     #[test]
