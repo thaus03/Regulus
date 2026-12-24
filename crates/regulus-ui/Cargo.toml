@@ -68,4 +68,4 @@ winit = { version = "0.30", default-features = false }
 [target.'cfg(target_os = "linux")'.dependencies]
 tokio = { version = "1", features = ["rt", "time"] }
 x11rb = { version = "0.13", features = ["xkb"] }
-zbus = "4.4"
+zbus = "6.8"
