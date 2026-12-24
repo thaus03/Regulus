@@ -460,7 +460,7 @@ impl RegulusApp {
                                     .1,
                             )
                             .show_ui(ui, |ui| {
-                                for (filter, label) in ProtocolFilter::CHOICES {
+                                for &(filter, label) in ProtocolFilter::CHOICES {
                                     ui.selectable_value(&mut self.protocol_filter, filter, label);
                                 }
                             });
@@ -588,11 +588,17 @@ impl RegulusApp {
                         ui.horizontal(|ui| {
                             for session in row {
                                 let (pill, icon) = sessions::protocol(session);
-                                let connection = session.target.connection();
-                                let mut address = connection.host.clone();
-                                if let Some(username) = &connection.username {
-                                    address = format!("{username}@{address}");
-                                }
+                                let address = if let Some(connection) = session.target.connection()
+                                {
+                                    match &connection.username {
+                                        Some(username) => format!("{username}@{}", connection.host),
+                                        None => connection.host.clone(),
+                                    }
+                                } else if let SessionTarget::Wsl(settings) = &session.target {
+                                    settings.distro.clone()
+                                } else {
+                                    String::new()
+                                };
                                 let card = sessions::card(
                                     ui,
                                     egui::vec2(width, 77.0),
@@ -1158,6 +1164,19 @@ impl RegulusApp {
                         self.vault.as_ref(),
                         dir,
                     );
+                }
+                SessionTarget::Wsl(_) => {
+                    #[cfg(windows)]
+                    {
+                        self.rdp.hide();
+                        self.ssh
+                            .open(ctx, session.clone(), &self.config.entries, None, dir);
+                    }
+                    #[cfg(not(windows))]
+                    {
+                        self.error =
+                            Some("Sessões WSL locais estão disponíveis apenas no Windows.".into());
+                    }
                 }
             }
         }
@@ -2017,11 +2036,11 @@ fn show_import_entries(ui: &mut egui::Ui, entries: &[Entry]) {
                     .show(ui, |ui| show_import_entries(ui, &folder.entries));
             }
             Entry::Session(session) => {
-                let protocol = match session.target {
-                    SessionTarget::Ssh(_) => "SSH",
-                    SessionTarget::Rdp(_) => "RDP",
+                let (protocol, _) = sessions::protocol(session);
+                let Some(connection) = session.target.connection() else {
+                    ui.label(format!("{protocol} · {}", session.name));
+                    continue;
                 };
-                let connection = session.target.connection();
                 let host = &connection.host;
                 let destination = if host.contains(':') && !host.starts_with('[') {
                     format!("[{host}]:{}", connection.port)
@@ -2273,7 +2292,7 @@ mod tests {
             assert!(session.named_credential_id.is_none());
             assert!(session.prompt_for_password);
             assert_eq!(
-                session.target.connection().username.as_deref(),
+                session.target.connection().unwrap().username.as_deref(),
                 Some("alice")
             );
             if let SessionTarget::Rdp(settings) = &session.target {
@@ -2301,7 +2320,7 @@ mod tests {
         };
         let original = app.config.clone();
         jump.target = SessionTarget::Rdp(RdpSettings {
-            connection: jump.target.connection().clone(),
+            connection: jump.target.connection().unwrap().clone(),
             domain: None,
         });
         let editor = SessionEditor::new(None, Some(&jump));

@@ -65,6 +65,16 @@ pub struct Session {
 pub enum SessionTarget {
     Ssh(SshSettings),
     Rdp(RdpSettings),
+    Wsl(WslSettings),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WslSettings {
+    pub distro: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub username: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub directory: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -243,10 +253,11 @@ pub struct ConnectionSettings {
 }
 
 impl SessionTarget {
-    pub fn connection(&self) -> &ConnectionSettings {
+    pub fn connection(&self) -> Option<&ConnectionSettings> {
         match self {
-            Self::Ssh(settings) => &settings.connection,
-            Self::Rdp(settings) => &settings.connection,
+            Self::Ssh(settings) => Some(&settings.connection),
+            Self::Rdp(settings) => Some(&settings.connection),
+            Self::Wsl(_) => None,
         }
     }
 }
