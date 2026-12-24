@@ -18,6 +18,7 @@ use crate::{
     instance::Activation,
     preferences::{Preferences, load_theme, save_theme},
     rdp_tabs::RdpTabs,
+    server_monitor::{self, ServerMonitor},
     sessions::{self, ProtocolFilter, TreeAction},
     ssh_tabs::SshTabs,
     vault_dialog::VaultDialog,
@@ -52,6 +53,7 @@ pub struct RegulusApp {
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
+    server_monitor: Option<ServerMonitor>,
     focus_mode: bool,
 }
 
@@ -554,7 +556,13 @@ impl RegulusApp {
                                         false,
                                     )
                                     .with_menu(ui, |ui| {
-                                        sessions::entry_menu(ui, folder.id, true, &mut action)
+                                        sessions::entry_menu(
+                                            ui,
+                                            folder.id,
+                                            true,
+                                            false,
+                                            &mut action,
+                                        )
                                     });
                                     if card.clicked() {
                                         self.folder = Some(folder.id);
@@ -609,7 +617,13 @@ impl RegulusApp {
                                     self.selected == Some(session.id),
                                 )
                                 .with_menu(ui, |ui| {
-                                    sessions::entry_menu(ui, session.id, false, &mut action)
+                                    sessions::entry_menu(
+                                        ui,
+                                        session.id,
+                                        false,
+                                        session.target.connection().is_some(),
+                                        &mut action,
+                                    )
                                 });
                                 if card.double_clicked() {
                                     action = Some(TreeAction::Connect(session.id));
@@ -664,6 +678,14 @@ impl RegulusApp {
             TreeAction::Connect(id) => {
                 self.selected = Some(id);
                 self.connect(ctx, id);
+            }
+            TreeAction::Monitor(id) => {
+                if let Some((_, Entry::Session(session))) =
+                    sessions::locate(&self.config.entries, id, None)
+                    && let Some(target) = server_monitor::Target::from_session(session)
+                {
+                    self.monitor_server(ctx, target);
+                }
             }
             TreeAction::Edit(id) => {
                 let Some((parent, entry)) = sessions::locate(&self.config.entries, id, None) else {
@@ -1138,6 +1160,13 @@ impl RegulusApp {
             }
         }
         Ok(())
+    }
+
+    fn monitor_server(&mut self, ctx: &egui::Context, target: server_monitor::Target) {
+        match ServerMonitor::open(ctx, target) {
+            Ok(monitor) => self.server_monitor = Some(monitor),
+            Err(error) => self.error = Some(error),
+        }
     }
 
     fn connect(&mut self, ctx: &egui::Context, id: Uuid) {
@@ -1675,7 +1704,8 @@ impl RegulusApp {
                 || self.vault_dialog.is_some()
                 || self.credential_catalog.is_some()
                 || self.help.is_some()
-                || self.settings.is_some(),
+                || self.settings.is_some()
+                || self.server_monitor.is_some(),
             self.focus_mode,
         ) {
             return;
@@ -1688,6 +1718,7 @@ impl RegulusApp {
                 || self.credential_catalog.is_some()
                 || self.help.is_some()
                 || self.settings.is_some()
+                || self.server_monitor.is_some()
                 || self.rdp.blocks_shortcuts(),
             &mut self.preferences,
             self.focus_mode,
@@ -1714,6 +1745,7 @@ impl RegulusApp {
             || self.settings.is_some()
             || self.vault_dialog.is_some()
             || self.credential_catalog.is_some()
+            || self.server_monitor.is_some()
             || ctx.memory(|memory| memory.top_modal_layer().is_some())
     }
 
@@ -1820,6 +1852,9 @@ impl eframe::App for RegulusApp {
             );
         }
         panel.show(ctx, |ui| self.show_workspace(ui));
+        if let Some(target) = server_monitor::take_request(ctx) {
+            self.monitor_server(ctx, target);
+        }
 
         if let Some(id) = self.ssh.take_unlock_request() {
             self.ssh_after_unlock = Some(id);
@@ -1864,9 +1899,17 @@ impl eframe::App for RegulusApp {
             && self.credential_catalog.is_none()
             && self.help.is_none()
             && self.settings.is_none()
+            && self.server_monitor.is_none()
             && !self.rdp.prompt(ctx, &mut self.error)
         {
             self.ssh.prompt(ctx);
+        }
+        if self
+            .server_monitor
+            .as_mut()
+            .is_some_and(|monitor| monitor.show(ctx))
+        {
+            self.server_monitor = None;
         }
         let blocked = blocked || self.shortcuts_blocked(ctx);
         match ctx.input_mut(|input| take_shortcut(&mut input.events, blocked || compact)) {

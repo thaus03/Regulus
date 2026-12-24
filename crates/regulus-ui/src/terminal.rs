@@ -240,6 +240,7 @@ impl Terminal {
         &mut self,
         ui: &mut egui::Ui,
         error: &str,
+        session: &regulus_core::Session,
         allow_input: bool,
         preferences: Preferences,
     ) -> bool {
@@ -282,8 +283,14 @@ impl Terminal {
                         .color(text),
                 );
                 ui.label(message);
-                ui.add_enabled(allow_input, crate::design::primary(ui, "Reconectar"))
-                    .clicked()
+                ui.horizontal(|ui| {
+                    let reconnect = ui
+                        .add_enabled(allow_input, crate::design::primary(ui, "Reconectar"))
+                        .clicked();
+                    crate::server_monitor::monitor_button(ui, session, allow_input);
+                    reconnect
+                })
+                .inner
             },
         )
         .inner

@@ -822,7 +822,12 @@ impl Tab {
                 if let Some(details) = &self.error_details {
                     ui.label("Detalhes").on_hover_text(details);
                 }
-                restart = self.connection.is_none() && ui.button("Reconectar").clicked();
+                if self.connection.is_none() {
+                    restart = ui
+                        .add_enabled(allow_input, egui::Button::new("Reconectar"))
+                        .clicked();
+                    crate::server_monitor::monitor_button(ui, &self.session, allow_input);
+                }
                 fallback = ui.button("Abrir no cliente do sistema").clicked();
                 if self.connected && allow_input {
                     let share = ui.button("Enviar área de transferência");

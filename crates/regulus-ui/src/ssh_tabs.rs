@@ -454,14 +454,19 @@ impl Tab {
     ) -> bool {
         let reconnect = if let Status::Closed(error) = &self.status {
             if !self.terminal.has_output() {
-                return self
-                    .terminal
-                    .show_disconnected(ui, error, allow_input, *preferences);
+                return self.terminal.show_disconnected(
+                    ui,
+                    error,
+                    &self.session,
+                    allow_input,
+                    *preferences,
+                );
             }
             ui.horizontal(|ui| {
                 let reconnect = ui
                     .add_enabled(allow_input, egui::Button::new("Reconectar"))
                     .clicked();
+                crate::server_monitor::monitor_button(ui, &self.session, allow_input);
                 ui.add(egui::Label::new(error).truncate())
                     .on_hover_text(error);
                 reconnect
