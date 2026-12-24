@@ -13,7 +13,8 @@ use std::{
 };
 
 use eframe::egui;
-use regulus_core::{Session, SessionTarget};
+use regulus_core::{Entry, Session, SessionTarget};
+use uuid::Uuid;
 
 use crate::design::{self, icons};
 
@@ -21,7 +22,6 @@ const INTERVAL: Duration = Duration::from_secs(3);
 const PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 const HISTORY: usize = 8;
 
-#[derive(Clone)]
 pub struct Target {
     name: String,
     host: String,
@@ -31,7 +31,14 @@ pub struct Target {
 }
 
 impl Target {
-    pub fn from_session(session: &Session) -> Option<Self> {
+    pub fn from_saved(entries: &[Entry], id: Uuid) -> Option<Self> {
+        let (_, Entry::Session(session)) = crate::sessions::locate(entries, id, None)? else {
+            return None;
+        };
+        Self::from_session(session)
+    }
+
+    fn from_session(session: &Session) -> Option<Self> {
         let (connection, protocol, uses_jump) = match &session.target {
             SessionTarget::Ssh(settings) => {
                 (&settings.connection, "SSH", !settings.jump_hosts.is_empty())
@@ -58,19 +65,14 @@ pub fn monitor_button(ui: &mut egui::Ui, session: &Session, enabled: bool) {
         && ui
             .add_enabled(enabled, egui::Button::new("Monitorar"))
             .clicked()
-        && let Some(target) = Target::from_session(session)
     {
         ui.ctx()
-            .data_mut(|data| data.insert_temp(request_id(), target));
+            .data_mut(|data| data.insert_temp(request_id(), session.id));
     }
 }
 
-pub fn take_request(ctx: &egui::Context) -> Option<Target> {
-    ctx.data_mut(|data| {
-        let target = data.get_temp(request_id());
-        data.remove::<Target>(request_id());
-        target
-    })
+pub fn take_request(ctx: &egui::Context) -> Option<Uuid> {
+    ctx.data_mut(|data| data.remove_temp(request_id()))
 }
 
 #[derive(Debug, PartialEq)]
@@ -398,6 +400,49 @@ fn ping_latency(output: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::net::TcpListener;
+
+    #[test]
+    fn monitor_request_resolves_an_edited_host_and_port_from_the_saved_session() {
+        let config = regulus_core::Config::from_toml(
+            r#"
+            [[entries]]
+            kind = "session"
+            id = "d3d871b6-ef42-4a7f-9137-bf559c4c50fa"
+            name = "Test"
+            [entries.target]
+            protocol = "ssh"
+            host = "old.example.test"
+            port = 22
+            [entries.target.auth]
+            auth_method = "agent"
+        "#,
+        )
+        .unwrap();
+        let mut saved = config.entries;
+        let Entry::Session(tab_session) = saved[0].clone() else {
+            unreachable!();
+        };
+        let Entry::Session(session) = &mut saved[0] else {
+            unreachable!();
+        };
+        let SessionTarget::Ssh(settings) = &mut session.target else {
+            unreachable!();
+        };
+        settings.connection.host = "new.example.test".into();
+        settings.connection.port = 2222;
+        let ctx = egui::Context::default();
+        ctx.data_mut(|data| data.insert_temp(request_id(), tab_session.id));
+        let id = take_request(&ctx).unwrap();
+        let stale = Target::from_session(&tab_session).unwrap();
+        assert_eq!((stale.host.as_str(), stale.port), ("old.example.test", 22));
+        let target = Target::from_saved(&saved, id).unwrap();
+        assert_eq!(
+            (target.host.as_str(), target.port),
+            ("new.example.test", 2222)
+        );
+        assert!(Target::from_saved(&[], id).is_none());
+        assert!(take_request(&ctx).is_none());
+    }
 
     #[test]
     fn tcp_reports_a_listener_disappearing_and_returning() {

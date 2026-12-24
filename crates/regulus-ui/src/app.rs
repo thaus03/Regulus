@@ -680,12 +680,7 @@ impl RegulusApp {
                 self.connect(ctx, id);
             }
             TreeAction::Monitor(id) => {
-                if let Some((_, Entry::Session(session))) =
-                    sessions::locate(&self.config.entries, id, None)
-                    && let Some(target) = server_monitor::Target::from_session(session)
-                {
-                    self.monitor_server(ctx, target);
-                }
+                self.monitor_server(ctx, id);
             }
             TreeAction::Edit(id) => {
                 let Some((parent, entry)) = sessions::locate(&self.config.entries, id, None) else {
@@ -1162,7 +1157,12 @@ impl RegulusApp {
         Ok(())
     }
 
-    fn monitor_server(&mut self, ctx: &egui::Context, target: server_monitor::Target) {
+    fn monitor_server(&mut self, ctx: &egui::Context, id: Uuid) {
+        let Some(target) = server_monitor::Target::from_saved(&self.config.entries, id) else {
+            self.error =
+                Some("O cadastro deste host não está mais disponível para monitoramento.".into());
+            return;
+        };
         match ServerMonitor::open(ctx, target) {
             Ok(monitor) => self.server_monitor = Some(monitor),
             Err(error) => self.error = Some(error),
@@ -1852,8 +1852,8 @@ impl eframe::App for RegulusApp {
             );
         }
         panel.show(ctx, |ui| self.show_workspace(ui));
-        if let Some(target) = server_monitor::take_request(ctx) {
-            self.monitor_server(ctx, target);
+        if let Some(id) = server_monitor::take_request(ctx) {
+            self.monitor_server(ctx, id);
         }
 
         if let Some(id) = self.ssh.take_unlock_request() {
