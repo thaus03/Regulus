@@ -15,6 +15,7 @@ mod rdp_layout;
 mod rdp_native_keyboard;
 mod rdp_tabs;
 mod secret_input;
+mod server_monitor;
 mod sessions;
 mod ssh_files;
 mod ssh_monitor;

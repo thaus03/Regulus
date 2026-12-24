@@ -9,6 +9,7 @@ pub enum TreeAction {
     AddFolder(Option<Uuid>),
     Select(Uuid),
     Connect(Uuid),
+    Monitor(Uuid),
     Edit(Uuid),
     Duplicate(Uuid),
     Delete(Uuid),
@@ -90,7 +91,13 @@ pub fn folder_query<'a>(name: &str, query: &'a str) -> &'a str {
     if name_matches(name, query) { "" } else { query }
 }
 
-pub fn entry_menu(ui: &mut egui::Ui, id: Uuid, folder: bool, action: &mut Option<TreeAction>) {
+pub fn entry_menu(
+    ui: &mut egui::Ui,
+    id: Uuid,
+    folder: bool,
+    monitorable: bool,
+    action: &mut Option<TreeAction>,
+) {
     ui.set_min_width(210.0);
     if folder {
         new_menu(ui, Some(id), action);
@@ -98,6 +105,15 @@ pub fn entry_menu(ui: &mut egui::Ui, id: Uuid, folder: bool, action: &mut Option
     }
     if !folder {
         action_button(ui, icons::PLAY, "Conectar", TreeAction::Connect(id), action);
+    }
+    if monitorable {
+        action_button(
+            ui,
+            icons::ACTIVITY,
+            "Monitorar",
+            TreeAction::Monitor(id),
+            action,
+        );
     }
     action_button(
         ui,
