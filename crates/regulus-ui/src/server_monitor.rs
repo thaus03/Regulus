@@ -1,7 +1,7 @@
 use std::{
     collections::VecDeque,
     io::Read,
-    net::{IpAddr, SocketAddr, TcpStream, ToSocketAddrs},
+    net::{SocketAddr, TcpStream, ToSocketAddrs},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -316,11 +316,11 @@ fn tcp(addresses: &[SocketAddr], stop: &AtomicBool) -> Port {
 fn ping_addresses(
     addresses: &[SocketAddr],
     stop: &AtomicBool,
-    mut attempt: impl FnMut(IpAddr, Duration, &AtomicBool) -> Ping,
+    mut attempt: impl FnMut(SocketAddr, Duration, &AtomicBool) -> Ping,
 ) -> Ping {
     let mut fallback = Ping::Unavailable;
     try_addresses(addresses, stop, |address, budget| {
-        match attempt(address.ip(), budget, stop) {
+        match attempt(address, budget, stop) {
             reply @ Ping::Reply(_) => Some(reply),
             Ping::NoReply => {
                 fallback = Ping::NoReply;
@@ -364,7 +364,16 @@ fn system_ping() -> Option<Command> {
     Some(command)
 }
 
-fn ping(ip: IpAddr, budget: Duration, stop: &AtomicBool) -> Ping {
+fn ping_address(address: SocketAddr) -> String {
+    match address {
+        SocketAddr::V6(address) if address.scope_id() != 0 => {
+            format!("{}%{}", address.ip(), address.scope_id())
+        }
+        address => address.ip().to_string(),
+    }
+}
+
+fn ping(address: SocketAddr, budget: Duration, stop: &AtomicBool) -> Ping {
     if stop.load(Ordering::Relaxed) {
         return Ping::Unavailable;
     }
@@ -373,7 +382,7 @@ fn ping(ip: IpAddr, budget: Duration, stop: &AtomicBool) -> Ping {
     };
     let deadline = Instant::now() + budget;
     let Ok(mut child) = command
-        .arg(ip.to_string())
+        .arg(ping_address(address))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -503,17 +512,24 @@ mod tests {
         assert_eq!(tcp(&addresses, &stop), Port::Open);
         let addresses = ["127.0.0.2:22".parse::<SocketAddr>().unwrap(), addresses[1]];
         let mut attempts = Vec::new();
-        let reply = ping_addresses(&addresses, &stop, |ip, budget, _| {
-            attempts.push(ip);
-            if ip == addresses[0].ip() {
+        let reply = ping_addresses(&addresses, &stop, |address, budget, _| {
+            attempts.push(address);
+            if address == addresses[0] {
                 assert!(budget <= PROBE_TIMEOUT / 2, "{budget:?}");
                 Ping::NoReply
             } else {
                 Ping::Reply("0.1 ms".into())
             }
         });
-        assert_eq!(attempts, addresses.map(|address| address.ip()));
+        assert_eq!(attempts, addresses);
         assert_eq!(reply, Ping::Reply("0.1 ms".into()));
+    }
+
+    #[test]
+    fn ping_argument_preserves_the_ipv6_scope_without_adding_a_port() {
+        assert_eq!(ping_address("[fe80::1%3]:22".parse().unwrap()), "fe80::1%3");
+        assert_eq!(ping_address("[::1]:22".parse().unwrap()), "::1");
+        assert_eq!(ping_address("127.0.0.1:22".parse().unwrap()), "127.0.0.1");
     }
 
     #[test]
