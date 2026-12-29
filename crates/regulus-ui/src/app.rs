@@ -743,8 +743,13 @@ impl RegulusApp {
         let id = egui::Id::new("session_action");
         let importing = matches!(dialog, Dialog::Import(_));
         let deleting = matches!(dialog, Dialog::Delete { .. });
+        let editing_folder = matches!(dialog, Dialog::Folder { .. });
         let editing_host = matches!(dialog, Dialog::Session(_));
-        let modal = if editing_host {
+        let modal = if editing_folder {
+            design::modal_with_popups(ctx, id).frame(
+                egui::Frame::popup(&ctx.style()).inner_margin(egui::Margin::symmetric(16, 10)),
+            )
+        } else if editing_host {
             design::modal_with_popups(ctx, id)
         } else if importing {
             design::modal(ctx, id)
@@ -756,6 +761,9 @@ impl RegulusApp {
             if importing {
                 ui.set_width(ctx.content_rect().width().min(540.0) - 24.0);
                 ui.spacing_mut().item_spacing.y = 6.0;
+            } else if editing_folder {
+                ui.set_width(ctx.content_rect().width().min(412.0) - 34.0);
+                ui.spacing_mut().item_spacing.y = 3.0;
             } else if deleting {
                 ui.set_width(ctx.content_rect().width().min(412.0) - 32.0);
             } else {
@@ -861,11 +869,21 @@ impl RegulusApp {
                         "Nova pasta"
                     });
                     ui.label("Nome");
-                    ui.add(design::input(egui::TextEdit::singleline(name)));
+                    let width = ui.available_width();
+                    ui.add(design::input(egui::TextEdit::singleline(name).desired_width(width)));
                     ui.label("Credencial padrão");
                     let vault = self.vault.as_ref();
                     let selected = default_credential_id.and_then(|id| crate::credentials::lookup(vault, id).ok());
-                    egui::ComboBox::from_id_salt("folder-credential")
+                    let menu_height = (ctx.content_rect().height() - 264.0).clamp(48.0, 144.0);
+                    let credentials = egui::ComboBox::from_id_salt("folder-credential")
+                        .width(width)
+                        .height(menu_height)
+                        .truncate()
+                        .popup_style(egui::style::StyleModifier::new(|style| {
+                            egui::containers::menu::menu_style(style);
+                            style.spacing.interact_size.y = 24.0;
+                            style.spacing.item_spacing.y = 4.0;
+                        }))
                         .selected_text(selected.map_or(if default_credential_id.is_some() { "Credencial do cofre" } else { "Sem padrão" }, |credential| credential.name.as_str()))
                         .show_ui(ui, |ui| {
                             ui.selectable_value(default_credential_id, None, "Sem padrão");
@@ -876,7 +894,12 @@ impl RegulusApp {
                             } else {
                                 ui.weak("Abra o cofre para escolher outra credencial.");
                             }
+                            ui.min_size().y.min(menu_height)
                         });
+                    if let Some(height) = credentials.inner {
+                        let frame_height = egui::Frame::popup(ui.style()).total_margin().sum().y;
+                        ui.add_space(height + frame_height + ui.spacing().item_spacing.y);
+                    }
                     "Salvar"
                 }
                 Dialog::Delete { name, .. } => {
@@ -898,7 +921,7 @@ impl RegulusApp {
                 (save, cancel, vault)
             };
             let layout = egui::Layout::right_to_left(egui::Align::Center);
-            if importing || deleting || editing_host {
+            if importing || deleting || editing_host || editing_folder {
                 let height = if importing {
                     40.0
                 } else {
@@ -2114,6 +2137,43 @@ fn update_entry(siblings: &mut Vec<Entry>, existing: Option<Uuid>, entry: Entry)
 mod tests {
     use super::*;
     use regulus_core::{ConnectionSettings, RdpSettings, SshAuth, SshSettings};
+
+    #[test]
+    fn folder_dialog_fits_the_minimum_window_with_validation() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            dialog: Some(Dialog::Folder {
+                parent: None,
+                existing: None,
+                name: String::new(),
+                default_credential_id: None,
+            }),
+            dialog_error: Some("Informe o nome da pasta.".into()),
+            ..Default::default()
+        };
+        for size in [egui::vec2(480.0, 320.0), egui::vec2(960.0, 600.0)] {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut rect = None;
+            for _ in 0..3 {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.show_dialog(ctx);
+                        rect = ctx
+                            .read_response(egui::Id::new("session_action"))
+                            .map(|response| response.rect);
+                    },
+                );
+            }
+            let rect = rect.expect("folder dialog should be visible");
+            assert!(screen.contains_rect(rect), "{rect:?}");
+            assert!(rect.width() <= 412.0 && rect.height() < 280.0, "{rect:?}");
+        }
+    }
 
     #[test]
     fn delete_confirmation_stays_compact() {
