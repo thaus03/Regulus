@@ -112,7 +112,7 @@ Clique na área remota para enviar teclado e mouse. O tamanho da aba determina a
 - Encaminhamento X11 e tunelamento SSH em sprints futuras.
 - Assistente de IA integrado ao terminal, a avaliar após a estabilização do aplicativo.
 
-As decisões de arquitetura estão em [`docs/adr/`](docs/adr/). Licença [MIT](LICENSE).
+As decisões de arquitetura estão em [`docs/adr/`](docs/adr/). Para mudanças de interface, veja o [guia de design](docs/design.md). Licença [MIT](LICENSE).
 
 A interface utiliza [Inter](crates/regulus-ui/assets/fonts/Inter-OFL.txt),
 [JetBrains Mono](crates/regulus-ui/assets/fonts/JetBrainsMono-OFL.txt) e
