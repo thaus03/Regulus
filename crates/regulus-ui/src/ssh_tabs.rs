@@ -409,8 +409,17 @@ impl Tab {
             &destination,
             entries,
         )?);
-        let same_route = self.file_route.as_ref() == Some(&file_route);
-        if self.file_route.is_some() && !same_route {
+        let same_terminal_route = self.file_route.as_ref().is_some_and(|previous| {
+            previous
+                .iter()
+                .map(|endpoint| &endpoint.connection)
+                .eq(file_route.iter().map(|endpoint| &endpoint.connection))
+        });
+        if self
+            .file_route
+            .as_ref()
+            .is_some_and(|old| old != &file_route)
+        {
             self.files.changed_server();
         }
         self.file_route = Some(file_route);
@@ -424,7 +433,7 @@ impl Tab {
         };
         let ctx = ctx.clone();
         let size = self.terminal.size;
-        if same_route {
+        if same_terminal_route {
             self.terminal.reset_preserving_history();
         } else {
             self.terminal.reset_for_connection();
@@ -2504,6 +2513,48 @@ mod tests {
                 .export_text(ExportScope::History)
                 .as_deref(),
             Some("")
+        );
+    }
+
+    #[test]
+    fn reconnect_keeps_history_after_the_key_file_moves() {
+        use crate::preferences::TerminalColors;
+        use crate::terminal::ExportScope;
+
+        let ctx = egui::Context::default();
+        let mut tabs = multi_exec_tabs(1);
+        let dir = tempfile::tempdir().unwrap();
+        let id = tabs.tabs[0].id;
+        let SessionTarget::Ssh(settings) = &mut tabs.tabs[0].session.target else {
+            unreachable!();
+        };
+        settings.connection.host = "127.0.0.1".into();
+        settings.connection.port = 0;
+        settings.connection.username = Some("tester".into());
+        settings.auth = SshAuth::Key {
+            key_path: dir.path().join("old-key"),
+        };
+        assert!(tabs.start_tab(&ctx, id, &[], None, dir.path()));
+        tabs.tabs[0]
+            .terminal
+            .advance(b"previous output", TerminalColors::Dark);
+
+        let mut current = tabs.tabs[0].session.clone();
+        let SessionTarget::Ssh(settings) = &mut current.target else {
+            unreachable!();
+        };
+        settings.auth = SshAuth::Key {
+            key_path: dir.path().join("moved-key"),
+        };
+        tabs.reconnect(&ctx, id, &[Entry::Session(current)], None, dir.path());
+
+        assert!(matches!(tabs.tabs[0].status, Status::Connecting));
+        assert_eq!(
+            tabs.tabs[0]
+                .terminal
+                .export_text(ExportScope::History)
+                .as_deref(),
+            Some("previous output")
         );
     }
 
