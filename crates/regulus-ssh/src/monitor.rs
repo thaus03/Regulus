@@ -189,10 +189,10 @@ async fn collect(
 impl Sample {
     fn rates(&mut self, current: &Counters, previous: &Counters, seconds: f64) {
         self.cpu_percent = delta(current.cpu, previous.cpu).and_then(|(busy, total)| {
-            (total > 0 && busy <= total).then(|| 100.0 * (busy as f32 / total as f32))
+            (total > 0 && busy <= total).then_some(100.0 * (busy as f32 / total as f32))
         });
         self.network = delta(current.network, previous.network).and_then(|(down, up)| {
-            (seconds > 0.0).then(|| (down as f64 / seconds, up as f64 / seconds))
+            (seconds > 0.0).then_some((down as f64 / seconds, up as f64 / seconds))
         });
     }
 }

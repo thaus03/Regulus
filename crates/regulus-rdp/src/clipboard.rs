@@ -123,6 +123,79 @@ pub(crate) fn unavailable_reason(ready: bool, text: &str) -> Option<&'static str
     }
 }
 
+pub(crate) enum ClipboardAction {
+    Advertise,
+    Acknowledged(bool),
+    RemoteOffer { has_formats: bool, has_text: bool },
+    Provide(ClipboardFormatId),
+    Receive(Option<String>),
+    DenyFile(u32),
+}
+
+#[derive(Default)]
+pub(crate) struct Clipboard {
+    pub actions: Vec<ClipboardAction>,
+}
+
+impl std::fmt::Debug for Clipboard {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Clipboard")
+    }
+}
+
+impl ironrdp::core::AsAny for Clipboard {
+    fn as_any(&self) -> &dyn std::any::Any {
+        self
+    }
+    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
+        self
+    }
+}
+
+impl CliprdrBackend for Clipboard {
+    fn max_message_size(&self) -> Option<usize> {
+        Some(LIMIT)
+    }
+    fn temporary_directory(&self) -> &str {
+        ""
+    }
+    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
+        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
+    }
+    fn on_ready(&mut self) {}
+    fn on_request_format_list(&mut self) {
+        self.actions.push(ClipboardAction::Advertise);
+    }
+    fn on_format_list_response(&mut self, ok: bool) {
+        self.actions.push(ClipboardAction::Acknowledged(ok));
+    }
+    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
+    fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
+        self.actions.push(ClipboardAction::RemoteOffer {
+            has_formats: !formats.is_empty(),
+            has_text: formats.iter().any(|format| format.id() == TEXT),
+        });
+    }
+    fn on_format_data_request(&mut self, request: FormatDataRequest) {
+        self.actions.push(ClipboardAction::Provide(request.format));
+    }
+    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
+        let text = if response.is_error() {
+            None
+        } else {
+            response.to_unicode_string().ok()
+        };
+        self.actions.push(ClipboardAction::Receive(text));
+    }
+    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
+        self.actions
+            .push(ClipboardAction::DenyFile(request.stream_id));
+    }
+    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
+    fn on_lock(&mut self, _: LockDataId) {}
+    fn on_unlock(&mut self, _: LockDataId) {}
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -211,77 +284,4 @@ mod tests {
         assert!(!local.remote_offer(false, false));
         assert_eq!(local.acknowledge(true), Some(Ok(modifiers)));
     }
-}
-
-pub(crate) enum ClipboardAction {
-    Advertise,
-    Acknowledged(bool),
-    RemoteOffer { has_formats: bool, has_text: bool },
-    Provide(ClipboardFormatId),
-    Receive(Option<String>),
-    DenyFile(u32),
-}
-
-#[derive(Default)]
-pub(crate) struct Clipboard {
-    pub actions: Vec<ClipboardAction>,
-}
-
-impl std::fmt::Debug for Clipboard {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Clipboard")
-    }
-}
-
-impl ironrdp::core::AsAny for Clipboard {
-    fn as_any(&self) -> &dyn std::any::Any {
-        self
-    }
-    fn as_any_mut(&mut self) -> &mut dyn std::any::Any {
-        self
-    }
-}
-
-impl CliprdrBackend for Clipboard {
-    fn max_message_size(&self) -> Option<usize> {
-        Some(LIMIT)
-    }
-    fn temporary_directory(&self) -> &str {
-        ""
-    }
-    fn client_capabilities(&self) -> ClipboardGeneralCapabilityFlags {
-        ClipboardGeneralCapabilityFlags::USE_LONG_FORMAT_NAMES
-    }
-    fn on_ready(&mut self) {}
-    fn on_request_format_list(&mut self) {
-        self.actions.push(ClipboardAction::Advertise);
-    }
-    fn on_format_list_response(&mut self, ok: bool) {
-        self.actions.push(ClipboardAction::Acknowledged(ok));
-    }
-    fn on_process_negotiated_capabilities(&mut self, _: ClipboardGeneralCapabilityFlags) {}
-    fn on_remote_copy(&mut self, formats: &[ClipboardFormat]) {
-        self.actions.push(ClipboardAction::RemoteOffer {
-            has_formats: !formats.is_empty(),
-            has_text: formats.iter().any(|format| format.id() == TEXT),
-        });
-    }
-    fn on_format_data_request(&mut self, request: FormatDataRequest) {
-        self.actions.push(ClipboardAction::Provide(request.format));
-    }
-    fn on_format_data_response(&mut self, response: FormatDataResponse<'_>) {
-        let text = if response.is_error() {
-            None
-        } else {
-            response.to_unicode_string().ok()
-        };
-        self.actions.push(ClipboardAction::Receive(text));
-    }
-    fn on_file_contents_request(&mut self, request: FileContentsRequest) {
-        self.actions
-            .push(ClipboardAction::DenyFile(request.stream_id));
-    }
-    fn on_file_contents_response(&mut self, _: FileContentsResponse<'_>) {}
-    fn on_lock(&mut self, _: LockDataId) {}
-    fn on_unlock(&mut self, _: LockDataId) {}
 }
