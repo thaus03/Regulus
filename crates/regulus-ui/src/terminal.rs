@@ -177,6 +177,25 @@ impl Terminal {
         };
     }
 
+    pub fn reset_preserving_history(&mut self) {
+        if self.term.mode().contains(TermMode::ALT_SCREEN) {
+            self.term.swap_alt();
+        }
+        let mut fresh = Self {
+            zoom_size: self.zoom_size,
+            received_output: self.received_output,
+            ..Self::default()
+        };
+        fresh.restore_size(self.size);
+        let grid = self.term.grid_mut();
+        grid.cursor = Default::default();
+        grid.saved_cursor = Default::default();
+        grid.clear_viewport();
+        grid.scroll_display(Scroll::Bottom);
+        std::mem::swap(fresh.term.grid_mut(), grid);
+        *self = fresh;
+    }
+
     pub fn advance(&mut self, bytes: &[u8], scheme: TerminalColors) -> Vec<Vec<u8>> {
         self.received_output |= !bytes.is_empty();
         self.parser.advance(&mut self.term, bytes);
@@ -1626,6 +1645,43 @@ mod tests {
         terminal.advance(b"\x1b[?2004h", TerminalColors::Dark);
         terminal.reset_for_connection();
         assert_eq!(paste(&mut terminal), plain);
+    }
+
+    #[test]
+    fn retaining_history_resets_remote_modes_and_discards_the_alternate_screen() {
+        let mut terminal = Terminal::default();
+        let scheme = TerminalColors::Dark;
+        terminal.advance(
+            b"old prompt\r\n\x1b[?2004h\x1b[?1049hfull-screen editor\x1b[",
+            scheme,
+        );
+
+        terminal.reset_preserving_history();
+
+        assert_eq!(*terminal.term.mode(), TermMode::default());
+        assert!(terminal.advance(b"new prompt", scheme).is_empty());
+        assert_eq!(
+            terminal.export_text(ExportScope::History).as_deref(),
+            Some("old prompt\nnew prompt")
+        );
+    }
+
+    #[test]
+    fn retaining_history_respects_the_normal_scrollback_limit() {
+        let mut terminal = Terminal::default();
+        let scheme = TerminalColors::Dark;
+        let cap = alacritty_terminal::term::Config::default().scrolling_history;
+        terminal.advance(b"first session\r\n", scheme);
+        for _ in 0..2 {
+            terminal.advance(&b"output\r\n".repeat(cap / 2 + 1), scheme);
+            terminal.reset_preserving_history();
+            assert!(terminal.term.grid().history_size() <= cap);
+        }
+        terminal.advance(b"latest prompt", scheme);
+        let history = terminal.export_text(ExportScope::History).unwrap();
+        assert_eq!(terminal.term.grid().history_size(), cap);
+        assert!(!history.contains("first session"));
+        assert!(history.ends_with("latest prompt"));
     }
 
     #[test]
