@@ -471,9 +471,20 @@ impl Terminal {
             font.size = (default_size.min(compact_default) + (font.size - default_size)).max(8.0);
         }
         let cell = ui.fonts_mut(|fonts| {
-            if multi_exec && self.zoom_size.is_some() {
-                while font.size > 8.0 && fonts.row_height(&font) > extent.y {
-                    font.size = (font.size - 1.0).max(8.0);
+            if multi_exec && self.zoom_size.is_some() && fonts.row_height(&font) > extent.y {
+                let mut fits = 8.0;
+                let mut overflows = 32.0;
+                loop {
+                    font.size = f32::midpoint(fits, overflows);
+                    if font.size == fits || font.size == overflows {
+                        font.size = fits;
+                        break;
+                    }
+                    if fonts.row_height(&font) <= extent.y {
+                        fits = font.size;
+                    } else {
+                        overflows = font.size;
+                    }
                 }
             }
             Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font))
@@ -1536,6 +1547,64 @@ mod tests {
     fn compact_multi_exec_zoom_takes_effect_without_leaving_the_grid() {
         check_multi_exec_zoom(40.0);
         check_multi_exec_zoom(12.0);
+    }
+
+    #[test]
+    fn compact_multi_exec_wheel_zoom_does_not_shrink_at_the_height_limit() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        let mut terminal = Terminal::default();
+        terminal.advance(b"Q", preferences.terminal_colors);
+        let mut draw = |events| {
+            let frame = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(350.0, 12.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                terminal.show_multi_exec(ui, false, true, preferences);
+                            },
+                        );
+                    });
+                },
+            );
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Q" => {
+                        Some(text.galley.job.sections[0].format.font_id.size)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let initial = draw(vec![egui::Event::PointerMoved(egui::pos2(30.0, 12.0))]);
+        let mut previous = initial;
+        for _ in 0..64 {
+            let size = draw(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 3.0),
+                modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+            }]);
+            assert!(
+                size >= previous,
+                "zoom-in shrank the font: {previous} to {size}"
+            );
+            previous = size;
+        }
+        assert!(previous > initial);
+        assert!(previous < initial + 8.0);
+        assert_eq!(terminal.zoom_size, Some(22.0));
     }
 
     fn check_multi_exec_zoom(tile_height: f32) {
