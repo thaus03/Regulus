@@ -463,22 +463,21 @@ impl Terminal {
         } else {
             Vec2::splat(PADDING)
         };
-        if multi_exec {
-            let height = outer.height() - 2.0 * padding.y;
-            let limit = if height < 24.0 {
-                8.0
-            } else if height < 76.0 {
-                10.0
-            } else {
-                font.size
-            };
-            font.size = font.size.min(limit);
-        }
-        let cell =
-            ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
         let mut rect = outer.shrink2(padding);
         rect.max.x = rect.max.x.min(track.min.x - 4.0);
         let extent = rect.size().max(Vec2::ZERO);
+        if multi_exec && extent.y < 76.0 {
+            let compact_default = if extent.y < 24.0 { 8.0 } else { 10.0 };
+            font.size = (default_size.min(compact_default) + (font.size - default_size)).max(8.0);
+        }
+        let cell = ui.fonts_mut(|fonts| {
+            if multi_exec && self.zoom_size.is_some() {
+                while font.size > 8.0 && fonts.row_height(&font) > extent.y {
+                    font.size = (font.size - 1.0).max(8.0);
+                }
+            }
+            Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font))
+        });
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
         let scale = ui.ctx().pixels_per_point();
@@ -1530,6 +1529,16 @@ mod tests {
 
     #[test]
     fn multi_exec_zoom_resizes_only_the_focused_terminal() {
+        check_multi_exec_zoom(230.0);
+    }
+
+    #[test]
+    fn compact_multi_exec_zoom_takes_effect_without_leaving_the_grid() {
+        check_multi_exec_zoom(40.0);
+        check_multi_exec_zoom(12.0);
+    }
+
+    fn check_multi_exec_zoom(tile_height: f32) {
         let ctx = egui::Context::default();
         crate::design::install(&ctx);
         let mut terminals = [Terminal::default(), Terminal::default()];
@@ -1547,19 +1556,21 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             for (index, terminal) in terminals.iter_mut().enumerate() {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(350.0, 230.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        let input = terminal.show_input(
-                                            ui,
-                                            focus == Some(index),
-                                            true,
-                                            preferences,
-                                        );
-                                        assert!(input.is_empty());
-                                    },
-                                );
+                                ui.push_id(index, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(350.0, tile_height),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            let input = terminal.show_multi_exec(
+                                                ui,
+                                                focus == Some(index),
+                                                true,
+                                                preferences,
+                                            );
+                                            assert!(input.is_empty());
+                                        },
+                                    );
+                                });
                             }
                         });
                     });
