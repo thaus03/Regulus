@@ -1591,7 +1591,7 @@ impl RegulusApp {
                         0.0
                     }
                     - count.as_deref().map_or(0.0, |label| {
-                        action_width(label) + action_width("Sair do MultiExec")
+                        action_width(label) + design::TAB_HEIGHT + ui.spacing().item_spacing.x
                     }))
                 .max(0.0);
                 let new_host = egui::ScrollArea::horizontal()

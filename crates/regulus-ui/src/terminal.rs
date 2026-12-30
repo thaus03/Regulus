@@ -82,7 +82,9 @@ enum ZoomInput {
         allowed: bool,
         sftp_path_focused: bool,
     },
-    FocusedTerminal,
+    FocusedTerminal {
+        multi_exec: bool,
+    },
 }
 
 impl Default for Terminal {
@@ -327,6 +329,7 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
     pub fn show_input(
         &mut self,
         ui: &mut egui::Ui,
@@ -334,7 +337,29 @@ impl Terminal {
         enabled: bool,
         preferences: Preferences,
     ) -> Vec<TerminalInput> {
-        self.show_with_zoom(ui, focus, enabled, preferences, ZoomInput::FocusedTerminal)
+        self.show_with_zoom(
+            ui,
+            focus,
+            enabled,
+            preferences,
+            ZoomInput::FocusedTerminal { multi_exec: false },
+        )
+    }
+
+    pub fn show_multi_exec(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        enabled: bool,
+        preferences: Preferences,
+    ) -> Vec<TerminalInput> {
+        self.show_with_zoom(
+            ui,
+            focus,
+            enabled,
+            preferences,
+            ZoomInput::FocusedTerminal { multi_exec: true },
+        )
     }
 
     fn show_with_zoom(
@@ -346,6 +371,12 @@ impl Terminal {
         zoom: ZoomInput,
     ) -> Vec<TerminalInput> {
         let (id, outer) = ui.allocate_space(ui.available_size());
+        let multi_exec = matches!(zoom, ZoomInput::FocusedTerminal { multi_exec: true });
+        let id = if multi_exec {
+            ui.make_persistent_id("multi-exec-terminal")
+        } else {
+            id
+        };
         let track = Rect::from_min_max(
             outer.right_top() + Vec2::new(-SCROLLBAR_WIDTH - 2.0, 4.0),
             outer.right_bottom() + Vec2::new(-2.0, -4.0),
@@ -387,7 +418,7 @@ impl Terminal {
                     .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
                 (allowed, allowed && (sftp_path_focused || !editing_text))
             }
-            ZoomInput::FocusedTerminal => (enabled, enabled && response.has_focus()),
+            ZoomInput::FocusedTerminal { .. } => (enabled, enabled && response.has_focus()),
         };
         if zoom_allowed && (keyboard_zoom || response.hovered()) {
             ui.input_mut(|input| {
@@ -426,10 +457,26 @@ impl Terminal {
                 })
             });
         }
-        let font = self.font(preferences);
+        let mut font = self.font(preferences);
+        let padding = if multi_exec {
+            Vec2::new(4.0, if outer.height() < 24.0 { 0.0 } else { 1.0 })
+        } else {
+            Vec2::splat(PADDING)
+        };
+        if multi_exec {
+            let height = outer.height() - 2.0 * padding.y;
+            let limit = if height < 24.0 {
+                8.0
+            } else if height < 76.0 {
+                10.0
+            } else {
+                font.size
+            };
+            font.size = font.size.min(limit);
+        }
         let cell =
             ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        let mut rect = outer.shrink(PADDING);
+        let mut rect = outer.shrink2(padding);
         rect.max.x = rect.max.x.min(track.min.x - 4.0);
         let extent = rect.size().max(Vec2::ZERO);
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;

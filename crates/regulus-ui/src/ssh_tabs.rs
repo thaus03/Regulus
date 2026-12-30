@@ -45,7 +45,6 @@ pub struct SshTabs {
 
 struct MultiExec {
     receiving: HashSet<Uuid>,
-    layout: Option<(usize, egui::Vec2)>,
     previous_sizes: Vec<(Uuid, regulus_ssh::Size)>,
 }
 
@@ -53,7 +52,6 @@ impl MultiExec {
     fn new(connected: impl IntoIterator<Item = Uuid>) -> Self {
         Self {
             receiving: connected.into_iter().collect(),
-            layout: None,
             previous_sizes: Vec::new(),
         }
     }
@@ -576,49 +574,115 @@ impl Tab {
         } else {
             ui.visuals().widgets.noninteractive.bg_stroke
         };
+        let dense = ui.available_height() < 76.0;
+        let narrow = dense || ui.available_width() < 160.0;
         egui::Frame::new()
             .stroke(stroke)
-            .corner_radius(10)
-            .inner_margin(6)
+            .corner_radius(if dense { 4 } else { 6 })
+            .inner_margin(if dense {
+                egui::Margin::symmetric(2, 1)
+            } else {
+                egui::Margin::same(4)
+            })
             .show(ui, |ui| {
-                let header = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
-                ui.allocate_ui_with_layout(
-                    header,
-                    egui::Layout::right_to_left(egui::Align::Center),
-                    |ui| {
-                        let label = if *receiving { "Recebendo" } else { "Excluído" };
-                        if ui
-                            .add_enabled(
-                                allow_input && connected,
-                                egui::Checkbox::new(receiving, label),
-                            )
-                            .changed()
-                        {
-                            ui.ctx().request_repaint();
-                        }
-                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                            ui.add(
-                                egui::Label::new(format!(
-                                    "{}  {}",
-                                    design::icons::TERMINAL_WINDOW,
-                                    self.alias.as_deref().unwrap_or(&self.session.name)
-                                ))
-                                .truncate(),
-                            );
-                        });
-                    },
-                );
-                match &self.status {
-                    Status::Closed(error) => {
-                        ui.weak(error);
-                    }
-                    Status::Connecting => {
-                        ui.weak("Conectando…");
-                    }
-                    Status::Connected { .. } => {}
+                let spacing = ui.spacing_mut();
+                spacing.item_spacing = if dense {
+                    egui::vec2(4.0, 1.0)
+                } else {
+                    egui::Vec2::splat(4.0)
+                };
+                spacing.interact_size.y = if dense { 12.0 } else { 18.0 };
+                if dense {
+                    spacing.icon_width = 10.0;
+                    spacing.icon_width_inner = 6.0;
                 }
-                self.show_input_warning(ui);
-                let input = self.terminal.show_input(
+                let header = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
+                let status = match &self.status {
+                    Status::Closed(error) => Some(error.as_str()),
+                    Status::Connecting => Some("Conectando…"),
+                    Status::Connected { .. } => None,
+                };
+                let layout = egui::Layout::right_to_left(egui::Align::Center);
+                let mut draw_header = |ui: &mut egui::Ui| {
+                    let label = if *receiving { "Recebendo" } else { "Excluído" };
+                    let checkbox = ui
+                        .add_enabled(
+                            allow_input && connected,
+                            egui::Checkbox::new(receiving, if narrow { "" } else { label }),
+                        )
+                        .on_hover_text(label);
+                    if narrow {
+                        checkbox.widget_info(|| {
+                            egui::WidgetInfo::selected(
+                                egui::WidgetType::Checkbox,
+                                allow_input && connected,
+                                *receiving,
+                                "Receber comandos",
+                            )
+                        });
+                    }
+                    if checkbox.changed() {
+                        ui.ctx().request_repaint();
+                    }
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        let name = self.alias.as_deref().unwrap_or(&self.session.name);
+                        let mut title = if narrow {
+                            egui::RichText::new(name)
+                        } else {
+                            egui::RichText::new(format!(
+                                "{}  {name}",
+                                design::icons::TERMINAL_WINDOW
+                            ))
+                        };
+                        if dense {
+                            title = title.size(10.0);
+                            let busy = self
+                                .input_busy
+                                .filter(|since| since.elapsed() < Duration::from_secs(4));
+                            if let Some(since) = busy {
+                                ui.ctx().request_repaint_after(
+                                    Duration::from_secs(4).saturating_sub(since.elapsed()),
+                                );
+                            }
+                            for warning in [
+                                status,
+                                self.reconnect_error.as_deref(),
+                                busy.map(
+                                    |_| "Envio congestionado: parte da entrada não foi enviada.",
+                                ),
+                            ]
+                            .into_iter()
+                            .flatten()
+                            {
+                                ui.label(egui::RichText::new(design::icons::WARNING).size(10.0))
+                                    .on_hover_text(warning);
+                            }
+                        }
+                        ui.add(egui::Label::new(title).truncate())
+                            .on_hover_text(name);
+                    });
+                };
+                if dense {
+                    let (_, rect) = ui.allocate_space(header);
+                    let mut header_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .id_salt("header")
+                            .max_rect(rect)
+                            .layout(layout),
+                    );
+                    header_ui.set_clip_rect(header_ui.clip_rect().intersect(rect));
+                    draw_header(&mut header_ui);
+                } else {
+                    ui.allocate_ui_with_layout(header, layout, draw_header);
+                }
+                if !dense {
+                    if let Some(status) = status {
+                        ui.add(egui::Label::new(egui::RichText::new(status).weak()).truncate())
+                            .on_hover_text(status);
+                    }
+                    self.show_input_warning(ui);
+                }
+                let input = self.terminal.show_multi_exec(
                     ui,
                     focus && allow_input,
                     connected && allow_input,
@@ -1245,7 +1309,17 @@ impl SshTabs {
 
     pub fn multi_exec_controls(&mut self, ui: &mut egui::Ui, count: &str) {
         ui.colored_label(multi_exec_amber(ui), count);
-        if ui.button("Sair do MultiExec").clicked() {
+        let label = "Sair do MultiExec";
+        let exit = ui
+            .add(
+                egui::Button::new(design::icons::SIGN_OUT)
+                    .min_size(egui::Vec2::splat(design::TAB_HEIGHT)),
+            )
+            .on_hover_text(label);
+        exit.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+        });
+        if exit.clicked() {
             self.stop_multi_exec();
             ui.ctx().request_repaint();
         }
@@ -1259,72 +1333,50 @@ impl SshTabs {
     ) {
         let amber = multi_exec_amber(ui);
         let mode = self.multi_exec.as_mut().unwrap();
-        let columns = if ui.available_width() >= 600.0 && self.tabs.len() > 1 {
-            2
+        let rows = self.tabs.len().div_ceil(2);
+        if rows == 0 {
+            return;
+        }
+        let (_, grid) = ui.allocate_space(ui.available_size());
+        let gap = if grid.height() / (rows as f32) < 40.0 {
+            2.0
         } else {
-            1
+            4.0
         };
-        let rows = self.tabs.len().div_ceil(columns).clamp(1, 2);
-        let gap = ui.spacing().item_spacing;
-        let height = ((ui.available_height() - gap.y * (rows - 1) as f32) / rows as f32).max(130.0);
-        let width = ((ui.available_width() - gap.x * (columns - 1) as f32 - 10.0) / columns as f32)
-            .max(1.0);
-        let layout = (columns, ui.available_size());
-        let reflowed = mode
-            .layout
-            .replace(layout)
-            .is_some_and(|previous| previous != layout);
+        let width = ((grid.width() - gap) / 2.0).max(0.0);
+        let height = ((grid.height() - gap * (rows - 1) as f32) / rows as f32).max(0.0);
         let mut pending = Vec::new();
-        let focused = ui.ctx().memory(|memory| memory.focused());
-        egui::ScrollArea::vertical()
-            .id_salt("multi-exec-grid")
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                for row in self.tabs.chunks_mut(columns) {
-                    ui.horizontal(|ui| {
-                        for tab in row {
-                            let (rect, _) = ui.allocate_exact_size(
-                                egui::vec2(width, height),
-                                egui::Sense::hover(),
-                            );
-                            let mut tile = ui.new_child(
-                                egui::UiBuilder::new()
-                                    .id(("multi-exec-tile", tab.id))
-                                    .layout(egui::Layout::top_down(egui::Align::Min))
-                                    .max_rect(rect),
-                            );
-                            let focus = self.focus && self.active == Some(tab.id) && allow_input;
-                            let keep_visible = reflowed
-                                && allow_input
-                                && !self.focus
-                                && focused.is_some()
-                                && tab.terminal.focus_id == focused
-                                && !ui.clip_rect().intersects(rect);
-                            if focus || keep_visible {
-                                ui.scroll_to_rect_animation(
-                                    rect,
-                                    keep_visible.then_some(egui::Align::Center),
-                                    egui::style::ScrollAnimation::none(),
-                                );
-                            }
-                            tile.set_clip_rect(tile.clip_rect().intersect(rect));
-                            let mut receiving = mode.receiving.contains(&tab.id) && tab.connected();
-                            let events = tab.tile(
-                                &mut tile,
-                                focus,
-                                allow_input,
-                                &mut receiving,
-                                amber,
-                                preferences,
-                            );
-                            mode.set_receiving(tab.id, receiving);
-                            if !events.is_empty() {
-                                pending.push((tab.id, events));
-                            }
-                        }
-                    });
-                }
-            });
+        for (index, tab) in self.tabs.iter_mut().enumerate() {
+            let rect = egui::Rect::from_min_size(
+                grid.min
+                    + egui::vec2(
+                        (index % 2) as f32 * (width + gap),
+                        (index / 2) as f32 * (height + gap),
+                    ),
+                egui::vec2(width, height),
+            );
+            let mut tile = ui.new_child(
+                egui::UiBuilder::new()
+                    .id(("multi-exec-tile", tab.id))
+                    .layout(egui::Layout::top_down(egui::Align::Min))
+                    .max_rect(rect),
+            );
+            tile.set_clip_rect(tile.clip_rect().intersect(rect));
+            let focus = self.focus && self.active == Some(tab.id) && allow_input;
+            let mut receiving = mode.receiving.contains(&tab.id) && tab.connected();
+            let events = tab.tile(
+                &mut tile,
+                focus,
+                allow_input,
+                &mut receiving,
+                amber,
+                preferences,
+            );
+            mode.set_receiving(tab.id, receiving);
+            if !events.is_empty() {
+                pending.push((tab.id, events));
+            }
+        }
         self.focus &= !allow_input;
         let focused = ui.ctx().memory(|memory| memory.focused());
         let source = self
@@ -1656,29 +1708,26 @@ mod tests {
         }
     }
 
-    fn draw_multi_exec(ctx: &egui::Context, tabs: &mut SshTabs, width: f32) -> egui::Id {
-        draw_multi_exec_events(ctx, tabs, width, vec![])
+    fn draw_multi_exec(ctx: &egui::Context, tabs: &mut SshTabs, width: f32) {
+        draw_multi_exec_events(ctx, tabs, egui::vec2(width, 500.0), vec![]);
     }
 
     fn draw_multi_exec_events(
         ctx: &egui::Context,
         tabs: &mut SshTabs,
-        width: f32,
+        size: egui::Vec2,
         events: Vec<egui::Event>,
-    ) -> egui::Id {
-        let mut grid = egui::Id::NULL;
-        let _ = ctx.run(
+    ) -> egui::FullOutput {
+        ctx.run(
             egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    egui::vec2(width, 500.0),
-                )),
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
                 events,
                 ..Default::default()
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    grid = ui.make_persistent_id(egui::Id::new("multi-exec-grid"));
+                    ui.horizontal(|ui| tabs.multi_exec_controls(ui, "Terminais recebendo"));
+                    ui.separator();
                     tabs.workspace(
                         ui,
                         false,
@@ -1690,8 +1739,7 @@ mod tests {
                     );
                 });
             },
-        );
-        grid
+        )
     }
 
     #[test]
@@ -1940,75 +1988,151 @@ mod tests {
     }
 
     #[test]
-    fn selecting_an_offscreen_terminal_scrolls_the_grid() {
-        let ctx = egui::Context::default();
-        let mut tabs = multi_exec_tabs(6);
-        tabs.select(tabs.tabs[0].id);
-        let grid = draw_multi_exec(&ctx, &mut tabs, 550.0);
-        let offset = || egui::scroll_area::State::load(&ctx, grid).unwrap().offset.y;
-        let start = offset();
-        tabs.select(tabs.tabs[5].id);
-        for _ in 0..3 {
-            draw_multi_exec(&ctx, &mut tabs, 550.0);
+    fn multi_exec_fits_two_columns_and_keeps_focus_and_recipients_on_resize() {
+        for count in [6_usize, 8, 15] {
+            let ctx = egui::Context::default();
+            design::install(&ctx);
+            let dir = tempfile::tempdir().unwrap();
+            let mut tabs = multi_exec_tabs(count);
+            for index in [0, count - 1] {
+                attach_failed_transport(&ctx, &mut tabs, index, dir.path());
+            }
+            for tab in &mut tabs.tabs {
+                tab.terminal
+                    .advance(b"Q", Preferences::default().terminal_colors);
+            }
+            tabs.start_multi_exec();
+            let recipients = tabs.multi_exec.as_ref().unwrap().receiving.clone();
+            assert_eq!(recipients.len(), 2);
+            let mut ids = Vec::new();
+            let mut sizes = Vec::new();
+            for viewport in [egui::vec2(960.0, 600.0), egui::vec2(480.0, 320.0)] {
+                draw_multi_exec_events(&ctx, &mut tabs, viewport, vec![]);
+                let frame = draw_multi_exec_events(&ctx, &mut tabs, viewport, vec![]);
+                let current_ids: Vec<_> = tabs
+                    .tabs
+                    .iter()
+                    .map(|tab| tab.terminal.focus_id.unwrap())
+                    .collect();
+                let rects: Vec<_> = current_ids
+                    .iter()
+                    .map(|id| ctx.read_response(*id).unwrap().rect)
+                    .collect();
+                let current_sizes: Vec<_> = tabs.tabs.iter().map(|tab| tab.terminal.size).collect();
+                assert_eq!(rects.len(), count);
+                assert_eq!(rects.chunks(2).len(), count.div_ceil(2));
+                for (i, rect) in rects.iter().enumerate() {
+                    assert!(
+                        egui::Rect::from_min_size(egui::Pos2::ZERO, viewport).contains_rect(*rect),
+                        "{count}: {rect:?}"
+                    );
+                    assert_eq!(rect.left(), rects[i % 2].left());
+                    assert!((rect.width() - rects[0].width()).abs() <= 1.0);
+                    assert!(current_sizes[i].rows >= 1 && current_sizes[i].cols >= 2);
+                    if i % 2 == 1 {
+                        assert!(rects[i - 1].right() < rect.left());
+                    }
+                    if i >= 2 {
+                        assert!(rects[i - 2].bottom() < rect.top());
+                    }
+                }
+                let borders: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if rect.stroke.width == 1.0
+                                && matches!(rect.corner_radius.nw, 4 | 6)
+                                && rect.rect.width() > 100.0 =>
+                        {
+                            assert!(
+                                shape.clip_rect.expand(1.0).contains_rect(rect.rect),
+                                "{:?} clipped by {:?}",
+                                rect.rect,
+                                shape.clip_rect
+                            );
+                            Some(rect.rect)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(borders.len(), count);
+                let terminal_glyphs: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == "Q" => {
+                            assert!(
+                                shape.clip_rect.expand(0.5).contains_rect(
+                                    egui::Rect::from_min_size(text.pos, text.galley.size())
+                                ),
+                                "{count} at {viewport:?}: glyph at {:?} clipped by {:?}",
+                                text.pos,
+                                shape.clip_rect
+                            );
+                            Some(text.pos)
+                        }
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(terminal_glyphs.len(), count);
+                for (i, border) in borders.iter().enumerate() {
+                    assert!(border.expand(1.0).contains_rect(rects[i]));
+                    assert!((border.height() - borders[0].height()).abs() <= 1.0);
+                    if i % 2 == 1 {
+                        assert!((borders[i - 1].top() - border.top()).abs() <= 1.0);
+                    }
+                }
+                if !ids.is_empty() {
+                    assert_eq!(ids, current_ids);
+                    assert!(
+                        sizes
+                            .iter()
+                            .zip(&current_sizes)
+                            .all(|(old, new)| old != new)
+                    );
+                    assert_eq!(ctx.memory(|memory| memory.focused()), ids.last().copied());
+                }
+                ids = current_ids;
+                sizes = current_sizes;
+                tabs.select(tabs.tabs.last().unwrap().id);
+                draw_multi_exec_events(&ctx, &mut tabs, viewport, vec![]);
+                assert_eq!(ctx.memory(|memory| memory.focused()), ids.last().copied());
+                let after_focus: Vec<_> = ids
+                    .iter()
+                    .map(|id| ctx.read_response(*id).unwrap().rect)
+                    .collect();
+                assert_eq!(rects, after_focus);
+                assert_eq!(tabs.multi_exec.as_ref().unwrap().receiving, recipients);
+            }
         }
-        assert!(offset() > start, "scroll offset stayed at {start}");
-        assert_eq!(
-            ctx.memory(|memory| memory.focused()),
-            tabs.tabs[5].terminal.focus_id
-        );
     }
 
-    #[test]
-    fn focused_terminal_keeps_its_id_when_reflowed_into_one_column() {
-        let ctx = egui::Context::default();
-        let mut tabs = multi_exec_tabs(2);
-        tabs.select(tabs.tabs[1].id);
-        draw_multi_exec(&ctx, &mut tabs, 800.0);
-        let id = tabs.tabs[1].terminal.focus_id.unwrap();
-        assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
-        let first = tabs.tabs[0].terminal.focus_id.unwrap();
-        let rect = |id| ctx.read_response(id).unwrap().rect;
-        assert!(
-            rect(id).left() > rect(first).left(),
-            "{:?} {:?}",
-            rect(first),
-            rect(id)
-        );
-        draw_multi_exec(&ctx, &mut tabs, 550.0);
-        draw_multi_exec(&ctx, &mut tabs, 550.0);
-        assert_eq!(tabs.tabs[1].terminal.focus_id, Some(id));
-        assert!(
-            rect(id).top() > rect(first).top(),
-            "{:?} {:?}",
-            rect(first),
-            rect(id)
-        );
-        assert_eq!(ctx.memory(|memory| memory.focused()), Some(id));
-    }
-
-    #[test]
-    fn reflow_reveals_focus_but_manual_scrolling_keeps_hidden_terminal_input() {
-        let ctx = egui::Context::default();
-        let mut tabs = multi_exec_tabs(6);
-        let index = 3;
+    fn attach_failed_transport(ctx: &egui::Context, tabs: &mut SshTabs, index: usize, dir: &Path) {
         let id = tabs.tabs[index].id;
-        let dir = tempfile::tempdir().unwrap();
         let SessionTarget::Ssh(settings) = &mut tabs.tabs[index].session.target else {
             unreachable!()
         };
         settings.connection.host = "127.0.0.1".into();
         settings.connection.port = 0;
         settings.connection.username = Some("tester".into());
-        assert!(tabs.start_tab(&ctx, id, &[], None, dir.path()));
+        assert!(tabs.start_tab(ctx, id, &[], None, dir));
         // Keep the failed transport attached: attempting to send will set input_busy.
         let events = &mut tabs.tabs[index].connection.as_mut().unwrap().events;
         assert!(matches!(events.blocking_recv(), Some(Event::Closed(_))));
         tabs.tabs[index].status = Status::Connected { compressed: false };
+    }
 
+    #[test]
+    fn terminal_scroll_keeps_multi_exec_grid_fixed_and_terminal_input_focused() {
+        let ctx = egui::Context::default();
+        let mut tabs = multi_exec_tabs(6);
+        let index = 3;
+        let id = tabs.tabs[index].id;
+        let dir = tempfile::tempdir().unwrap();
+        attach_failed_transport(&ctx, &mut tabs, index, dir.path());
         tabs.select(id);
-        let grid = draw_multi_exec(&ctx, &mut tabs, 800.0);
-        let offset = || egui::scroll_area::State::load(&ctx, grid).unwrap().offset.y;
-        let wide = offset();
+        draw_multi_exec(&ctx, &mut tabs, 800.0);
         let focus = tabs.tabs[index].terminal.focus_id;
         assert_eq!(ctx.memory(|memory| memory.focused()), focus);
         assert!(!tabs.focus);
@@ -2016,14 +2140,15 @@ mod tests {
         for _ in 0..3 {
             draw_multi_exec(&ctx, &mut tabs, 550.0);
         }
-        assert!(offset() > wide);
         assert_eq!(ctx.memory(|memory| memory.focused()), focus);
-        let pointer = egui::Event::PointerMoved(egui::pos2(540.0, 150.0));
-        draw_multi_exec_events(&ctx, &mut tabs, 550.0, vec![pointer.clone()]);
+        let rect = ctx.read_response(focus.unwrap()).unwrap().rect;
+        let pointer = egui::Event::PointerMoved(rect.center());
+        let viewport = egui::vec2(550.0, 500.0);
+        draw_multi_exec_events(&ctx, &mut tabs, viewport, vec![pointer.clone()]);
         draw_multi_exec_events(
             &ctx,
             &mut tabs,
-            550.0,
+            viewport,
             vec![
                 pointer,
                 egui::Event::MouseWheel {
@@ -2036,16 +2161,16 @@ mod tests {
         for _ in 0..3 {
             draw_multi_exec(&ctx, &mut tabs, 550.0);
         }
-        assert!(offset() <= 1.0, "manual scroll offset {}", offset());
+        assert_eq!(ctx.read_response(focus.unwrap()).unwrap().rect, rect);
         assert_eq!(ctx.memory(|memory| memory.focused()), focus);
         for event in [
             egui::Event::Text("a".into()),
             egui::Event::Paste("pasted".into()),
         ] {
             tabs.tabs[index].input_busy = None;
-            draw_multi_exec_events(&ctx, &mut tabs, 550.0, vec![event]);
+            draw_multi_exec_events(&ctx, &mut tabs, viewport, vec![event]);
             assert!(tabs.tabs[index].input_busy.is_some());
-            assert!(offset() <= 1.0);
+            assert_eq!(ctx.read_response(focus.unwrap()).unwrap().rect, rect);
         }
     }
 
