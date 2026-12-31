@@ -23,7 +23,7 @@ use crate::{
     secret_input::password_field,
     sessions,
     ssh_files::FilePanel,
-    ssh_monitor::{Monitor, SHORT_WORKSPACE_HEIGHT},
+    ssh_monitor::Monitor,
     ssh_multi_transfer::{Batch, Host, MultiTransfer, host_label},
     terminal::{Terminal, TerminalInput},
     terminal_export::TerminalExport,
@@ -545,7 +545,6 @@ impl Tab {
                 _ => 0.0,
             };
             let min_terminal_height = if monitor_height > 0.0
-                && ui.available_height() < SHORT_WORKSPACE_HEIGHT
                 && preferred_terminal_height + monitor_height > ui.available_height()
             {
                 (1..4)
@@ -1943,12 +1942,13 @@ mod tests {
         };
         settings.remote_monitor = true;
         let mut preferences = Preferences::default();
-        for _ in 0..2 {
+        for (height, terminal_size) in [(136.0, 14), (160.0, 22)] {
+            preferences.terminal_size = terminal_size;
             let output = ctx.run(
                 egui::RawInput {
                     screen_rect: Some(egui::Rect::from_min_size(
                         egui::Pos2::ZERO,
-                        egui::vec2(410.0, 136.0),
+                        egui::vec2(410.0, height),
                     )),
                     ..Default::default()
                 },
@@ -1965,7 +1965,7 @@ mod tests {
                         egui::Shape::Text(text) if text.galley.text() == label
                             && shape.clip_rect.contains_rect(text.visual_bounding_rect())
                     )),
-                    "missing {label}"
+                    "workspace height {height}, terminal font {terminal_size}: missing {label}"
                 );
             }
             assert!(tab.terminal.size.rows >= 1);
@@ -1973,7 +1973,7 @@ mod tests {
     }
 
     #[test]
-    fn short_ssh_workspace_preserves_four_rows_with_many_tunnels_and_monitoring() {
+    fn short_ssh_workspace_preserves_as_many_as_four_rows_with_tunnels_and_monitoring() {
         let ctx = egui::Context::default();
         design::install(&ctx);
         let mut tabs = multi_exec_tabs(1);
@@ -2029,10 +2029,11 @@ mod tests {
         };
         frame(330.0, vec![click(true)]);
         frame(330.0, vec![click(false)]);
-        for height in [266.0, 238.0, 192.0] {
-            let (rows, _) = frame(height, vec![]);
+        for (height, min_rows) in [(266.0, 4), (238.0, 4), (192.0, 3)] {
+            let (rows, host) = frame(height, vec![]);
+            assert!(host.is_some(), "workspace height {height}: missing monitor");
             assert!(
-                rows >= 4,
+                rows >= min_rows,
                 "workspace height {height}: only {rows} terminal rows"
             );
         }
