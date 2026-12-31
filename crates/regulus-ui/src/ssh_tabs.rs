@@ -23,7 +23,7 @@ use crate::{
     secret_input::password_field,
     sessions,
     ssh_files::FilePanel,
-    ssh_monitor::Monitor,
+    ssh_monitor::{Monitor, SHORT_WORKSPACE_HEIGHT},
     ssh_multi_transfer::{Batch, Host, MultiTransfer, host_label},
     terminal::{Terminal, TerminalInput},
     terminal_export::TerminalExport,
@@ -537,12 +537,24 @@ impl Tab {
         let online = matches!(self.status, Status::Connected { .. });
         self.show_input_warning(ui);
         if !compact && matches!(self.session.target, SessionTarget::Ssh(_)) {
-            let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
+            let preferred_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
             let monitor_height = match &self.session.target {
                 SessionTarget::Ssh(settings) if settings.remote_monitor => {
-                    Monitor::collapsed_height(ui)
+                    self.monitor.summary_height(ui)
                 }
                 _ => 0.0,
+            };
+            let min_terminal_height = if monitor_height > 0.0
+                && ui.available_height() < SHORT_WORKSPACE_HEIGHT
+                && preferred_terminal_height + monitor_height > ui.available_height()
+            {
+                (1..4)
+                    .rev()
+                    .map(|rows| self.terminal.height_for_rows(ui, *preferences, rows))
+                    .find(|height| height + monitor_height <= ui.available_height())
+                    .unwrap_or(preferred_terminal_height)
+            } else {
+                preferred_terminal_height
             };
             self.show_tunnels(ui, min_terminal_height + monitor_height);
             if let SessionTarget::Ssh(settings) = &self.session.target
@@ -1920,6 +1932,47 @@ mod tests {
     }
 
     #[test]
+    fn minimum_ssh_workspace_keeps_the_monitor_bar_and_terminal_visible() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected { compressed: false };
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        let mut preferences = Preferences::default();
+        for _ in 0..2 {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(410.0, 136.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, false, true, &mut preferences, false);
+                    });
+                },
+            );
+            for label in ["CPU", design::icons::ARROWS_IN_LINE_VERTICAL] {
+                assert!(
+                    output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == label
+                            && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    )),
+                    "missing {label}"
+                );
+            }
+            assert!(tab.terminal.size.rows >= 1);
+        }
+    }
+
+    #[test]
     fn short_ssh_workspace_preserves_four_rows_with_many_tunnels_and_monitoring() {
         let ctx = egui::Context::default();
         design::install(&ctx);
@@ -2022,7 +2075,7 @@ mod tests {
                         let spacing = ui.spacing().item_spacing.y;
                         compact_height = height - ui.available_height()
                             + tab.terminal.height_for_rows(ui, preferences, 4)
-                            + Monitor::collapsed_height(ui)
+                            + tab.monitor.summary_height(ui)
                             + ui.spacing().interact_size.y
                             + 1.5 * spacing;
                         tab.show(ui, false, true, &mut preferences, false);
