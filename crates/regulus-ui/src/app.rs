@@ -619,7 +619,7 @@ impl RegulusApp {
                     if !groups.is_empty() {
                         ui.add_space(if compact { 0.0 } else { 8.0 });
                         if let Some(folder) =
-                            Self::host_groups(ui, &groups, self.folder, compact, &mut action)
+                            Self::host_groups(ui, &groups, folder_id, compact, &mut action)
                         {
                             self.folder = Some(folder);
                         }
@@ -629,7 +629,7 @@ impl RegulusApp {
                     sessions::collect(entries, query, self.protocol_filter, &mut hosts);
                     ui.horizontal(|ui| {
                         ui.label(design::title(
-                            if self.folder.is_none() {
+                            if folder_id.is_none() {
                                 "Todos os hosts"
                             } else {
                                 "Hosts na pasta"
@@ -3736,6 +3736,43 @@ mod tests {
         assert!(app.folder.is_some());
         let output = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
         assert!(hosts_test_text(&output, "Interno 00").is_some());
+    }
+
+    #[test]
+    fn returning_from_a_folder_preserves_the_parent_group_page() {
+        let entries = vec![
+            test_host_folder("Grupo 1", vec![]),
+            test_host_folder("Grupo 2", vec![]),
+            test_host_folder("Grupo 3", vec![]),
+            test_host_folder("Grupo 4", vec![test_host_folder("Subgrupo", vec![])]),
+        ];
+        let mut app = RegulusApp {
+            config: Config {
+                entries,
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let size = egui::vec2(960.0, 600.0);
+        draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        let output = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        let next = hosts_test_text(&output, icons::CARET_RIGHT)
+            .unwrap()
+            .center();
+        click_hosts_test_target(&ctx, &mut app, size, next);
+        let second_page = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        let child = hosts_test_text(&second_page, "Grupo 4").unwrap().center();
+        click_hosts_test_target(&ctx, &mut app, size, child);
+        let inside = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        assert!(hosts_test_text(&inside, "Subgrupo").is_some());
+        let back = format!("{}  Voltar", icons::CARET_LEFT);
+        let back = hosts_test_text(&inside, &back).unwrap().center();
+        click_hosts_test_target(&ctx, &mut app, size, back);
+        assert!(app.folder.is_none());
+        let returned = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        assert!(hosts_test_text(&returned, "Grupo 4").is_some());
     }
 
     fn click_hosts_test_target(
