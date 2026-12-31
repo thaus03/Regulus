@@ -156,9 +156,18 @@ pub fn card(
         (Some("RDP"), false) => design::hex(0x634291),
         _ => visual.hyperlink_color,
     };
+    let compact = size.y <= 44.0;
+    let slim = size.y <= 32.0;
+    let (tile_inset, tile_size, text_inset) = if slim {
+        (14.0, 20.0, 28.0)
+    } else if compact {
+        (22.0, 28.0, 42.0)
+    } else {
+        (30.0, 36.0, 56.0)
+    };
     let tile = egui::Rect::from_center_size(
-        rect.left_center() + egui::vec2(30.0, 0.0),
-        egui::vec2(36.0, 36.0),
+        rect.left_center() + egui::vec2(tile_inset, 0.0),
+        egui::Vec2::splat(tile_size),
     );
     ui.painter()
         .rect_filled(tile, 8, accent.gamma_multiply(0.18));
@@ -166,29 +175,49 @@ pub fn card(
         tile.center(),
         egui::Align2::CENTER_CENTER,
         icon,
-        egui::FontId::proportional(20.0),
+        egui::FontId::proportional(if slim { 14.0 } else { 20.0 }),
         accent,
     );
-    let text_end = rect.right() - if pill.is_some() { 89.0 } else { 35.0 };
-    let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
-        rect.min,
+    let text_end = rect.right()
+        - if pill.is_some() {
+            89.0
+        } else if compact {
+            31.0
+        } else {
+            35.0
+        };
+    let origin = rect.left_center() + egui::vec2(text_inset, 0.0);
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(origin.x, rect.top()),
         egui::pos2(text_end, rect.bottom()),
-    ));
-    let origin = rect.left_center() + egui::vec2(56.0, 0.0);
-    painter.text(
-        origin - egui::vec2(0.0, 9.0),
-        egui::Align2::LEFT_CENTER,
-        name,
-        egui::FontId::new(14.0, egui::FontFamily::Name("Inter SemiBold".into())),
-        visual.text_color(),
     );
-    painter.text(
-        origin + egui::vec2(0.0, 10.0),
-        egui::Align2::LEFT_CENTER,
-        detail,
-        egui::FontId::proportional(11.0),
-        visual.weak_text_color(),
-    );
+    let painter = ui.painter().with_clip_rect(text_clip);
+    let name_size = if slim { 12.0 } else { 14.0 };
+    for (text, font, color, offset) in [
+        (
+            name,
+            egui::FontId::new(name_size, egui::FontFamily::Name("Inter SemiBold".into())),
+            visual.text_color(),
+            if slim { -6.5 } else { -9.0 },
+        ),
+        (
+            detail,
+            egui::FontId::proportional(if slim { 10.0 } else { 11.0 }),
+            visual.weak_text_color(),
+            if slim { 7.5 } else { 10.0 },
+        ),
+    ] {
+        let mut job =
+            egui::text::LayoutJob::simple(text.to_owned(), font, color, text_clip.width().max(0.0));
+        job.wrap.max_rows = 1;
+        job.wrap.break_anywhere = true;
+        let galley = painter.layout_job(job);
+        painter.galley(
+            origin + egui::vec2(0.0, offset - galley.size().y / 2.0),
+            galley,
+            color,
+        );
+    }
     if let Some(pill) = pill {
         let chip = egui::Rect::from_center_size(
             rect.right_center() - egui::vec2(54.0, 0.0),
