@@ -417,9 +417,9 @@ impl RegulusApp {
         };
         let narrow = ui.available_width() < 460.0;
         let inset = if ui.available_width() > 600.0 { 24 } else { 6 };
-        egui::ScrollArea::vertical().show(ui, |ui| {
+        ui.scope(|ui| {
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(inset, if narrow { 4 } else { 12 }))
+                .inner_margin(egui::Margin::symmetric(inset, if narrow { 2 } else { 12 }))
                 .show(ui, |ui| {
                     ui.spacing_mut().item_spacing = egui::vec2(8.0, if narrow { 4.0 } else { 8.0 });
                     ui.spacing_mut().interact_size.y = if narrow { 30.0 } else { 36.0 };
@@ -593,21 +593,6 @@ impl RegulusApp {
                         }
                         _ => &query,
                     };
-                    let grid = |min_width: f32| {
-                        let gap = ui.spacing().item_spacing.x;
-                        let available = ui.available_width();
-                        let columns = if self.list_hosts {
-                            1
-                        } else {
-                            (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 3)
-                        };
-                        (
-                            columns,
-                            (available - gap * (columns - 1) as f32) / columns as f32,
-                        )
-                    };
-                    let (columns, width) = grid(240.0);
-                    let (group_columns, group_width) = grid(if narrow { 190.0 } else { 240.0 });
                     let groups: Vec<_> = entries
                         .iter()
                         .filter_map(|entry| match entry {
@@ -619,43 +604,10 @@ impl RegulusApp {
                         .collect();
                     if !groups.is_empty() {
                         ui.add_space(if narrow { 0.0 } else { 8.0 });
-                        ui.horizontal(|ui| {
-                            ui.label(design::title("Grupos", 17.0));
-                            ui.weak(count_label(groups.len(), "grupo", "grupos"));
-                        });
-                        for group in groups.chunks(group_columns) {
-                            ui.horizontal(|ui| {
-                                for folder in group {
-                                    let mut hosts = Vec::new();
-                                    sessions::collect(
-                                        &folder.entries,
-                                        "",
-                                        ProtocolFilter::All,
-                                        &mut hosts,
-                                    );
-                                    let card = sessions::card(
-                                        ui,
-                                        egui::vec2(group_width, if narrow { 44.0 } else { 66.0 }),
-                                        icons::FOLDER_SIMPLE,
-                                        &folder.name,
-                                        &count_label(hosts.len(), "host", "hosts"),
-                                        None,
-                                        false,
-                                    )
-                                    .with_menu(ui, |ui| {
-                                        sessions::entry_menu(
-                                            ui,
-                                            folder.id,
-                                            true,
-                                            false,
-                                            &mut action,
-                                        )
-                                    });
-                                    if card.clicked() {
-                                        self.folder = Some(folder.id);
-                                    }
-                                }
-                            });
+                        if let Some(folder) =
+                            Self::host_groups(ui, &groups, self.folder, narrow, &mut action)
+                        {
+                            self.folder = Some(folder);
                         }
                     }
                     ui.add_space(if narrow { 0.0 } else { 8.0 });
@@ -672,80 +624,167 @@ impl RegulusApp {
                         ));
                         ui.weak(count_label(hosts.len(), "host", "hosts"));
                     });
-                    if hosts.is_empty() {
-                        ui.weak(if self.config.entries.is_empty() {
-                            "Nenhuma sessão salva."
-                        } else {
-                            "Nenhum resultado."
-                        });
-                    }
-                    for row in hosts.chunks(columns) {
-                        ui.horizontal(|ui| {
-                            for session in row {
-                                let (pill, icon) = sessions::protocol(session);
-                                let address = if let Some(connection) = session.target.connection()
-                                {
-                                    match &connection.username {
-                                        Some(username) => format!("{username}@{}", connection.host),
-                                        None => connection.host.clone(),
-                                    }
-                                } else if let SessionTarget::Wsl(settings) = &session.target {
-                                    settings.distro.clone()
+                    egui::ScrollArea::vertical()
+                        .id_salt("host-list")
+                        .min_scrolled_height(0.0)
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            let gap = ui.spacing().item_spacing.x;
+                            let available = ui.available_width();
+                            let columns = if self.list_hosts {
+                                1
+                            } else {
+                                (((available + gap) / (240.0 + gap)).floor() as usize).clamp(1, 3)
+                            };
+                            let width = (available - gap * (columns - 1) as f32) / columns as f32;
+                            if hosts.is_empty() {
+                                ui.weak(if self.config.entries.is_empty() {
+                                    "Nenhuma sessão salva."
                                 } else {
-                                    String::new()
-                                };
-                                let card = sessions::card(
-                                    ui,
-                                    egui::vec2(width, if narrow { 44.0 } else { 66.0 }),
-                                    icon,
-                                    &session.name,
-                                    &address,
-                                    Some(pill),
-                                    self.selected == Some(session.id),
-                                )
-                                .with_menu(ui, |ui| {
-                                    sessions::entry_menu(
-                                        ui,
-                                        session.id,
-                                        false,
-                                        session.target.connection().is_some(),
-                                        &mut action,
-                                    )
+                                    "Nenhum resultado."
                                 });
-                                if card.double_clicked() {
-                                    action = Some(TreeAction::Connect(session.id));
-                                } else if card.clicked() {
-                                    action = Some(TreeAction::Select(session.id));
-                                }
                             }
-                        });
-                    }
-                    if let Some(session) = hosts
-                        .iter()
-                        .find(|session| Some(session.id) == self.selected)
-                    {
-                        ui.horizontal(|ui| {
-                            ui.label(&session.name);
-                            if ui.button("Conectar").clicked() {
-                                action = Some(TreeAction::Connect(session.id));
+                            for row in hosts.chunks(columns) {
+                                ui.horizontal(|ui| {
+                                    for session in row {
+                                        let (pill, icon) = sessions::protocol(session);
+                                        let address = if let Some(connection) =
+                                            session.target.connection()
+                                        {
+                                            match &connection.username {
+                                                Some(username) => {
+                                                    format!("{username}@{}", connection.host)
+                                                }
+                                                None => connection.host.clone(),
+                                            }
+                                        } else if let SessionTarget::Wsl(settings) = &session.target
+                                        {
+                                            settings.distro.clone()
+                                        } else {
+                                            String::new()
+                                        };
+                                        let card = sessions::card(
+                                            ui,
+                                            egui::vec2(width, if narrow { 44.0 } else { 66.0 }),
+                                            icon,
+                                            &session.name,
+                                            &address,
+                                            Some(pill),
+                                            self.selected == Some(session.id),
+                                        )
+                                        .with_menu(ui, |ui| {
+                                            sessions::entry_menu(
+                                                ui,
+                                                session.id,
+                                                false,
+                                                session.target.connection().is_some(),
+                                                &mut action,
+                                            )
+                                        });
+                                        if card.double_clicked() {
+                                            action = Some(TreeAction::Connect(session.id));
+                                        } else if card.clicked() {
+                                            action = Some(TreeAction::Select(session.id));
+                                        }
+                                    }
+                                });
                             }
-                            if matches!(session.target, SessionTarget::Rdp(_))
-                                && ui.button("Abrir no cliente do sistema").clicked()
+                            if let Some(session) = hosts
+                                .iter()
+                                .find(|session| Some(session.id) == self.selected)
                             {
-                                self.rdp.open_system_client(
-                                    session,
-                                    &self.config.entries,
-                                    self.vault.as_ref(),
-                                    &mut self.error,
-                                );
+                                ui.horizontal(|ui| {
+                                    ui.label(&session.name);
+                                    if ui.button("Conectar").clicked() {
+                                        action = Some(TreeAction::Connect(session.id));
+                                    }
+                                    if matches!(session.target, SessionTarget::Rdp(_))
+                                        && ui.button("Abrir no cliente do sistema").clicked()
+                                    {
+                                        self.rdp.open_system_client(
+                                            session,
+                                            &self.config.entries,
+                                            self.vault.as_ref(),
+                                            &mut self.error,
+                                        );
+                                    }
+                                });
                             }
                         });
-                    }
                 })
         });
         if let Some(action) = action {
             self.tree_action(ui.ctx(), action);
         }
+    }
+
+    fn host_groups(
+        ui: &mut egui::Ui,
+        groups: &[&Folder],
+        current_folder: Option<Uuid>,
+        narrow: bool,
+        action: &mut Option<TreeAction>,
+    ) -> Option<Uuid> {
+        let gap = ui.spacing().item_spacing.x;
+        let available = ui.available_width();
+        let min_width = if narrow { 120.0 } else { 220.0 };
+        let columns = (((available + gap) / (min_width + gap)).floor() as usize)
+            .clamp(1, 3)
+            .min(groups.len());
+        let width = (available - gap * (columns - 1) as f32) / columns as f32;
+        let pages = groups.len().div_ceil(columns);
+        let id = ui.make_persistent_id(("host-groups-page", current_folder));
+        let mut page = ui
+            .data(|data| data.get_temp::<usize>(id).unwrap_or_default())
+            .min(pages - 1);
+        ui.horizontal(|ui| {
+            ui.label(design::title("Grupos", 17.0));
+            ui.weak(count_label(groups.len(), "grupo", "grupos"));
+            if pages > 1 {
+                if ui
+                    .add_enabled(page > 0, egui::Button::new(icons::CARET_LEFT).small())
+                    .on_hover_text("Grupos anteriores")
+                    .clicked()
+                {
+                    page -= 1;
+                }
+                ui.label(format!("{}/{}", page + 1, pages));
+                if ui
+                    .add_enabled(
+                        page + 1 < pages,
+                        egui::Button::new(icons::CARET_RIGHT).small(),
+                    )
+                    .on_hover_text("Próximos grupos")
+                    .clicked()
+                {
+                    page += 1;
+                }
+            }
+        });
+        ui.data_mut(|data| data.insert_temp(id, page));
+        let mut opened = None;
+        ui.horizontal(|ui| {
+            for folder in groups.iter().skip(page * columns).take(columns) {
+                let mut hosts = Vec::new();
+                sessions::collect(&folder.entries, "", ProtocolFilter::All, &mut hosts);
+                let card = sessions::card(
+                    ui,
+                    egui::vec2(width, if narrow { 32.0 } else { 44.0 }),
+                    icons::FOLDER_SIMPLE,
+                    &folder.name,
+                    &count_label(hosts.len(), "host", "hosts"),
+                    None,
+                    false,
+                )
+                .with_menu(ui, |ui| {
+                    sessions::entry_menu(ui, folder.id, true, false, action)
+                });
+                if card.clicked() {
+                    opened = Some(folder.id);
+                }
+            }
+        });
+        opened
     }
 
     fn tree_action(&mut self, ctx: &egui::Context, action: TreeAction) {
@@ -3461,6 +3500,129 @@ mod tests {
             assert_eq!(first_group.top(), second_group.top());
             assert!(hosts.top() > first_group.bottom());
             assert!(find("Desktop QA").is_some());
+        }
+    }
+
+    #[test]
+    fn three_groups_and_the_first_host_fit_before_scrolling_in_grid_and_list() {
+        use eframe::App as _;
+
+        let name = "Servidor de processamento e consolidação de relatórios operacionais da plataforma de faturamento e conciliação de pagamentos da região sudeste — homologação e auditoria";
+        let mut config = Config::default();
+        for group in ["Plataforma", "Dados", "Operações"] {
+            config.entries.push(Entry::Folder(Folder {
+                id: Uuid::new_v4(),
+                name: group.into(),
+                entries: Vec::new(),
+                default_credential_id: None,
+            }));
+        }
+        for i in 0..13 {
+            let label = if i == 0 {
+                name.to_owned()
+            } else {
+                format!("Host QA {i:02}")
+            };
+            config
+                .entries
+                .push(Entry::Session(jump_session(&label, Vec::new())));
+        }
+
+        for size in [egui::vec2(480.0, 320.0), egui::vec2(960.0, 600.0)] {
+            for list_hosts in [false, true] {
+                let ctx = egui::Context::default();
+                design::install(&ctx);
+                let mut app = RegulusApp {
+                    config: config.clone(),
+                    config_path: Some("sessions.toml".into()),
+                    list_hosts,
+                    ..Default::default()
+                };
+                let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+                let mut frame = eframe::Frame::_new_kittest();
+                let mut draw = |events, time| {
+                    ctx.run(
+                        egui::RawInput {
+                            screen_rect: Some(screen),
+                            events,
+                            time: Some(time),
+                            ..Default::default()
+                        },
+                        |ctx| app.update(ctx, &mut frame),
+                    )
+                };
+                draw(vec![], 0.0);
+                let output = draw(vec![], 0.1);
+                let visible = |output: &egui::FullOutput, label: &str| {
+                    output
+                        .shapes
+                        .iter()
+                        .find_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                                shape
+                                    .clip_rect
+                                    .contains_rect(rect)
+                                    .then(|| (rect, text.galley.clone()))
+                            }
+                            _ => None,
+                        })
+                        .unwrap_or_else(|| {
+                            panic!("{label} is not visible at {size:?}, list={list_hosts}")
+                        })
+                };
+                let group_positions = |output| {
+                    ["Plataforma", "Dados", "Operações"].map(|label| visible(output, label).0)
+                };
+                let groups = group_positions(&output);
+                assert_eq!(groups[0].top(), groups[2].top());
+                let (name_rect, galley) = visible(&output, name);
+                assert!(galley.elided);
+                assert_eq!(galley.rows[0].glyphs.last().unwrap().chr, '…');
+                let badge = visible(&output, "SSH").0;
+                assert!(name_rect.right() < badge.left());
+                let menu = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text)
+                            if text.galley.text() == icons::DOTS_THREE_VERTICAL =>
+                        {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            ((rect.center().y - badge.center().y).abs() <= 2.0).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap();
+                assert!(badge.right() < menu.left());
+                let detail = visible(&output, "example.test").0;
+                assert!(detail.top() > name_rect.top());
+
+                let pointer = egui::Event::PointerMoved(name_rect.center());
+                draw(vec![pointer], 0.2);
+                draw(vec![], 1.2);
+                let hovered = draw(vec![], 1.5);
+                assert!(hovered.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text)
+                        if !text.galley.elided && text.galley.text().contains(name)
+                            && text.galley.text().contains("example.test")
+                )));
+
+                draw(
+                    vec![egui::Event::MouseWheel {
+                        unit: egui::MouseWheelUnit::Point,
+                        delta: egui::vec2(0.0, -300.0),
+                        modifiers: egui::Modifiers::NONE,
+                    }],
+                    1.6,
+                );
+                let scrolled = draw(vec![], 1.9);
+                assert_eq!(group_positions(&scrolled), groups);
+                assert!(!scrolled.shapes.iter().any(|shape| matches!(
+                    &shape.shape, egui::Shape::Text(text) if text.galley.text() == name
+                        && shape.clip_rect.contains_rect(text.galley.rect.translate(text.pos.to_vec2()))
+                )));
+            }
         }
     }
 
