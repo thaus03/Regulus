@@ -21,6 +21,7 @@ use crate::preferences::{Preferences, RightClick, TerminalColors};
 
 const PADDING: f32 = 16.0;
 const SCROLLBAR_WIDTH: f32 = 12.0;
+const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 18.0;
 
 struct GridSize(Size);
 
@@ -377,25 +378,55 @@ impl Terminal {
         } else {
             id
         };
-        let track = Rect::from_min_max(
+        let bar = Rect::from_min_max(
             outer.right_top() + Vec2::new(-SCROLLBAR_WIDTH - 2.0, 4.0),
             outer.right_bottom() + Vec2::new(-2.0, -4.0),
         );
         let show_scrollbar = self.term.grid().history_size() > 0
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
             && outer.width() > 2.0 * PADDING
-            && track.height() > 0.0;
+            && bar.height() > 0.0;
+        let track_with_arrows = bar.shrink2(Vec2::new(0.0, SCROLLBAR_WIDTH));
+        let show_arrows = show_scrollbar && track_with_arrows.height() > SCROLLBAR_MIN_THUMB_HEIGHT;
+        let track = if show_arrows { track_with_arrows } else { bar };
         let mut surface = outer;
         if show_scrollbar {
-            surface.max.x = track.min.x;
+            surface.max.x = bar.min.x;
         }
         let response = ui.interact(surface, id, egui::Sense::click_and_drag());
         let scrollbar = show_scrollbar
             .then(|| ui.interact(track, id.with("scrollback"), egui::Sense::click_and_drag()));
+        let arrows = show_arrows.then(|| {
+            [
+                (1, bar.with_max_y(track.top()), "Rolar uma linha para cima"),
+                (
+                    -1,
+                    bar.with_min_y(track.bottom()),
+                    "Rolar uma linha para baixo",
+                ),
+            ]
+            .map(|(lines, rect, label)| {
+                let arrow = ui.interact(
+                    rect,
+                    id.with(("scrollback-arrow", lines)),
+                    egui::Sense::CLICK,
+                );
+                arrow.widget_info(|| {
+                    egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
+                });
+                (lines, arrow)
+            })
+        });
+        let arrow_scroll = arrows.iter().flatten().find_map(|(lines, arrow)| {
+            arrow
+                .clicked_by(egui::PointerButton::Primary)
+                .then_some(*lines)
+        });
         self.focus_id = Some(response.id);
         if focus
             || response.clicked()
             || response.drag_started()
+            || arrow_scroll.is_some()
             || scrollbar.as_ref().is_some_and(|bar| {
                 let primary = egui::PointerButton::Primary;
                 bar.clicked_by(primary)
@@ -499,7 +530,10 @@ impl Terminal {
             height: u32::from(rows) * (cell.y * scale).round() as u32,
         };
         self.restore_size(size);
-        if response.hovered() || scrollbar.as_ref().is_some_and(egui::Response::hovered) {
+        if response.hovered()
+            || scrollbar.as_ref().is_some_and(egui::Response::hovered)
+            || arrows.iter().flatten().any(|(_, arrow)| arrow.hovered())
+        {
             let scroll = ui.input_mut(|input| {
                 let scroll = input.smooth_scroll_delta.y;
                 if scroll.abs() >= 1.0 {
@@ -517,6 +551,9 @@ impl Terminal {
             self.scrollbar_input(scrollbar);
         } else {
             self.scrollbar_grab = None;
+        }
+        if let Some(lines) = arrow_scroll {
+            self.term.scroll_display(Scroll::Delta(lines));
         }
         let mut word_selection = false;
         let previous_click = if ui.input(|input| input.pointer.any_released()) {
@@ -747,6 +784,22 @@ impl Terminal {
                     },
                 ),
             );
+            let painter = ui.painter().with_clip_rect(bar);
+            for (lines, arrow) in arrows.iter().flatten() {
+                let center = arrow.rect.center();
+                let dy = (arrow.rect.height() / 4.0).min(1.5) * *lines as f32;
+                painter.add(egui::Shape::line(
+                    vec![
+                        center + Vec2::new(-3.0, dy),
+                        center - Vec2::new(0.0, dy),
+                        center + Vec2::new(3.0, dy),
+                    ],
+                    egui::Stroke::new(
+                        1.0_f32,
+                        bg.lerp_to_gamma(fg, if arrow.hovered() { 0.85 } else { 0.62 }),
+                    ),
+                ));
+            }
         }
         output
     }
@@ -755,7 +808,7 @@ impl Terminal {
         let grid = self.term.grid();
         let history = grid.history_size();
         let height = (track.height() * grid.screen_lines() as f32 / grid.total_lines() as f32)
-            .max(18.0)
+            .max(SCROLLBAR_MIN_THUMB_HEIGHT)
             .min(track.height());
         let fraction = 1.0 - grid.display_offset() as f32 / history.max(1) as f32;
         let top = track.top() + (track.height() - height) * fraction;
@@ -1404,6 +1457,60 @@ mod tests {
     }
 
     #[test]
+    fn compact_multi_exec_scrollbar_still_pages_and_drags() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        terminal.advance(&b"history\r\n".repeat(150), preferences.terminal_colors);
+        let mut draw = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 54.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        terminal.show_multi_exec(ui, false, true, preferences);
+                    });
+                },
+            );
+            let id = terminal.focus_id.unwrap();
+            let bar = ctx.read_response(id.with("scrollback")).unwrap().rect;
+            (
+                id,
+                bar,
+                terminal.scrollbar_thumb(bar),
+                terminal.term.grid().display_offset(),
+                terminal.term.grid().history_size(),
+                terminal.term.grid().screen_lines(),
+            )
+        };
+        let event = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (id, bar, thumb, offset, history, screen_lines) = draw(vec![]);
+        assert_eq!(offset, 0);
+        assert!(
+            ctx.read_response(id.with(("scrollback-arrow", 1)))
+                .is_none()
+        );
+        assert!(bar.height() > thumb.height());
+        let page = Pos2::new(bar.center().x, bar.top() + 1.0);
+        let (_, _, thumb, offset, _, _) = draw(vec![event(page, true), event(page, false)]);
+        assert_eq!(offset, screen_lines);
+        draw(vec![event(thumb.center(), true)]);
+        assert_eq!(draw(vec![egui::Event::PointerMoved(page)]).3, history);
+        assert_eq!(draw(vec![event(page, false)]).3, history);
+    }
+
+    #[test]
     fn scrollbar_click_preserves_terminal_keyboard_input() {
         let ctx = egui::Context::default();
         let mut terminal = Terminal::default();
@@ -1443,6 +1550,104 @@ mod tests {
         let (focused, input) = draw(events);
         assert!(focused);
         assert!(matches!(input.as_slice(), [TerminalInput::Bytes(bytes)] if bytes == b"x"));
+    }
+
+    #[test]
+    fn scrollbar_arrows_move_only_their_viewport_one_line_and_keep_keyboard_focus() {
+        let ctx = egui::Context::default();
+        let mut terminals = [Terminal::default(), Terminal::default()];
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        let mut draw = |events, history| {
+            if history {
+                for terminal in &mut terminals {
+                    terminal.advance(&b"history\r\n".repeat(40), preferences.terminal_colors);
+                }
+            }
+            let mut inputs = [Vec::new(), Vec::new()];
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(600.0, 400.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.columns(2, |columns| {
+                            for ((terminal, input), ui) in
+                                terminals.iter_mut().zip(&mut inputs).zip(columns)
+                            {
+                                *input = terminal.show_input(ui, false, true, preferences);
+                            }
+                        });
+                    });
+                },
+            );
+            (
+                terminals
+                    .each_ref()
+                    .map(|terminal| terminal.term.grid().display_offset()),
+                terminals[0].term.grid().history_size(),
+                terminals[0].focus_id.unwrap(),
+                inputs,
+            )
+        };
+        let click = |y| {
+            [true, false]
+                .map(|pressed| egui::Event::PointerButton {
+                    pos: Pos2::new(284.0, y),
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                })
+                .to_vec()
+        };
+        let (_, history, terminal_id, _) = draw(vec![], false);
+        let up = terminal_id.with(("scrollback-arrow", 1));
+        assert_eq!(history, 0);
+        assert!(ctx.read_response(up).is_none());
+        assert_eq!(draw(click(16.0), false).0, [0, 0]);
+        draw(vec![], true);
+        let (_, history, _, _) = draw(vec![], false);
+        let up = ctx.read_response(up).unwrap();
+        let down = ctx
+            .read_response(terminal_id.with(("scrollback-arrow", -1)))
+            .unwrap();
+        assert!(!up.sense.is_focusable());
+        assert!(!down.sense.is_focusable());
+        let (up, down) = (up.rect.center().y, down.rect.center().y);
+        for (y, expected) in [(down, 0), (up, 1), (up, 2), (down, 1), (down, 0)] {
+            let (offsets, _, _, inputs) = draw(click(y), false);
+            assert_eq!(offsets, [expected, 0]);
+            assert!(inputs.iter().all(Vec::is_empty));
+            assert_eq!(ctx.memory(|memory| memory.focused()), Some(terminal_id));
+        }
+        for expected in (1..=history).chain([history]) {
+            let (offsets, _, _, inputs) = draw(click(up), false);
+            assert_eq!(offsets, [expected, 0]);
+            assert!(inputs.iter().all(Vec::is_empty));
+        }
+        let (_, _, _, [input, neighbor]) = draw(vec![egui::Event::Text("x".into())], false);
+        assert!(matches!(input.as_slice(), [TerminalInput::Bytes(bytes)] if bytes == b"x"));
+        assert!(neighbor.is_empty());
+        let (_, _, _, [input, neighbor]) = draw(
+            vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(matches!(
+            input.as_slice(),
+            [TerminalInput::Key(Key::Tab, Modifiers::NONE)]
+        ));
+        assert!(neighbor.is_empty());
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(terminal_id));
     }
 
     #[test]
