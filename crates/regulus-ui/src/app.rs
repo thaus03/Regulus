@@ -53,6 +53,7 @@ pub struct RegulusApp {
     activation: Option<Activation>,
     ssh: SshTabs,
     rdp: RdpTabs,
+    tabs_overflow_open: bool,
     server_monitor: Option<ServerMonitor>,
     focus_mode: bool,
 }
@@ -1559,6 +1560,7 @@ impl RegulusApp {
             )
             .collect::<Vec<_>>();
         if tabs.is_empty() {
+            self.tabs_overflow_open = false;
             return false;
         }
         let active = self.ssh.active().or_else(|| self.rdp.active());
@@ -1592,12 +1594,12 @@ impl RegulusApp {
             .collect();
         let hidden_count = hidden.len();
         let ssh_count = tabs.iter().take_while(|(_, rdp)| !rdp).count();
-        let mut overflow_select = None;
-        let toggle_focus = ui
+        let action = (!multi).then_some(focus_label);
+        let mut overflow_action = None;
+        let mut toggle_focus = ui
             .horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
                 ui.spacing_mut().interact_size.y = design::TAB_HEIGHT;
-                let action = (!multi).then_some(focus_label);
                 let (selected, focus) = self.ssh.tabs(
                     ui,
                     &widths[..ssh_count],
@@ -1630,38 +1632,75 @@ impl RegulusApp {
                         egui::Button::new(overflow_label(hidden_count)),
                     );
                     let height = (ui.ctx().content_rect().height() * 0.55).min(280.0);
-                    design::tab_overflow_popup(&button).width(224.0).show(|ui| {
-                        ui.set_width(224.0);
-                        ui.spacing_mut().interact_size.y = 24.0;
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        egui::ScrollArea::vertical()
-                            .max_height(height)
-                            .show(ui, |ui| {
-                                let tabs = self.ssh.tab_specs().map(|tab| (tab, false)).chain(
-                                    self.rdp
-                                        .tab_specs()
-                                        .filter(|_| !multi)
-                                        .map(|tab| (tab, true)),
-                                );
-                                for (tab, rdp) in tabs {
-                                    if hidden.contains(&tab.id) && tab.overflow_item(ui).clicked() {
-                                        overflow_select = Some((tab.id, rdp));
-                                        ui.close();
+                    if button.clicked() {
+                        self.tabs_overflow_open = !self.tabs_overflow_open;
+                    }
+                    design::tab_overflow_popup(&button)
+                        .open_bool(&mut self.tabs_overflow_open)
+                        .width(224.0)
+                        .show(|ui| {
+                            ui.set_width(224.0);
+                            ui.spacing_mut().interact_size.y = 24.0;
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            egui::ScrollArea::vertical()
+                                .max_height(height)
+                                .show(ui, |ui| {
+                                    let tabs = self.ssh.tab_specs().map(|tab| (tab, false)).chain(
+                                        self.rdp
+                                            .tab_specs()
+                                            .filter(|_| !multi)
+                                            .map(|tab| (tab, true)),
+                                    );
+                                    for (tab, rdp) in tabs {
+                                        if hidden.contains(&tab.id) {
+                                            let (clicked, item) = tab.overflow_item(
+                                                ui,
+                                                design::TabMenu {
+                                                    focus: action,
+                                                    terminal_export: !rdp,
+                                                },
+                                            );
+                                            if clicked || item.is_some() {
+                                                overflow_action = Some((tab.id, rdp, item));
+                                                ui.close();
+                                            }
+                                        }
                                     }
-                                }
-                            });
-                    });
+                                });
+                        });
+                } else {
+                    self.tabs_overflow_open = false;
                 }
                 toggle
             })
             .inner;
-        if let Some((id, rdp)) = overflow_select {
+        if let Some((id, rdp, item)) = overflow_action {
             if rdp {
-                self.ssh.hide();
-                self.rdp.select(id);
+                let (selected, focus) = self.rdp.tab_action(
+                    ui.ctx(),
+                    id,
+                    item,
+                    &self.config.entries,
+                    self.vault.as_ref(),
+                    dir,
+                );
+                if selected {
+                    self.ssh.hide();
+                }
+                toggle_focus |= focus;
             } else {
-                self.rdp.hide();
-                self.ssh.select(id);
+                let (selected, focus) = self.ssh.tab_action(
+                    ui.ctx(),
+                    id,
+                    item,
+                    &self.config.entries,
+                    self.vault.as_ref(),
+                    dir,
+                );
+                if selected {
+                    self.rdp.hide();
+                }
+                toggle_focus |= focus;
             }
             ui.ctx().request_repaint();
         }
@@ -2708,6 +2747,84 @@ mod tests {
         for label in [icons::HOUSE_SIMPLE, icons::PLUS, ENTER_FOCUS] {
             assert!((center(label) - toolbar).abs() <= 3.0, "{label}");
         }
+    }
+
+    #[test]
+    fn overflow_tab_actions_do_not_activate_the_hidden_tab() {
+        let (ctx, mut app, _directory) = zoom_workspace();
+        let active = app.ssh.active().unwrap();
+        let ssh = app.config.entries[0].id();
+        for _ in 0..5 {
+            app.connect(&ctx, ssh);
+        }
+        app.ssh.select(active);
+        let draw = |app: &mut RegulusApp, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(480.0, 320.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        app.workspace_tabs(ui, false, ENTER_FOCUS);
+                    });
+                },
+            )
+        };
+        let text_positions = |frame: &egui::FullOutput, needle: &str| {
+            frame
+                .shapes
+                .iter()
+                .filter_map(|shape| {
+                    let egui::Shape::Text(text) = &shape.shape else {
+                        return None;
+                    };
+                    text.galley
+                        .text()
+                        .ends_with(needle)
+                        .then_some(text.pos + text.galley.size() / 2.0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let click = |pos, button| {
+            let event = |pressed| egui::Event::PointerButton {
+                pos,
+                button,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), event(true), event(false)]
+        };
+        let trigger = text_positions(&draw(&mut app, vec![]), " abas")[0];
+        draw(&mut app, click(trigger, egui::PointerButton::Primary));
+        let frame = draw(&mut app, vec![]);
+        let hidden_ssh = text_positions(&frame, "SSH de teste")
+            .into_iter()
+            .find(|pos| pos.y > trigger.y + design::TAB_HEIGHT)
+            .unwrap();
+        draw(&mut app, click(hidden_ssh, egui::PointerButton::Secondary));
+        let frame = draw(&mut app, vec![]);
+        assert!(!text_positions(&frame, "Salvar saída como .txt…").is_empty());
+        let rename = text_positions(&frame, "Renomear aba")[0];
+        draw(&mut app, click(rename, egui::PointerButton::Primary));
+        assert!(app.ssh.has_modal());
+        assert_eq!(app.ssh.active(), Some(active));
+
+        draw(&mut app, vec![]);
+        draw(&mut app, click(trigger, egui::PointerButton::Primary));
+        let frame = draw(&mut app, vec![]);
+        let hidden_rdp = text_positions(&frame, "RDP de teste")[0];
+        let close = text_positions(&frame, icons::X)
+            .into_iter()
+            .find(|pos| (pos.y - hidden_rdp.y).abs() < 3.0)
+            .unwrap();
+        draw(&mut app, click(close, egui::PointerButton::Primary));
+        assert_eq!(app.rdp.tab_ids().count(), 0);
+        assert_eq!(app.ssh.active(), Some(active));
     }
 
     #[test]

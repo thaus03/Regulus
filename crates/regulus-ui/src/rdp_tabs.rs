@@ -266,21 +266,42 @@ impl RdpTabs {
                 }
             });
         }
-        if let Some((id, TabAction::Close)) = action {
-            self.tabs.retain(|tab| tab.id != id);
+        if let Some(id) = select {
+            self.select(id);
+        }
+        let (acted, focus) = action.map_or((false, false), |(id, item)| {
+            self.tab_action(ui.ctx(), id, Some(item), entries, vault, dir)
+        });
+        (select.is_some() || acted, focus)
+    }
+
+    pub fn tab_action(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        item: Option<TabAction>,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+    ) -> (bool, bool) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return (false, false);
+        };
+        if matches!(item, Some(TabAction::Close)) {
+            self.tabs.remove(index);
             if self.active == Some(id) {
                 self.active = None;
             }
+            return (false, false);
         }
-        if let Some((id, TabAction::Focus)) = action {
-            if self.active != Some(id) {
+        if item.is_none() || matches!(item, Some(TabAction::Focus)) {
+            if item.is_none() || self.active != Some(id) {
                 self.select(id);
             }
-            return (true, true);
+            return (true, item.is_some());
         }
-        if let Some((id, item)) = action
-            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-        {
+        if let Some(item) = item {
+            let tab = &mut self.tabs[index];
             match item {
                 TabAction::Close | TabAction::Focus | TabAction::Export => {}
                 TabAction::Rename => {
@@ -295,7 +316,7 @@ impl RdpTabs {
                     {
                         let session = session.clone();
                         self.hide();
-                        self.open(ui.ctx(), session, entries, vault, dir);
+                        self.open(ctx, session, entries, vault, dir);
                         return (true, false);
                     }
                 }
@@ -304,19 +325,17 @@ impl RdpTabs {
                         match tab.refresh_session(entries) {
                             Ok(()) => {
                                 tab.release_input();
-                                tab.start(ui.ctx(), client, entries, vault, false);
+                                tab.start(ctx, client, entries, vault, false);
                             }
                             Err(error) => tab.status = error,
                         }
-                        select = Some(id);
+                        self.select(id);
+                        return (true, false);
                     }
                 }
             }
         }
-        if let Some(id) = select {
-            self.select(id);
-        }
-        (select.is_some(), false)
+        (false, false)
     }
 
     pub fn workspace(

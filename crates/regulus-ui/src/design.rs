@@ -621,7 +621,14 @@ impl TabSpec<'_> {
         }
     }
 
-    pub fn overflow_item(&self, ui: &mut egui::Ui) -> egui::Response {
+    pub fn overflow_item(&self, ui: &mut egui::Ui, menu: TabMenu<'_>) -> (bool, Option<TabAction>) {
+        ui.push_id(self.id, |ui| {
+            ui.horizontal(|ui| self.overflow_row(ui, menu)).inner
+        })
+        .inner
+    }
+
+    fn overflow_row(&self, ui: &mut egui::Ui, menu: TabMenu<'_>) -> (bool, Option<TabAction>) {
         let indicator = match self.status {
             ConnectionStatus::Connected => icons::DOT_OUTLINE,
             ConnectionStatus::Connecting => icons::HOURGLASS,
@@ -640,11 +647,33 @@ impl TabSpec<'_> {
                 .fill(fill)
                 .stroke(egui::Stroke::NONE);
         }
-        let response = ui.add(button);
+        let height = ui.spacing().interact_size.y;
+        let name_width =
+            (ui.available_width() - TAB_CLOSE_WIDTH - ui.spacing().item_spacing.x).max(0.0);
+        let response = ui.add_sized([name_width, height], button);
         response.widget_info(|| {
             egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), self.tooltip())
         });
-        response.on_hover_text(self.tooltip())
+        let action = tab_context_menu(&response, menu);
+        let clicked = response.on_hover_text(self.tooltip()).clicked();
+        let close_label = format!("Fechar aba {}", self.name);
+        let close = ui
+            .add_sized(
+                [TAB_CLOSE_WIDTH, height],
+                egui::Button::new(icons::X).frame_when_inactive(false),
+            )
+            .on_hover_text(&close_label);
+        close.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &close_label)
+        });
+        (
+            clicked,
+            if close.clicked() {
+                Some(TabAction::Close)
+            } else {
+                action
+            },
+        )
     }
 }
 
@@ -772,39 +801,46 @@ pub fn connection_tab(
             ));
         }
     }
-    let mut action = None;
-    egui::Popup::context_menu(&response)
-        .width(224.0)
-        .show(|ui| {
-            ui.set_width(224.0);
-            for (icon, label, item) in [
-                (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
-                (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
-                (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
-            ]
-            .into_iter()
-            .chain(
-                menu.focus
-                    .map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)),
-            )
-            .chain(menu.terminal_export.then_some((
-                icons::FLOPPY_DISK,
-                "Salvar saída como .txt…",
-                TabAction::Export,
-            )))
-            .chain([(icons::X, "Fechar", TabAction::Close)])
-            {
-                if menu_item(ui, icon, label).clicked() {
-                    action = Some(item);
-                    ui.close();
-                }
-            }
-        });
+    let action = tab_context_menu(&response, menu);
     let clicked = response.on_hover_text(tooltip).clicked();
-    if close.clicked() {
-        action = Some(TabAction::Close);
-    }
-    (clicked, action)
+    (
+        clicked,
+        if close.clicked() {
+            Some(TabAction::Close)
+        } else {
+            action
+        },
+    )
+}
+
+fn tab_context_menu(response: &egui::Response, menu: TabMenu<'_>) -> Option<TabAction> {
+    let mut action = None;
+    egui::Popup::context_menu(response).width(224.0).show(|ui| {
+        ui.set_width(224.0);
+        for (icon, label, item) in [
+            (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
+            (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
+            (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
+        ]
+        .into_iter()
+        .chain(
+            menu.focus
+                .map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)),
+        )
+        .chain(menu.terminal_export.then_some((
+            icons::FLOPPY_DISK,
+            "Salvar saída como .txt…",
+            TabAction::Export,
+        )))
+        .chain([(icons::X, "Fechar", TabAction::Close)])
+        {
+            if menu_item(ui, icon, label).clicked() {
+                action = Some(item);
+                ui.close();
+            }
+        }
+    });
+    action
 }
 
 pub fn rename_tab(ctx: &egui::Context, id: regulus_core::Uuid, draft: &mut String) -> Option<bool> {

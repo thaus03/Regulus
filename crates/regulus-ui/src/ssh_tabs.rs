@@ -1103,10 +1103,25 @@ impl SshTabs {
         if let Some(id) = selected {
             self.select(id);
         }
-        let mut selected = selected.is_some();
-        if let Some((id, TabAction::Close)) = action
-            && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
-        {
+        let (acted, focus) = action.map_or((false, false), |(id, item)| {
+            self.tab_action(ui.ctx(), id, Some(item), entries, vault, dir)
+        });
+        (selected.is_some() || acted, focus)
+    }
+
+    pub fn tab_action(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        item: Option<TabAction>,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+    ) -> (bool, bool) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return (false, false);
+        };
+        if matches!(item, Some(TabAction::Close)) {
             self.tabs.remove(index);
             if let Some(mode) = &mut self.multi_exec {
                 mode.set_receiving(id, false);
@@ -1122,14 +1137,14 @@ impl SshTabs {
                     self.focus = true;
                 }
             }
+            return (false, false);
         }
-        if let Some((id, TabAction::Focus)) = action {
+        if item.is_none() || matches!(item, Some(TabAction::Focus)) {
             self.select(id);
-            return (true, true);
+            return (true, item.is_some());
         }
-        if let Some((id, item)) = action
-            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-        {
+        if let Some(item) = item {
+            let tab = &self.tabs[index];
             match item {
                 TabAction::Close | TabAction::Focus => {}
                 TabAction::Rename => {
@@ -1151,20 +1166,20 @@ impl SshTabs {
                         && tab.same_terminal_type(&session.target)
                     {
                         let session = session.clone();
-                        self.open(ui.ctx(), session, entries, vault, dir);
-                        selected = true;
+                        self.open(ctx, session, entries, vault, dir);
+                        return (true, false);
                     }
                 }
                 TabAction::Reconnect => {
                     if let Some(dir) = dir {
-                        self.reconnect(ui.ctx(), id, entries, vault, dir);
+                        self.reconnect(ctx, id, entries, vault, dir);
                         self.select(id);
-                        selected = true;
+                        return (true, false);
                     }
                 }
             }
         }
-        (selected, false)
+        (false, false)
     }
 
     pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
