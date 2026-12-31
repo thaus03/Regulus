@@ -213,6 +213,7 @@ impl RegulusApp {
                 app.error = Some(format!("Não foi possível ler as preferências: {error}"))
             }
         }
+        app.ssh.set_options(app.preferences.ssh_options());
         ctx.set_theme(app.theme);
         #[cfg(target_os = "linux")]
         crate::preferences::detect_system_theme(ctx.clone());
@@ -1658,6 +1659,7 @@ impl RegulusApp {
                 }
             }
             self.preferences = *prefs;
+            self.ssh.set_options(prefs.ssh_options());
             self.theme = *theme;
             ctx.set_theme(*theme);
             self.vault_deadline = None;
@@ -2463,10 +2465,8 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
-                compression: false,
                 startup_command: None,
                 jump_hosts,
-                remote_monitor: false,
                 tunnels: Vec::new(),
             }),
         }
@@ -2851,6 +2851,49 @@ mod tests {
                 app.rdp.prompt(ctx, &mut app.error);
             },
         )
+    }
+
+    #[test]
+    fn global_ssh_options_are_applied_only_after_saving_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp::load(dir.path(), false, &ctx);
+        let click = |app: &mut RegulusApp, label| {
+            let output = workspace_frame(&ctx, app, vec![]);
+            let pos = hosts_test_text(&output, label).unwrap().center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            workspace_frame(
+                &ctx,
+                app,
+                vec![egui::Event::PointerMoved(pos), button(true)],
+            );
+            workspace_frame(&ctx, app, vec![button(false)]);
+        };
+        app.settings = Some((app.theme, app.preferences));
+        workspace_frame(&ctx, &mut app, vec![]);
+        click(&mut app, "Compressão SSH");
+        assert!(app.settings.unwrap().1.ssh_compression);
+        click(&mut app, "Cancelar");
+        assert!(app.settings.is_none());
+        assert!(!app.preferences.ssh_compression);
+        assert!(!path.exists());
+
+        app.settings = Some((app.theme, app.preferences));
+        workspace_frame(&ctx, &mut app, vec![]);
+        click(&mut app, "Monitorar servidor Linux");
+        assert!(app.settings.unwrap().1.ssh_remote_monitor);
+        click(&mut app, "Salvar");
+        assert!(app.settings.is_none());
+        let restarted = RegulusApp::load(dir.path(), false, &ctx);
+        assert!(restarted.preferences.ssh_remote_monitor);
+        assert!(!restarted.preferences.ssh_compression);
     }
 
     fn workspace_zoom_key() -> egui::Event {
