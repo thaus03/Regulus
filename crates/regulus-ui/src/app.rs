@@ -408,9 +408,9 @@ impl RegulusApp {
         }) {
             self.folder = None;
         }
-        let current_folder = self
-            .folder
-            .and_then(|id| sessions::locate(&self.config.entries, id, None));
+        let folder_id = self.folder;
+        let current_folder =
+            folder_id.and_then(|id| sessions::locate(&self.config.entries, id, None));
         let entries = match current_folder {
             Some((_, Entry::Folder(folder))) => folder.entries.as_slice(),
             _ => &self.config.entries,
@@ -642,7 +642,7 @@ impl RegulusApp {
                         }
                     });
                     egui::ScrollArea::vertical()
-                        .id_salt("host-list")
+                        .id_salt(("host-list", folder_id))
                         .min_scrolled_height(0.0)
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -3691,6 +3691,72 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn opening_a_folder_does_not_inherit_the_root_host_scroll_offset() {
+        let sessions = |prefix| {
+            (0..14)
+                .map(|i| Entry::Session(jump_session(&format!("{prefix} {i:02}"), vec![])))
+                .collect::<Vec<_>>()
+        };
+        let mut entries = vec![test_host_folder("Pasta QA", sessions("Interno"))];
+        entries.extend(sessions("Externo"));
+        let mut app = RegulusApp {
+            config: Config {
+                entries,
+                ..Default::default()
+            },
+            list_hosts: true,
+            ..Default::default()
+        };
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let size = egui::vec2(960.0, 600.0);
+        draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        let output = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        let host = hosts_test_text(&output, "Interno 00").unwrap().center();
+        draw_hosts_test_frame(
+            &ctx,
+            &mut app,
+            size,
+            vec![
+                egui::Event::PointerMoved(host),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -360.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let scrolled = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        assert!(hosts_test_text(&scrolled, "Interno 00").is_none());
+        let folder = hosts_test_text(&scrolled, "Pasta QA").unwrap().center();
+        click_hosts_test_target(&ctx, &mut app, size, folder);
+        assert!(app.folder.is_some());
+        let output = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+        assert!(hosts_test_text(&output, "Interno 00").is_some());
+    }
+
+    fn click_hosts_test_target(
+        ctx: &egui::Context,
+        app: &mut RegulusApp,
+        size: egui::Vec2,
+        pos: egui::Pos2,
+    ) {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        draw_hosts_test_frame(
+            ctx,
+            app,
+            size,
+            vec![egui::Event::PointerMoved(pos), button(true)],
+        );
+        draw_hosts_test_frame(ctx, app, size, vec![button(false)]);
     }
 
     fn test_host_folder(name: &str, entries: Vec<Entry>) -> Entry {
