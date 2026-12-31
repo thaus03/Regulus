@@ -134,6 +134,26 @@ pub fn menu_item(ui: &mut egui::Ui, icon: &str, label: &str) -> egui::Response {
     sidebar_item(ui, icon, label, false, false)
 }
 
+const MENU_LABEL_INSET: f32 = 38.0;
+const MENU_LABEL_SIZE: f32 = 14.0;
+
+pub fn card_menu_item(ui: &mut egui::Ui, icon: &str, label: &str, height: f32) -> egui::Response {
+    icon_label_item(ui, icon, label, false, false, height)
+}
+
+pub fn menu_label_width(ui: &egui::Ui, label: &str) -> f32 {
+    ui.painter()
+        .layout_no_wrap(
+            label.to_owned(),
+            FontId::proportional(MENU_LABEL_SIZE),
+            Color32::PLACEHOLDER,
+        )
+        .size()
+        .x
+        + MENU_LABEL_INSET
+        + 8.0
+}
+
 pub fn sidebar_item(
     ui: &mut egui::Ui,
     icon: &str,
@@ -141,8 +161,21 @@ pub fn sidebar_item(
     selected: bool,
     collapsed: bool,
 ) -> egui::Response {
-    let (rect, response) =
-        ui.allocate_exact_size(egui::vec2(ui.available_width(), 40.0), egui::Sense::click());
+    icon_label_item(ui, icon, label, selected, collapsed, 40.0)
+}
+
+fn icon_label_item(
+    ui: &mut egui::Ui,
+    icon: &str,
+    label: &str,
+    selected: bool,
+    collapsed: bool,
+    height: f32,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, label)
     });
@@ -174,10 +207,10 @@ pub fn sidebar_item(
             color,
         );
         painter.text(
-            rect.left_center() + egui::vec2(38.0, 0.0),
+            rect.left_center() + egui::vec2(MENU_LABEL_INSET, 0.0),
             egui::Align2::LEFT_CENTER,
             label,
-            FontId::proportional(14.0),
+            FontId::proportional(MENU_LABEL_SIZE),
             color,
         );
         response

@@ -15,23 +15,6 @@ pub enum TreeAction {
     Delete(Uuid),
 }
 
-pub fn new_menu(ui: &mut egui::Ui, parent: Option<Uuid>, action: &mut Option<TreeAction>) {
-    action_button(
-        ui,
-        icons::PLUS,
-        "Novo host",
-        TreeAction::AddSession(parent),
-        action,
-    );
-    action_button(
-        ui,
-        icons::FOLDER_SIMPLE_PLUS,
-        "Nova pasta",
-        TreeAction::AddFolder(parent),
-        action,
-    );
-}
-
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ProtocolFilter {
     #[default]
@@ -98,38 +81,46 @@ pub fn entry_menu(
     monitorable: bool,
     action: &mut Option<TreeAction>,
 ) {
-    ui.set_min_width(210.0);
+    let create = [
+        (icons::PLUS, "Novo host", TreeAction::AddSession(Some(id))),
+        (
+            icons::FOLDER_SIMPLE_PLUS,
+            "Nova pasta",
+            TreeAction::AddFolder(Some(id)),
+        ),
+    ];
+    let open = [
+        (!folder).then_some((icons::PLAY, "Conectar", TreeAction::Connect(id))),
+        monitorable.then_some((icons::ACTIVITY, "Monitorar", TreeAction::Monitor(id))),
+    ];
+    let manage = [
+        (icons::PENCIL_SIMPLE, "Editar", TreeAction::Edit(id)),
+        (icons::COPY, "Duplicar", TreeAction::Duplicate(id)),
+        (icons::TRASH, "Excluir…", TreeAction::Delete(id)),
+    ];
+    let create = create.into_iter().filter(|_| folder);
+    let actions = open.into_iter().flatten().chain(manage);
+    let text_width = create
+        .clone()
+        .chain(actions.clone())
+        .map(|(_, label, _)| design::menu_label_width(ui, label))
+        .fold(0.0_f32, f32::max);
+    ui.set_width(text_width);
+    let height = if ui.ctx().content_rect().height() < 400.0 {
+        ui.spacing_mut().item_spacing.y = 4.0;
+        28.0
+    } else {
+        40.0
+    };
+    for (icon, label, item) in create {
+        action_button(ui, icon, label, height, item, action);
+    }
     if folder {
-        new_menu(ui, Some(id), action);
         ui.separator();
     }
-    if !folder {
-        action_button(ui, icons::PLAY, "Conectar", TreeAction::Connect(id), action);
+    for (icon, label, item) in actions {
+        action_button(ui, icon, label, height, item, action);
     }
-    if monitorable {
-        action_button(
-            ui,
-            icons::ACTIVITY,
-            "Monitorar",
-            TreeAction::Monitor(id),
-            action,
-        );
-    }
-    action_button(
-        ui,
-        icons::PENCIL_SIMPLE,
-        "Editar",
-        TreeAction::Edit(id),
-        action,
-    );
-    action_button(
-        ui,
-        icons::COPY,
-        "Duplicar",
-        TreeAction::Duplicate(id),
-        action,
-    );
-    action_button(ui, icons::TRASH, "Excluir…", TreeAction::Delete(id), action);
 }
 
 pub fn card(
@@ -243,8 +234,11 @@ impl Card {
             egui::FontId::proportional(17.0),
             ui.visuals().weak_text_color(),
         );
-        egui::Popup::menu(&menu).show(&mut content);
-        self.0.context_menu(content);
+        egui::Popup::menu(&menu)
+            .align(egui::RectAlign::BOTTOM_END)
+            .width(0.0)
+            .show(&mut content);
+        egui::Popup::context_menu(&self.0).width(0.0).show(content);
         self.0
     }
 }
@@ -261,10 +255,11 @@ fn action_button(
     ui: &mut egui::Ui,
     icon: &str,
     label: &str,
+    height: f32,
     item: TreeAction,
     action: &mut Option<TreeAction>,
 ) {
-    if design::menu_item(ui, icon, label).clicked() {
+    if design::card_menu_item(ui, icon, label, height).clicked() {
         *action = Some(item);
         ui.close();
     }
@@ -348,6 +343,142 @@ pub fn private_credentials(entries: &[Entry], ids: &mut std::collections::BTreeS
 mod tests {
     use super::*;
     use regulus_core::{ConnectionSettings, Folder, Session, SessionTarget, SshAuth, SshSettings};
+
+    #[test]
+    fn card_actions_fit_at_the_window_edge_for_both_triggers() {
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let card_size = egui::vec2(230.0, 66.0);
+        let card_rect = egui::Rect::from_min_size(egui::pos2(242.0, 246.0), card_size);
+        let menu_button = card_rect.right_center() - egui::vec2(18.0, 0.0);
+        let pointer = card_rect.right_bottom() - egui::vec2(8.0, 3.0);
+        let id = Uuid::new_v4();
+        for (folder, monitorable, labels) in [
+            (
+                false,
+                true,
+                vec!["Conectar", "Monitorar", "Editar", "Duplicar", "Excluir…"],
+            ),
+            (
+                false,
+                false,
+                vec!["Conectar", "Editar", "Duplicar", "Excluir…"],
+            ),
+            (
+                true,
+                false,
+                vec!["Novo host", "Nova pasta", "Editar", "Duplicar", "Excluir…"],
+            ),
+        ] {
+            for (button, anchor) in [
+                (egui::PointerButton::Primary, menu_button),
+                (egui::PointerButton::Secondary, pointer),
+            ] {
+                let ctx = egui::Context::default();
+                design::install(&ctx);
+                let mut action = None;
+                let mut menu_rect = egui::Rect::NOTHING;
+                let mut draw =
+                    |events| {
+                        ctx.run(
+                            egui::RawInput {
+                                screen_rect: Some(screen),
+                                events,
+                                ..Default::default()
+                            },
+                            |ctx| {
+                                egui::CentralPanel::default().frame(egui::Frame::NONE).show(
+                                    ctx,
+                                    |ui| {
+                                        let mut card_ui = ui
+                                            .new_child(egui::UiBuilder::new().max_rect(card_rect));
+                                        let response = card(
+                                            &mut card_ui,
+                                            card_size,
+                                            icons::FOLDER_SIMPLE,
+                                            "Teste",
+                                            "Dados fictícios",
+                                            None,
+                                            false,
+                                        )
+                                        .with_menu(&mut card_ui, |ui| {
+                                            entry_menu(ui, id, folder, monitorable, &mut action);
+                                            menu_rect = ui.min_rect();
+                                        });
+                                        assert_eq!(response.rect, card_rect);
+                                    },
+                                );
+                            },
+                        )
+                    };
+                draw(vec![]);
+                let click = |pos, button, pressed| egui::Event::PointerButton {
+                    pos,
+                    button,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                };
+                draw(vec![
+                    egui::Event::PointerMoved(anchor),
+                    click(anchor, button, true),
+                ]);
+                draw(vec![click(anchor, button, false)]);
+                draw(vec![]);
+                let frame = draw(vec![]);
+                let entries: Vec<_> = frame
+                    .shapes
+                    .iter()
+                    .filter_map(|shape| {
+                        let egui::Shape::Text(text) = &shape.shape else {
+                            return None;
+                        };
+                        labels
+                            .contains(&text.galley.text())
+                            .then(|| (text.galley.text(), text.pos, text.galley.size()))
+                    })
+                    .collect();
+                assert_eq!(
+                    entries.iter().map(|entry| entry.0).collect::<Vec<_>>(),
+                    labels
+                );
+                let longest = entries
+                    .iter()
+                    .map(|entry| entry.2.x)
+                    .fold(0.0_f32, f32::max);
+                let edit = entries.iter().find(|entry| entry.0 == "Editar").unwrap();
+                let edit_pos = edit.1 + edit.2 * 0.5;
+                draw(vec![
+                    egui::Event::PointerMoved(edit_pos),
+                    click(edit_pos, egui::PointerButton::Primary, true),
+                ]);
+                draw(vec![click(edit_pos, egui::PointerButton::Primary, false)]);
+                assert!(matches!(action, Some(TreeAction::Edit(target)) if target == id));
+                assert!(
+                    screen.contains_rect(menu_rect),
+                    "{menu_rect:?} outside {screen:?}"
+                );
+                assert!(
+                    menu_rect.height() <= 168.0,
+                    "{menu_rect:?} too tall for a short window"
+                );
+                assert!(
+                    (menu_rect.width() - longest - 46.0).abs() < 1.0,
+                    "{menu_rect:?}"
+                );
+                let trigger = if button == egui::PointerButton::Primary {
+                    egui::Rect::from_center_size(anchor, egui::vec2(26.0, 32.0))
+                } else {
+                    egui::Rect::from_min_max(anchor, anchor)
+                };
+                assert!(
+                    menu_rect.expand(12.0).intersects(trigger),
+                    "{menu_rect:?} detached from {trigger:?}"
+                );
+                assert!(entries.iter().all(|entry| {
+                    menu_rect.contains_rect(egui::Rect::from_min_size(entry.1, entry.2))
+                }));
+            }
+        }
+    }
 
     #[test]
     fn search_matches_names_hosts_and_ancestors() {
