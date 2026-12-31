@@ -199,8 +199,12 @@ impl ServerMonitor {
             self.history.truncate(HISTORY);
         }
         ctx.request_repaint_after(Duration::from_secs(1));
-        let modal = design::modal(ctx, egui::Id::new("server-monitor")).show(ctx, |ui| {
-            ui.set_width((ctx.content_rect().width() - 32.0).clamp(1.0, 560.0));
+        let modal = design::modal(ctx, egui::Id::new("server-monitor"));
+        let frame_margin = modal.frame.as_ref().unwrap().total_margin().sum();
+        let content_size = ctx.content_rect().size() - frame_margin - egui::Vec2::splat(16.0);
+        let modal = modal.show(ctx, |ui| {
+            let width = content_size.x.clamp(1.0, 560.0);
+            ui.set_width(width);
             let close = design::dialog_heading(
                 ui,
                 icons::ACTIVITY,
@@ -208,16 +212,26 @@ impl ServerMonitor {
                 &format!("MONITORAR · {}", self.target.protocol),
             );
             ui.separator();
-            let body_height =
-                (ctx.content_rect().height() - ui.min_rect().height() - 76.0).max(1.0);
+            let separator_height = 6.0;
+            let button_height = ui.spacing().interact_size.y.max(
+                ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y,
+            );
+            let header_height = ui.cursor().top() - ui.min_rect().top();
+            let footer_height =
+                separator_height + button_height + 2.0 * ui.spacing().item_spacing.y;
+            let body_height = (content_size.y - header_height - footer_height).max(1.0);
             egui::ScrollArea::vertical()
                 .max_height(body_height)
+                .min_scrolled_height(0.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| self.show_samples(ui));
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.button("Parar e fechar").clicked()
-            })
+            ui.add(egui::Separator::default().spacing(separator_height));
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, button_height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| ui.button("Parar e fechar").clicked(),
+            )
             .inner
                 || close
         });
@@ -651,6 +665,112 @@ mod tests {
             ),
             positions
         );
+    }
+
+    #[test]
+    fn monitor_dialog_shrinks_to_short_content_and_keeps_controls_inside_the_viewport() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        ctx.style_mut(|style| style.animation_time = 0.0);
+        let (sender, receiver) = mpsc::channel();
+        let (wake, _waiting) = mpsc::channel();
+        let mut monitor = ServerMonitor {
+            target: Target {
+                name: "API QA".into(),
+                host: "127.0.0.1".into(),
+                port: 2222,
+                protocol: "SSH",
+                uses_jump: false,
+            },
+            start: Instant::now(),
+            receiver,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            _wake: wake,
+            history: VecDeque::new(),
+            replies: 0,
+            no_reply: 0,
+            last_latency: None,
+        };
+        let mut draw = |size, events| {
+            let viewport = egui::Rect::from_min_size(egui::Pos2::ZERO, size);
+            let mut close = false;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(viewport),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| close = monitor.show(ctx),
+            );
+            (viewport, output, close)
+        };
+        let mut inspect = |size| {
+            draw(size, vec![]);
+            let (viewport, output, close) = draw(size, vec![]);
+            assert!(!close);
+            let fill = egui::Frame::popup(&ctx.style()).fill;
+            let popup = output
+                .shapes
+                .iter()
+                .flat_map(|shape| match &shape.shape {
+                    egui::Shape::Vec(shapes) => shapes.as_slice(),
+                    shape => std::slice::from_ref(shape),
+                })
+                .find_map(|shape| match shape {
+                    egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                    _ => None,
+                })
+                .unwrap();
+            assert!(viewport.shrink(4.0).contains_rect(popup), "{popup:?}");
+            let visible = |label| {
+                let (text, clip) = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            Some((text, shape.clip_rect))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("Missing label: {label}"));
+                let rect = text.visual_bounding_rect();
+                assert!(clip.contains_rect(rect), "{label}: {rect:?}, {clip:?}");
+                assert!(popup.contains_rect(rect), "{label}: {rect:?}, {popup:?}");
+                rect
+            };
+            visible("Monitorar servidor");
+            visible(icons::X);
+            visible("Ping (ICMP)");
+            visible("Porta SSH · TCP 2222");
+            let footer = visible("Parar e fechar");
+            (popup, footer.center())
+        };
+        let default_size = egui::vec2(960.0, 600.0);
+        let minimum_size = egui::vec2(480.0, 320.0);
+        let (short, _) = inspect(default_size);
+        let (tall_short, _) = inspect(egui::vec2(1440.0, 881.0));
+        assert_eq!(short.size(), tall_short.size());
+        for elapsed in 0..HISTORY as u64 {
+            sender
+                .send(Sample {
+                    elapsed: Duration::from_secs(3 * elapsed),
+                    ping: Ping::Reply("0.1 ms".into()),
+                    port: Port::NoConnection,
+                })
+                .unwrap();
+        }
+        let (full, _) = inspect(default_size);
+        assert!(full.height() > short.height());
+        let (_, stop) = inspect(minimum_size);
+        let click = [true, false]
+            .map(|pressed| egui::Event::PointerButton {
+                pos: stop,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            })
+            .to_vec();
+        assert!(draw(minimum_size, click).2);
     }
 
     #[test]
