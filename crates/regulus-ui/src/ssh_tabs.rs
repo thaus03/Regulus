@@ -2040,6 +2040,75 @@ mod tests {
     }
 
     #[test]
+    fn ssh_monitor_host_button_opens_details_when_tunnels_use_the_inline_space() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected { compressed: false };
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        settings.tunnels = (4000..4010)
+            .map(|listen_port| regulus_core::SshTunnel {
+                listen_port,
+                kind: SshTunnelKind::Dynamic,
+            })
+            .collect();
+        let mut preferences = Preferences {
+            terminal_size: 22,
+            ..Preferences::default()
+        };
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(568.0, 266.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, false, true, &mut preferences, false);
+                    });
+                },
+            )
+        };
+        let locate = |output: egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                    let pos = text.pos + text.galley.size() * 0.5;
+                    shape.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            })
+        };
+        let pos = locate(frame(vec![]), "localhost").expect("monitor host button");
+        assert!(
+            locate(
+                frame(vec![egui::Event::PointerMoved(pos)]),
+                "Túneis SSH · 10"
+            )
+            .is_some()
+        );
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![click(true)]);
+        frame(vec![click(false)]);
+        assert!(
+            locate(frame(vec![]), "CPU · —").is_some(),
+            "missing CPU chart"
+        );
+    }
+
+    #[test]
     fn very_short_ssh_workspace_keeps_tunnel_errors_accessible() {
         let ctx = egui::Context::default();
         design::install(&ctx);

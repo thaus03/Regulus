@@ -15,7 +15,7 @@ const HOST_BUTTON_HEIGHT: f32 = 22.0;
 const GROUPED_HEIGHT: f32 = 32.0;
 const METRIC_GAP: f32 = 4.0;
 const CONTROL_WIDTH: f32 = 24.0;
-pub const SHORT_WORKSPACE_HEIGHT: f32 = 144.0;
+const SHORT_WORKSPACE_HEIGHT: f32 = 144.0;
 
 #[derive(Default)]
 pub struct Monitor {
@@ -98,10 +98,11 @@ impl Monitor {
         let max_details = (height - collapsed_height - min_terminal_height)
             .clamp(0.0, (height * 0.48).clamp(0.0, 234.0));
         let details_overhead = 12.0;
-        let details_in_popup = height < SHORT_WORKSPACE_HEIGHT;
-        let expanded = !details_in_popup && self.expanded && max_details > details_overhead;
+        let details_in_popup = height < SHORT_WORKSPACE_HEIGHT
+            || max_details < details_overhead + ui.text_style_height(&egui::TextStyle::Body);
+        let expanded = !details_in_popup && self.expanded;
         let fraction = ui.ctx().animate_bool(id, expanded);
-        let details = if !details_in_popup && max_details > details_overhead {
+        let details = if !details_in_popup {
             fraction * max_details
         } else {
             0.0
