@@ -331,6 +331,7 @@ pub enum ConnectionStatus {
     Connected,
     Connecting,
     Disconnected,
+    Unread,
 }
 
 #[derive(Clone, Copy)]
@@ -344,6 +345,337 @@ pub enum TabAction {
 }
 
 pub const TAB_HEIGHT: f32 = 32.0;
+const TAB_LEADING: f32 = 8.0;
+const TAB_ICON_GAP: f32 = 4.0;
+const TAB_CLOSE_WIDTH: f32 = 24.0;
+const TAB_STATUS_OFFSET: f32 = 6.0;
+const TAB_STATUS_GAP: f32 = 8.0;
+
+pub fn tab_overflow_popup(button: &egui::Response) -> egui::Popup<'_> {
+    egui::Popup::menu(button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+#[cfg(test)]
+#[test]
+fn overflow_scrollbar_click_scrolls_without_dismissing_the_popup() {
+    let ctx = egui::Context::default();
+    let mut button_pos = egui::Pos2::ZERO;
+    let mut popup_id = egui::Id::NULL;
+    let mut frame = |events| {
+        let mut scroll = None;
+        let mut item_pos = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let button = ui.button("Abas");
+                    button_pos = button.rect.center();
+                    let popup = tab_overflow_popup(&button);
+                    popup_id = popup.get_id();
+                    popup.width(180.0).show(|ui| {
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                        let output = egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for index in 0..20 {
+                                    let row = ui.button(format!("Terminal {index}"));
+                                    if ui.clip_rect().contains(row.rect.center()) {
+                                        item_pos = Some(row.rect.center());
+                                    }
+                                    if row.clicked() {
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        let track_id = output.id.with(1_usize);
+                        if let Some(bar) = ctx.read_response(track_id) {
+                            scroll = Some((
+                                egui::pos2(bar.rect.center().x, bar.rect.bottom() - 16.0),
+                                output.state.offset.y,
+                            ));
+                        }
+                    });
+                });
+            },
+        );
+        (button_pos, popup_id, scroll, item_pos)
+    };
+    let click = |pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    };
+    let (button, _, _, _) = frame(vec![]);
+    frame(click(button));
+    let (_, popup, scroll, _) = frame(vec![]);
+    let (track, initial_offset) = scroll.expect("overflow is open");
+    assert_eq!(initial_offset, 0.0);
+    let mut events = click(track);
+    let release = events.pop().unwrap();
+    frame(events);
+    frame(vec![release]);
+    assert!(egui::Popup::is_id_open(&ctx, popup));
+    let (_, _, scroll, row) = frame(vec![]);
+    assert!(scroll.expect("overflow stayed open").1 > initial_offset);
+    frame(click(row.expect("a visible row")));
+    assert!(!egui::Popup::is_id_open(&ctx, popup));
+}
+
+pub fn fit_tabs(
+    widths: &[f32],
+    active: Option<usize>,
+    available: f32,
+    gap: f32,
+    overflow_width: f32,
+) -> Vec<Option<f32>> {
+    let capacity = available + gap;
+    if widths.iter().map(|width| width + gap).sum::<f32>() <= capacity {
+        return widths.iter().copied().map(Some).collect();
+    }
+    let mut left = (capacity - overflow_width - gap).max(0.0);
+    let mut visible = vec![None; widths.len()];
+    if let Some(index) = active {
+        let width = widths[index].min((left - gap).max(0.0));
+        visible[index] = Some(width);
+        left -= width + gap;
+    }
+    for (index, &width) in widths.iter().enumerate() {
+        if visible[index].is_none() && width + gap <= left {
+            visible[index] = Some(width);
+            left -= width + gap;
+        }
+    }
+    visible
+}
+
+#[cfg(test)]
+#[test]
+fn tab_fit_keeps_the_active_tab_visible_and_reserves_room_for_overflow() {
+    let widths = [80.0, 102.0, 192.0, 98.0, 120.0];
+    let fit = fit_tabs(&widths, Some(4), 320.0, 4.0, 78.0);
+    assert_eq!(fit, [Some(80.0), None, None, None, Some(120.0)]);
+    assert_eq!(
+        fit_tabs(&widths, Some(2), 960.0, 4.0, 78.0),
+        widths.map(Some),
+    );
+    let fit = fit_tabs(&widths, Some(2), 200.0, 4.0, 78.0);
+    assert_eq!(fit, [None, None, Some(118.0), None, None]);
+}
+
+#[cfg(test)]
+#[test]
+fn compact_tab_elides_long_names_but_keeps_the_full_status_tooltip() {
+    let ctx = egui::Context::default();
+    install(&ctx);
+    let tab = TabSpec {
+        id: regulus_core::Uuid::new_v4(),
+        icon: icons::TERMINAL_WINDOW,
+        name: "Um nome de terminal muito longo que não cabe na aba",
+        status: ConnectionStatus::Unread,
+        detail: "",
+        flash: false,
+    };
+    let output = ctx.run(egui::RawInput::default(), |ctx| {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            assert_eq!(tab.width(ui), 192.0);
+            assert_eq!(TabSpec { name: "A", ..tab }.width(ui), 80.0);
+            connection_tab(
+                ui,
+                tab,
+                192.0,
+                false,
+                TabMenu {
+                    focus: None,
+                    terminal_export: true,
+                },
+            );
+            let short = TabSpec {
+                name: "web-01",
+                ..tab
+            };
+            connection_tab(
+                ui,
+                short,
+                short.width(ui),
+                false,
+                TabMenu {
+                    focus: None,
+                    terminal_export: true,
+                },
+            );
+        });
+    });
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Text(text) if text.galley.text() == tab.name && text.galley.elided
+    )));
+    assert!(output.shapes.iter().any(|shape| matches!(
+        &shape.shape,
+        egui::Shape::Text(text) if text.galley.text() == "web-01" && !text.galley.elided
+    )));
+    assert_eq!(
+        tab.tooltip(),
+        format!("{} · Conectado · nova saída não lida", tab.name)
+    );
+}
+
+#[derive(Clone, Copy)]
+pub struct TabSpec<'a> {
+    pub id: regulus_core::Uuid,
+    pub icon: &'static str,
+    pub name: &'a str,
+    pub status: ConnectionStatus,
+    pub detail: &'a str,
+    pub flash: bool,
+}
+
+impl TabSpec<'_> {
+    fn flash_fill(&self, ui: &egui::Ui) -> Option<Color32> {
+        self.flash.then(|| {
+            hex(if ui.visuals().dark_mode {
+                0x213552
+            } else {
+                0xdbeafe
+            })
+        })
+    }
+
+    pub fn width(&self, ui: &egui::Ui) -> f32 {
+        let font = egui::TextStyle::Button.resolve(ui.style());
+        let measure = |text: &str| {
+            ui.painter()
+                .layout_no_wrap(text.to_owned(), font.clone(), Color32::PLACEHOLDER)
+                .size()
+                .x
+        };
+        (measure(self.name)
+            + measure(self.icon)
+            + TAB_LEADING
+            + TAB_ICON_GAP
+            + TAB_CLOSE_WIDTH
+            + TAB_STATUS_OFFSET
+            + TAB_STATUS_GAP)
+            .ceil()
+            .clamp(80.0, 192.0)
+    }
+
+    fn color(&self, ui: &egui::Ui) -> Color32 {
+        let dark = ui.visuals().dark_mode;
+        hex(match self.status {
+            ConnectionStatus::Connected => {
+                if dark {
+                    0x7bdab0
+                } else {
+                    0x176443
+                }
+            }
+            ConnectionStatus::Disconnected => {
+                if dark {
+                    0xffa4a5
+                } else {
+                    0xa0252b
+                }
+            }
+            ConnectionStatus::Connecting => {
+                if dark {
+                    0xf1d08c
+                } else {
+                    0x805512
+                }
+            }
+            ConnectionStatus::Unread => {
+                if dark {
+                    0x93c5fd
+                } else {
+                    0x174f9e
+                }
+            }
+        })
+    }
+
+    fn tooltip(&self) -> String {
+        let label = match self.status {
+            ConnectionStatus::Connected => "Conectado",
+            ConnectionStatus::Connecting => "Conectando",
+            ConnectionStatus::Disconnected => "Desconectado",
+            ConnectionStatus::Unread => "Conectado · nova saída não lida",
+        };
+        if self.detail.is_empty() || self.detail == label {
+            format!("{} · {label}", self.name)
+        } else {
+            format!("{} · {label}: {}", self.name, self.detail)
+        }
+    }
+
+    pub fn overflow_item(&self, ui: &mut egui::Ui, menu: TabMenu<'_>) -> (bool, Option<TabAction>) {
+        ui.push_id(self.id, |ui| {
+            ui.horizontal(|ui| self.overflow_row(ui, menu)).inner
+        })
+        .inner
+    }
+
+    fn overflow_row(&self, ui: &mut egui::Ui, menu: TabMenu<'_>) -> (bool, Option<TabAction>) {
+        let indicator = match self.status {
+            ConnectionStatus::Connected => icons::DOT_OUTLINE,
+            ConnectionStatus::Connecting => icons::HOURGLASS,
+            ConnectionStatus::Disconnected => icons::CIRCLE,
+            ConnectionStatus::Unread => icons::DIAMOND,
+        };
+        let mut button = egui::Button::new(
+            RichText::new(format!("{}  {}  {}", self.icon, indicator, self.name))
+                .color(self.color(ui)),
+        )
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .frame_when_inactive(false);
+        if let Some(fill) = self.flash_fill(ui) {
+            button = button
+                .frame_when_inactive(true)
+                .fill(fill)
+                .stroke(egui::Stroke::NONE);
+        }
+        let height = ui.spacing().interact_size.y;
+        let name_width =
+            (ui.available_width() - TAB_CLOSE_WIDTH - ui.spacing().item_spacing.x).max(0.0);
+        let response = ui.add_sized([name_width, height], button);
+        response.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), self.tooltip())
+        });
+        let action = tab_context_menu(&response, menu);
+        let clicked = response.on_hover_text(self.tooltip()).clicked();
+        let close_label = format!("Fechar aba {}", self.name);
+        let close = ui
+            .add_sized(
+                [TAB_CLOSE_WIDTH, height],
+                egui::Button::new(icons::X).frame_when_inactive(false),
+            )
+            .on_hover_text(&close_label);
+        close.widget_info(|| {
+            egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), &close_label)
+        });
+        (
+            clicked,
+            if close.clicked() {
+                Some(TabAction::Close)
+            } else {
+                action
+            },
+        )
+    }
+}
 
 pub struct TabMenu<'a> {
     pub focus: Option<&'a str>,
@@ -352,33 +684,24 @@ pub struct TabMenu<'a> {
 
 pub fn connection_tab(
     ui: &mut egui::Ui,
-    icon: &str,
-    name: &str,
+    tab: TabSpec<'_>,
+    width: f32,
     selected: bool,
-    status: ConnectionStatus,
-    detail: &str,
     menu: TabMenu<'_>,
 ) -> (bool, Option<TabAction>) {
-    let (label, color) = match status {
-        ConnectionStatus::Connected => ("Conectado", hex(0x38ab7c)),
-        ConnectionStatus::Connecting => ("Conectando", hex(0xc8952e)),
-        ConnectionStatus::Disconnected => ("Desconectado", ui.visuals().weak_text_color()),
-    };
-    let text = format!("{icon}  {name}");
-    let galley = ui.painter().layout_no_wrap(
-        text,
-        egui::TextStyle::Button.resolve(ui.style()),
-        Color32::PLACEHOLDER,
-    );
-    let (rect, _) = ui.allocate_exact_size(
-        egui::vec2((galley.size().x + 63.0).clamp(104.0, 264.0), TAB_HEIGHT),
-        egui::Sense::hover(),
-    );
-    let split = rect.right() - 25.0;
+    let color = tab.color(ui);
+    let tooltip = tab.tooltip();
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(width, TAB_HEIGHT), egui::Sense::hover());
+    let split = rect.right() - TAB_CLOSE_WIDTH;
     let body = egui::Rect::from_min_max(rect.min, egui::pos2(split, rect.bottom()));
     let response = ui.interact(body, ui.id().with("body"), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::Button, ui.is_enabled(), selected, name)
+        egui::WidgetInfo::selected(
+            egui::WidgetType::Button,
+            ui.is_enabled(),
+            selected,
+            &tooltip,
+        )
     });
     let close = ui
         .interact(
@@ -390,74 +713,134 @@ pub fn connection_tab(
     close.widget_info(|| {
         egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), "Fechar aba")
     });
-    let visual = ui.style().interact_selectable(&response, selected);
-    ui.painter().rect(
-        rect,
-        visual.corner_radius,
-        visual.weak_bg_fill,
-        visual.bg_stroke,
-        egui::StrokeKind::Inside,
+    let dark = ui.visuals().dark_mode;
+    let fill = tab.flash_fill(ui).unwrap_or_else(|| {
+        if selected
+            || response.hovered()
+            || response.has_focus()
+            || close.hovered()
+            || close.has_focus()
+        {
+            ui.visuals().widgets.hovered.weak_bg_fill
+        } else {
+            ui.visuals().faint_bg_color
+        }
+    });
+    ui.painter().rect_filled(rect, 4, fill);
+    if selected {
+        ui.painter().line_segment(
+            [
+                rect.left_bottom() + egui::vec2(4.0, -1.0),
+                rect.right_bottom() - egui::vec2(4.0, 1.0),
+            ],
+            (2.0, hex(if dark { 0x98b5fc } else { 0x345daa })),
+        );
+    }
+    let font = egui::TextStyle::Button.resolve(ui.style());
+    let icon = ui
+        .painter()
+        .layout_no_wrap(tab.icon.to_owned(), font.clone(), color);
+    let left = rect.left() + TAB_LEADING;
+    let icon_width = icon.size().x;
+    ui.painter().galley(
+        egui::pos2(left, rect.center().y - icon.size().y / 2.0),
+        icon,
+        color,
     );
-    let mut text_clip = body.shrink2(egui::vec2(8.0, 0.0));
-    text_clip.max.x = split - 18.0;
+    let center = egui::pos2(split - TAB_STATUS_OFFSET, rect.center().y);
+    let text_clip = egui::Rect::from_min_max(
+        egui::pos2(left + icon_width + TAB_ICON_GAP, rect.top()),
+        egui::pos2(center.x - TAB_STATUS_GAP, rect.bottom()),
+    );
+    let mut job = egui::text::LayoutJob::simple(
+        tab.name.to_owned(),
+        font.clone(),
+        color,
+        text_clip.width().max(0.0),
+    );
+    job.wrap.max_rows = 1;
+    job.wrap.break_anywhere = true;
+    let galley = ui.painter().layout_job(job);
     ui.painter()
         .with_clip_rect(text_clip.intersect(ui.clip_rect()))
         .galley(
             egui::pos2(text_clip.left(), rect.center().y - galley.size().y / 2.0),
             galley,
-            visual.text_color(),
+            color,
         );
-    let center = egui::pos2(split - 9.0, rect.center().y);
     ui.painter().text(
         close.rect.center(),
         egui::Align2::CENTER_CENTER,
         icons::X,
-        egui::TextStyle::Button.resolve(ui.style()),
+        font,
         ui.style().interact(&close).text_color(),
     );
-    if matches!(status, ConnectionStatus::Disconnected) {
-        ui.painter().circle_stroke(center, 3.5, (1.0_f32, color));
-    } else {
-        ui.painter().circle_filled(center, 3.5, color);
+    match tab.status {
+        ConnectionStatus::Connected => {
+            ui.painter().circle_filled(center, 3.5, color);
+        }
+        ConnectionStatus::Disconnected => {
+            ui.painter().circle_stroke(center, 3.5, (1.0, color));
+        }
+        ConnectionStatus::Connecting => {
+            ui.painter().line_segment(
+                [center - egui::vec2(4.0, 0.0), center + egui::vec2(4.0, 0.0)],
+                (1.5, color),
+            );
+        }
+        ConnectionStatus::Unread => {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    center + egui::vec2(0.0, -4.0),
+                    center + egui::vec2(4.0, 0.0),
+                    center + egui::vec2(0.0, 4.0),
+                    center + egui::vec2(-4.0, 0.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
     }
+    let action = tab_context_menu(&response, menu);
+    let clicked = response.on_hover_text(tooltip).clicked();
+    (
+        clicked,
+        if close.clicked() {
+            Some(TabAction::Close)
+        } else {
+            action
+        },
+    )
+}
+
+fn tab_context_menu(response: &egui::Response, menu: TabMenu<'_>) -> Option<TabAction> {
     let mut action = None;
-    egui::Popup::context_menu(&response)
-        .width(224.0)
-        .show(|ui| {
-            ui.set_width(224.0);
-            for (icon, label, item) in [
-                (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
-                (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
-                (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
-            ]
-            .into_iter()
-            .chain(
-                menu.focus
-                    .map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)),
-            )
-            .chain(menu.terminal_export.then_some((
-                icons::FLOPPY_DISK,
-                "Salvar saída como .txt…",
-                TabAction::Export,
-            )))
-            .chain([(icons::X, "Fechar", TabAction::Close)])
-            {
-                if menu_item(ui, icon, label).clicked() {
-                    action = Some(item);
-                    ui.close();
-                }
+    egui::Popup::context_menu(response).width(224.0).show(|ui| {
+        ui.set_width(224.0);
+        for (icon, label, item) in [
+            (icons::COPY, "Duplicar conexão", TabAction::Duplicate),
+            (icons::PENCIL_SIMPLE, "Renomear aba", TabAction::Rename),
+            (icons::ARROW_CLOCKWISE, "Reconectar", TabAction::Reconnect),
+        ]
+        .into_iter()
+        .chain(
+            menu.focus
+                .map(|label| (icons::CORNERS_OUT, label, TabAction::Focus)),
+        )
+        .chain(menu.terminal_export.then_some((
+            icons::FLOPPY_DISK,
+            "Salvar saída como .txt…",
+            TabAction::Export,
+        )))
+        .chain([(icons::X, "Fechar", TabAction::Close)])
+        {
+            if menu_item(ui, icon, label).clicked() {
+                action = Some(item);
+                ui.close();
             }
-        });
-    let tip = if detail.is_empty() || detail == label {
-        label.to_owned()
-    } else {
-        format!("{label}: {detail}")
-    };
-    let clicked = response.on_hover_text(format!("{name} · {tip}")).clicked();
-    if close.clicked() {
-        action = Some(TabAction::Close);
-    }
-    (clicked, action)
+        }
+    });
+    action
 }
 
 pub fn rename_tab(ctx: &egui::Context, id: regulus_core::Uuid, draft: &mut String) -> Option<bool> {

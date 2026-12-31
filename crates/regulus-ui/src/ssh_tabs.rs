@@ -100,7 +100,10 @@ struct Tab {
     reconnect_error: Option<String>,
     tunnel_status: Vec<Option<Result<Option<u32>, String>>>,
     file_route: Option<Vec<FileEndpoint>>,
+    unread_output: Option<Instant>,
 }
+
+const OUTPUT_FLASH: Duration = Duration::from_millis(150);
 
 #[derive(Clone, PartialEq, Eq)]
 struct FileEndpoint {
@@ -167,6 +170,46 @@ enum Prompt {
 }
 
 impl Tab {
+    fn record_output(&mut self, viewed: bool) {
+        if !viewed && self.connected() {
+            self.unread_output = Some(Instant::now());
+        }
+    }
+
+    fn flash_remaining(&self) -> Option<Duration> {
+        let remaining = OUTPUT_FLASH.checked_sub(self.unread_output?.elapsed())?;
+        (!remaining.is_zero()).then_some(remaining)
+    }
+
+    fn spec(&self) -> design::TabSpec<'_> {
+        let unread = self.unread_output;
+        let (status, detail) = match &self.status {
+            Status::Connecting => (ConnectionStatus::Connecting, ""),
+            Status::Connected { .. } if unread.is_some() => (ConnectionStatus::Unread, ""),
+            Status::Connected { compressed } => (
+                ConnectionStatus::Connected,
+                if *compressed {
+                    "Compressão SSH ativa (zlib@openssh.com)"
+                } else {
+                    ""
+                },
+            ),
+            Status::Closed(message) => (ConnectionStatus::Disconnected, message.as_str()),
+        };
+        design::TabSpec {
+            id: self.id,
+            icon: if matches!(self.session.target, SessionTarget::Wsl(_)) {
+                design::icons::TERMINAL
+            } else {
+                design::icons::TERMINAL_WINDOW
+            },
+            name: self.alias.as_deref().unwrap_or(&self.session.name),
+            status,
+            detail,
+            flash: matches!(status, ConnectionStatus::Unread) && self.flash_remaining().is_some(),
+        }
+    }
+
     fn connected(&self) -> bool {
         self.has_transport() && matches!(self.status, Status::Connected { .. })
     }
@@ -246,10 +289,10 @@ impl Tab {
         }
     }
 
-    fn ready(&mut self, ctx: &egui::Context, preferences: Preferences) {
+    fn ready(&mut self, ctx: &egui::Context, preferences: Preferences, output: &mut bool) {
         #[cfg(windows)]
         if self.wsl.is_some() {
-            self.ready_wsl(ctx, preferences);
+            self.ready_wsl(ctx, preferences, output);
             return;
         }
         if self.ssh_connected() {
@@ -278,6 +321,7 @@ impl Tab {
                     }
                 }
                 Ok(Event::Output(data)) => {
+                    *output |= !data.is_empty();
                     for reply in self.terminal.advance(&data, preferences.terminal_colors) {
                         if !connection.input(reply) {
                             self.input_busy = Some(Instant::now());
@@ -341,7 +385,7 @@ impl Tab {
     }
 
     #[cfg(windows)]
-    fn ready_wsl(&mut self, ctx: &egui::Context, preferences: Preferences) {
+    fn ready_wsl(&mut self, ctx: &egui::Context, preferences: Preferences, output: &mut bool) {
         let wsl = self.wsl.as_ref().unwrap();
         for _ in 0..64 {
             let error = match wsl.events.try_recv() {
@@ -350,6 +394,7 @@ impl Tab {
                     continue;
                 }
                 Ok(crate::wsl::Event::Output(bytes)) => {
+                    *output |= !bytes.is_empty();
                     for reply in self.terminal.advance(&bytes, preferences.terminal_colors) {
                         if !wsl.input(reply) {
                             self.input_busy = Some(Instant::now());
@@ -1000,6 +1045,7 @@ impl SshTabs {
             reconnect_error: None,
             tunnel_status: Vec::new(),
             file_route: None,
+            unread_output: None,
         });
         self.select(id);
         self.start_tab(ctx, id, entries, vault, dir);
@@ -1007,7 +1053,18 @@ impl SshTabs {
 
     pub fn poll(&mut self, ctx: &egui::Context, preferences: Preferences) {
         for tab in &mut self.tabs {
-            tab.ready(ctx, preferences);
+            let mut output = false;
+            tab.ready(ctx, preferences, &mut output);
+            let viewed = Some(tab.id) == self.active;
+            if viewed || !tab.connected() {
+                tab.unread_output = None;
+            }
+            if output {
+                tab.record_output(viewed);
+            }
+            if let Some(remaining) = tab.flash_remaining() {
+                ctx.request_repaint_after(remaining);
+            }
             if !tab.connected()
                 && let Some(mode) = &mut self.multi_exec
             {
@@ -1059,6 +1116,9 @@ impl SshTabs {
         {
             self.stop_multi_exec();
         }
+        if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
+            tab.unread_output = None;
+        }
         self.active = Some(id);
         self.focus = true;
     }
@@ -1083,57 +1143,64 @@ impl SshTabs {
             })
     }
 
+    pub fn tab_specs(&self) -> impl Iterator<Item = design::TabSpec<'_>> {
+        self.tabs.iter().map(Tab::spec)
+    }
+
     pub fn tabs(
         &mut self,
         ui: &mut egui::Ui,
+        widths: &[Option<f32>],
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: Option<&Path>,
         focus_action: Option<&str>,
     ) -> (bool, bool) {
         let mut action = None;
-        let mut selection = None;
-        for tab in &self.tabs {
+        let mut selected = None;
+        for (tab, width) in self.tabs.iter().zip(widths) {
+            let Some(width) = *width else { continue };
             ui.push_id(tab.id, |ui| {
-                let (status, detail) = match &tab.status {
-                    Status::Connecting => (ConnectionStatus::Connecting, ""),
-                    Status::Connected { compressed } => (
-                        ConnectionStatus::Connected,
-                        if *compressed {
-                            "Compressão SSH ativa (zlib@openssh.com)"
-                        } else {
-                            ""
-                        },
-                    ),
-                    Status::Closed(message) => (ConnectionStatus::Disconnected, message.as_str()),
-                };
                 let (clicked, item) = design::connection_tab(
                     ui,
-                    design::icons::TERMINAL_WINDOW,
-                    tab.alias.as_deref().unwrap_or(&tab.session.name),
+                    tab.spec(),
+                    width,
                     self.active == Some(tab.id),
-                    status,
-                    detail,
                     design::TabMenu {
                         focus: focus_action,
                         terminal_export: true,
                     },
                 );
                 if clicked {
-                    selection = Some(tab.id);
+                    selected = Some(tab.id);
                 }
                 if let Some(item) = item {
                     action = Some((tab.id, item));
                 }
             });
         }
-        let mut selected = selection.is_some();
-        if let Some(id) = selection {
+        if let Some(id) = selected {
             self.select(id);
         }
-        if let Some((id, TabAction::Close)) = action
-            && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
-        {
+        let (acted, focus) = action.map_or((false, false), |(id, item)| {
+            self.tab_action(ui.ctx(), id, Some(item), entries, vault, dir)
+        });
+        (selected.is_some() || acted, focus)
+    }
+
+    pub fn tab_action(
+        &mut self,
+        ctx: &egui::Context,
+        id: Uuid,
+        item: Option<TabAction>,
+        entries: &[Entry],
+        vault: Option<&Vault>,
+        dir: Option<&Path>,
+    ) -> (bool, bool) {
+        let Some(index) = self.tabs.iter().position(|tab| tab.id == id) else {
+            return (false, false);
+        };
+        if matches!(item, Some(TabAction::Close)) {
             self.tabs.remove(index);
             if let Some(mode) = &mut self.multi_exec {
                 mode.set_receiving(id, false);
@@ -1143,7 +1210,7 @@ impl SshTabs {
                 }
             }
             if self.active == Some(id) {
-                self.active = if let Some(mode) = &self.multi_exec {
+                let next = if let Some(mode) = &self.multi_exec {
                     mode.previous_sizes.first().map(|(id, _)| *id)
                 } else {
                     self.tabs
@@ -1151,16 +1218,21 @@ impl SshTabs {
                         .or_else(|| self.tabs.last())
                         .map(|tab| tab.id)
                 };
-                self.focus = true;
+                if let Some(id) = next {
+                    self.select(id);
+                } else {
+                    self.active = None;
+                    self.focus = true;
+                }
             }
+            return (false, false);
         }
-        if let Some((id, TabAction::Focus)) = action {
+        if item.is_none() || matches!(item, Some(TabAction::Focus)) {
             self.select(id);
-            return (true, true);
+            return (true, item.is_some());
         }
-        if let Some((id, item)) = action
-            && let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id)
-        {
+        if let Some(item) = item {
+            let tab = &self.tabs[index];
             match item {
                 TabAction::Close | TabAction::Focus => {}
                 TabAction::Rename => {
@@ -1182,20 +1254,20 @@ impl SshTabs {
                         && tab.same_terminal_type(&session.target)
                     {
                         let session = session.clone();
-                        self.open(ui.ctx(), session, entries, vault, dir);
-                        selected = true;
+                        self.open(ctx, session, entries, vault, dir);
+                        return (true, false);
                     }
                 }
                 TabAction::Reconnect => {
                     if let Some(dir) = dir {
-                        self.reconnect(ui.ctx(), id, entries, vault, dir);
+                        self.reconnect(ctx, id, entries, vault, dir);
                         self.select(id);
-                        selected = true;
+                        return (true, false);
                     }
                 }
             }
         }
-        (selected, false)
+        (false, false)
     }
 
     pub fn sftp_toggle(&mut self, ui: &mut egui::Ui) {
@@ -1206,8 +1278,7 @@ impl SshTabs {
                 .add_enabled(
                     self.multi_exec.is_none(),
                     egui::Button::new(format!("{}  SFTP", design::icons::FOLDER_SIMPLE))
-                        .selected(tab.files.open)
-                        .min_size(egui::vec2(82.0, design::TAB_HEIGHT)),
+                        .selected(tab.files.open),
                 )
                 .on_hover_text("Alternar painel SFTP")
                 .clicked()
@@ -1279,7 +1350,7 @@ impl SshTabs {
     }
 
     pub fn multi_exec_toggle(&mut self, ui: &mut egui::Ui) -> bool {
-        let button = egui::Button::new("MultiExec").min_size(egui::vec2(82.0, design::TAB_HEIGHT));
+        let button = egui::Button::new("MultiExec");
         if !ui.add(button).clicked() {
             return false;
         }
@@ -1750,6 +1821,7 @@ mod tests {
                     reconnect_error: None,
                     tunnel_status: Vec::new(),
                     file_route: None,
+                    unread_output: None,
                 }
             })
             .collect();
@@ -1764,6 +1836,40 @@ mod tests {
 
     fn draw_multi_exec(ctx: &egui::Context, tabs: &mut SshTabs, width: f32) {
         draw_multi_exec_events(ctx, tabs, egui::vec2(width, 500.0), vec![]);
+    }
+
+    #[test]
+    fn background_output_restarts_flash_but_unread_lasts_until_selection() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = multi_exec_tabs(1);
+        let id = tabs.tabs[0].id;
+        let SessionTarget::Ssh(ssh) = &mut tabs.tabs[0].session.target else {
+            unreachable!()
+        };
+        ssh.connection.host = "127.0.0.1".into();
+        ssh.connection.port = 0;
+        ssh.connection.username = Some("tester".into());
+        assert!(tabs.start_tab(&ctx, id, &[], None, dir.path()));
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected { compressed: false };
+        tab.record_output(true);
+        assert!(matches!(tab.spec().status, ConnectionStatus::Connected));
+        tab.record_output(false);
+        assert!(tab.spec().flash);
+        tab.unread_output = Some(Instant::now() - OUTPUT_FLASH);
+        assert!(matches!(tab.spec().status, ConnectionStatus::Unread));
+        assert!(!tab.spec().flash);
+        tab.record_output(false);
+        assert!(tab.spec().flash);
+        tab.status = Status::Closed("Fim de sessão".into());
+        assert!(matches!(tab.spec().status, ConnectionStatus::Disconnected));
+        assert!(!tab.spec().flash);
+        tab.status = Status::Connected { compressed: false };
+        tabs.select(id);
+        let spec = tabs.tab_specs().next().unwrap();
+        assert!(matches!(spec.status, ConnectionStatus::Connected));
+        assert!(!spec.flash);
     }
 
     fn draw_multi_exec_events(
@@ -2220,6 +2326,26 @@ mod tests {
     }
 
     #[test]
+    fn closing_active_multi_exec_tab_selects_and_marks_the_remaining_member_read() {
+        let mut tabs = multi_exec_tabs(3);
+        let ids = tabs.tab_ids().collect::<Vec<_>>();
+        tabs.multi_exec.as_mut().unwrap().previous_sizes.remove(1);
+        tabs.select(ids[0]);
+        tabs.tabs[2].unread_output = Some(Instant::now());
+        tabs.tab_action(
+            &egui::Context::default(),
+            ids[0],
+            Some(TabAction::Close),
+            &[],
+            None,
+            None,
+        );
+        assert!(tabs.in_multi_exec());
+        assert_eq!(tabs.active(), Some(ids[2]));
+        assert!(tabs.tabs[1].unread_output.is_none());
+    }
+
+    #[test]
     fn multi_exec_does_not_warn_when_all_tabs_fit() {
         let mut tabs = multi_exec_tabs(15);
         assert!(tabs.start_multi_exec());
@@ -2531,6 +2657,7 @@ mod tests {
             reconnect_error: None,
             tunnel_status: Vec::new(),
             file_route: None,
+            unread_output: None,
         };
         tab.start(&ui, &client, &[], None, dir.path(), false)
             .unwrap();
@@ -2635,6 +2762,7 @@ mod tests {
                 reconnect_error: None,
                 tunnel_status: Vec::new(),
                 file_route: None,
+                unread_output: None,
             }],
             active: Some(id),
             focus: true,
@@ -2867,6 +2995,7 @@ mod tests {
             reconnect_error: None,
             tunnel_status: Vec::new(),
             file_route: None,
+            unread_output: None,
         };
         saved.credential_id = Some(Uuid::new_v4());
         tab.refresh_session(&[Entry::Session(saved.clone())])
