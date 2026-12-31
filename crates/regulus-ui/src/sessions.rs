@@ -156,9 +156,15 @@ pub fn card(
         (Some("RDP"), false) => design::hex(0x634291),
         _ => visual.hyperlink_color,
     };
+    let compact = size.y <= 44.0;
+    let (tile_inset, tile_size, text_inset) = if compact {
+        (22.0, 28.0, 42.0)
+    } else {
+        (30.0, 36.0, 56.0)
+    };
     let tile = egui::Rect::from_center_size(
-        rect.left_center() + egui::vec2(30.0, 0.0),
-        egui::vec2(36.0, 36.0),
+        rect.left_center() + egui::vec2(tile_inset, 0.0),
+        egui::Vec2::splat(tile_size),
     );
     ui.painter()
         .rect_filled(tile, 8, accent.gamma_multiply(0.18));
@@ -169,12 +175,19 @@ pub fn card(
         egui::FontId::proportional(20.0),
         accent,
     );
-    let text_end = rect.right() - if pill.is_some() { 89.0 } else { 35.0 };
+    let text_end = rect.right()
+        - if pill.is_some() {
+            89.0
+        } else if compact {
+            31.0
+        } else {
+            35.0
+        };
     let painter = ui.painter().with_clip_rect(egui::Rect::from_min_max(
         rect.min,
         egui::pos2(text_end, rect.bottom()),
     ));
-    let origin = rect.left_center() + egui::vec2(56.0, 0.0);
+    let origin = rect.left_center() + egui::vec2(text_inset, 0.0);
     painter.text(
         origin - egui::vec2(0.0, 9.0),
         egui::Align2::LEFT_CENTER,

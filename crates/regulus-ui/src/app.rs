@@ -226,16 +226,19 @@ impl RegulusApp {
     }
 
     pub(crate) fn show_sessions(&mut self, ctx: &egui::Context) {
-        let collapsed = self.preferences.sidebar_collapsed;
+        let narrow = ctx.available_rect().width() < 600.0;
+        let collapsed = narrow || self.preferences.sidebar_collapsed;
         let width = if collapsed {
             58.0
         } else {
-            (ctx.available_rect().width() * 0.30).min(230.0)
+            (ctx.available_rect().width() * 0.30).min(230.0) * 0.82
         };
         let margin = if collapsed {
             8
-        } else if width > 120.0 {
+        } else if width >= 176.0 {
             16
+        } else if width >= 160.0 {
+            8
         } else {
             4
         };
@@ -271,18 +274,25 @@ impl RegulusApp {
                             .max_rect(rect)
                             .layout(layout),
                         |ui| {
-                            let toggle = ui.add(
+                            let toggle = ui.add_enabled(
+                                !narrow,
                                 egui::Button::new(icons::SIDEBAR_SIMPLE)
                                     .min_size(egui::vec2(32.0, 32.0)),
                             );
                             toggle.widget_info(|| {
                                 egui::WidgetInfo::labeled(
                                     egui::WidgetType::Button,
-                                    ui.is_enabled(),
+                                    !narrow && ui.is_enabled(),
                                     label,
                                 )
                             });
-                            if toggle.on_hover_text(label).clicked() {
+                            if toggle
+                                .on_hover_text(label)
+                                .on_disabled_hover_text(
+                                    "Alargue a janela para expandir a navegação",
+                                )
+                                .clicked()
+                            {
                                 self.toggle_sidebar(ctx);
                             }
                         },
@@ -405,50 +415,77 @@ impl RegulusApp {
             Some((_, Entry::Folder(folder))) => folder.entries.as_slice(),
             _ => &self.config.entries,
         };
-        let inset = if ui.available_width() > 600.0 { 32 } else { 6 };
+        let narrow = ui.available_width() < 460.0;
+        let inset = if ui.available_width() > 600.0 { 24 } else { 6 };
         egui::ScrollArea::vertical().show(ui, |ui| {
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(inset, 24))
+                .inner_margin(egui::Margin::symmetric(inset, if narrow { 4 } else { 12 }))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(11.0, 11.0);
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            ui.label(
-                                egui::RichText::new("ÁREA DE TRABALHO")
-                                    .size(10.0)
-                                    .strong()
-                                    .weak(),
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, if narrow { 4.0 } else { 8.0 });
+                    ui.spacing_mut().interact_size.y = if narrow { 30.0 } else { 36.0 };
+                    if !narrow {
+                        ui.horizontal(|ui| {
+                            ui.label(design::title("Hosts", 28.0));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    let height = ui.spacing().interact_size.y;
+                                    if ui
+                                        .add_enabled(
+                                            self.config_path.is_some(),
+                                            design::primary(
+                                                ui,
+                                                format!("{}  Novo host", icons::PLUS),
+                                            )
+                                            .min_size(egui::vec2(110.0, height)),
+                                        )
+                                        .clicked()
+                                    {
+                                        action = Some(TreeAction::AddSession(self.folder));
+                                    }
+                                    for (list, icon, label) in [
+                                        (false, icons::SQUARES_FOUR, "Grade"),
+                                        (true, icons::LIST_BULLETS, "Lista"),
+                                    ] {
+                                        let button = ui.add(
+                                            egui::Button::new(icon)
+                                                .selected(self.list_hosts == list)
+                                                .min_size(egui::Vec2::splat(height)),
+                                        );
+                                        button.widget_info(|| {
+                                            egui::WidgetInfo::selected(
+                                                egui::WidgetType::Button,
+                                                ui.is_enabled(),
+                                                self.list_hosts == list,
+                                                label,
+                                            )
+                                        });
+                                        if button.on_hover_text(label).clicked() {
+                                            self.list_hosts = list;
+                                        }
+                                    }
+                                },
                             );
-                            ui.label(design::title("Hosts", 40.0));
-                            ui.weak("Organize e acesse suas conexões SSH e RDP.");
                         });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                            if ui
-                                .add_enabled(
-                                    self.config_path.is_some(),
-                                    design::primary(ui, format!("{}  Novo host", icons::PLUS)),
-                                )
-                                .clicked()
-                            {
-                                action = Some(TreeAction::AddSession(self.folder));
-                            }
-                        });
-                    });
-                    ui.add_space(12.0);
+                    }
                     ui.horizontal_wrapped(|ui| {
-                        let search = ui.add(
-                            design::input(egui::TextEdit::singleline(&mut self.search))
-                                .id(search_id())
-                                .margin(egui::Margin {
-                                    left: 35,
-                                    ..egui::Margin::symmetric(11, 7)
-                                })
-                                .desired_width(ui.available_width().clamp(100.0, 330.0))
-                                .min_size(egui::vec2(0.0, 40.0))
-                                .hint_text("Buscar por nome ou endereço"),
-                        );
+                        let height = ui.spacing().interact_size.y;
+                        let search = ui
+                            .add(
+                                design::input(egui::TextEdit::singleline(&mut self.search))
+                                    .id(search_id())
+                                    .margin(egui::Margin {
+                                        left: 30,
+                                        ..egui::Margin::symmetric(8, 4)
+                                    })
+                                    .desired_width(if narrow { 120.0 } else { 180.0 })
+                                    .min_size(egui::vec2(0.0, height))
+                                    .vertical_align(egui::Align::Center)
+                                    .hint_text("Buscar hosts"),
+                            )
+                            .on_hover_text("Buscar por nome ou endereço");
                         ui.painter().text(
-                            search.rect.left_center() + egui::vec2(12.0, 0.0),
+                            search.rect.left_center() + egui::vec2(9.0, 0.0),
                             egui::Align2::LEFT_CENTER,
                             icons::MAGNIFYING_GLASS,
                             egui::FontId::proportional(16.0),
@@ -467,33 +504,72 @@ impl RegulusApp {
                                     ui.selectable_value(&mut self.protocol_filter, filter, label);
                                 }
                             });
-                        ui.add_enabled_ui(self.config_path.is_some(), |ui| {
+                        let enabled = self.config_path.is_some();
+                        let mut actions = |ui: &mut egui::Ui| {
+                            if narrow
+                                && ui
+                                    .add_enabled(
+                                        enabled,
+                                        egui::Button::new(format!("{}  Novo host", icons::PLUS)),
+                                    )
+                                    .clicked()
+                            {
+                                action = Some(TreeAction::AddSession(self.folder));
+                                ui.close();
+                            }
+                            let folder = egui::Button::new(format!(
+                                "{}  Nova pasta",
+                                icons::FOLDER_SIMPLE_PLUS
+                            ));
+                            if ui.add_enabled(enabled, folder).clicked() {
+                                action = Some(TreeAction::AddFolder(self.folder));
+                                if narrow {
+                                    ui.close();
+                                }
+                            }
+                            let label = if narrow {
+                                "Importar do MobaXterm…"
+                            } else {
+                                "Importar…"
+                            };
                             if ui
-                                .button(format!("{}  Nova pasta", icons::FOLDER_SIMPLE_PLUS))
+                                .add_enabled(enabled, egui::Button::new(label))
+                                .on_hover_text("Importar do MobaXterm…")
                                 .clicked()
                             {
-                                action = Some(TreeAction::AddFolder(self.folder));
-                            }
-                            if ui.button("Importar do MobaXterm…").clicked() {
                                 self.dialog_error = None;
                                 self.dialog = Some(Dialog::Import(ImportStep::File(String::new())));
+                                if narrow {
+                                    ui.close();
+                                }
                             }
-                        });
-                        for (list, icon, label) in [
-                            (false, icons::SQUARES_FOUR, "Grade"),
-                            (true, icons::LIST_BULLETS, "Lista"),
-                        ] {
-                            if ui
-                                .add(
-                                    egui::Button::new(icon)
-                                        .selected(self.list_hosts == list)
-                                        .min_size(egui::vec2(38.0, 38.0)),
+                            if narrow {
+                                ui.separator();
+                                for (list, label) in [(false, "Grade"), (true, "Lista")] {
+                                    if ui
+                                        .selectable_label(self.list_hosts == list, label)
+                                        .clicked()
+                                    {
+                                        self.list_hosts = list;
+                                        ui.close();
+                                    }
+                                }
+                            }
+                        };
+                        if narrow {
+                            let more = ui.button(icons::DOTS_THREE_VERTICAL);
+                            more.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    ui.is_enabled(),
+                                    "Mais ações de Hosts",
                                 )
-                                .on_hover_text(label)
-                                .clicked()
-                            {
-                                self.list_hosts = list;
-                            }
+                            });
+                            egui::Popup::menu(&more.on_hover_text("Mais ações de Hosts"))
+                                .layout(egui::Layout::top_down(egui::Align::Min))
+                                .show(actions);
+                        } else {
+                            actions(ui);
                         }
                     });
                     if let Some((parent, Entry::Folder(folder))) = current_folder {
@@ -507,6 +583,9 @@ impl RegulusApp {
                             ui.weak(&folder.name);
                         });
                     }
+                    if narrow {
+                        ui.spacing_mut().interact_size.y = 22.0;
+                    }
                     let query = self.search.trim().to_lowercase();
                     let query = match current_folder {
                         Some((_, Entry::Folder(folder))) => {
@@ -514,14 +593,21 @@ impl RegulusApp {
                         }
                         _ => &query,
                     };
-                    let columns = if self.list_hosts {
-                        1
-                    } else {
-                        ((ui.available_width() / 240.0).floor() as usize).clamp(1, 3)
+                    let grid = |min_width: f32| {
+                        let gap = ui.spacing().item_spacing.x;
+                        let available = ui.available_width();
+                        let columns = if self.list_hosts {
+                            1
+                        } else {
+                            (((available + gap) / (min_width + gap)).floor() as usize).clamp(1, 3)
+                        };
+                        (
+                            columns,
+                            (available - gap * (columns - 1) as f32) / columns as f32,
+                        )
                     };
-                    let width = (ui.available_width()
-                        - ui.spacing().item_spacing.x * (columns - 1) as f32)
-                        / columns as f32;
+                    let (columns, width) = grid(240.0);
+                    let (group_columns, group_width) = grid(if narrow { 190.0 } else { 240.0 });
                     let groups: Vec<_> = entries
                         .iter()
                         .filter_map(|entry| match entry {
@@ -532,12 +618,12 @@ impl RegulusApp {
                         })
                         .collect();
                     if !groups.is_empty() {
-                        ui.add_space(12.0);
+                        ui.add_space(if narrow { 0.0 } else { 8.0 });
                         ui.horizontal(|ui| {
                             ui.label(design::title("Grupos", 17.0));
                             ui.weak(count_label(groups.len(), "grupo", "grupos"));
                         });
-                        for group in groups.chunks(columns) {
+                        for group in groups.chunks(group_columns) {
                             ui.horizontal(|ui| {
                                 for folder in group {
                                     let mut hosts = Vec::new();
@@ -549,7 +635,7 @@ impl RegulusApp {
                                     );
                                     let card = sessions::card(
                                         ui,
-                                        egui::vec2(width, 66.0),
+                                        egui::vec2(group_width, if narrow { 44.0 } else { 66.0 }),
                                         icons::FOLDER_SIMPLE,
                                         &folder.name,
                                         &count_label(hosts.len(), "host", "hosts"),
@@ -572,7 +658,7 @@ impl RegulusApp {
                             });
                         }
                     }
-                    ui.add_space(12.0);
+                    ui.add_space(if narrow { 0.0 } else { 8.0 });
                     let mut hosts = Vec::new();
                     sessions::collect(entries, query, self.protocol_filter, &mut hosts);
                     ui.horizontal(|ui| {
@@ -610,7 +696,7 @@ impl RegulusApp {
                                 };
                                 let card = sessions::card(
                                     ui,
-                                    egui::vec2(width, 77.0),
+                                    egui::vec2(width, if narrow { 44.0 } else { 66.0 }),
                                     icon,
                                     &session.name,
                                     &address,
@@ -3189,22 +3275,22 @@ mod tests {
             modifiers: egui::Modifiers::NONE,
         }]);
         let output = frame(vec![]);
-        for label in ["Logs", "Configurações", "Ajuda"] {
+        for icon in [icons::LIST_BULLETS, icons::GEAR, icons::QUESTION] {
             assert!(
                 output.shapes.iter().any(|shape| matches!(
                     &shape.shape, egui::Shape::Text(text)
-                        if text.galley.text() == label && text.pos.x < 145.0
+                        if text.galley.text() == icon && text.pos.x < 58.0
                             && text.pos.y >= shape.clip_rect.top()
                             && text.pos.y + text.galley.size().y <= shape.clip_rect.bottom()
                 )),
-                "{label} is clipped"
+                "{icon} is clipped"
             );
         }
         let settings = output
             .shapes
             .iter()
             .find_map(|shape| match &shape.shape {
-                egui::Shape::Text(text) if text.galley.text() == "Configurações" => {
+                egui::Shape::Text(text) if text.galley.text() == icons::GEAR => {
                     Some(text.pos + text.galley.size() * 0.5)
                 }
                 _ => None,
@@ -3286,6 +3372,96 @@ mod tests {
         assert_eq!(count_label(0, "host", "hosts"), "0 hosts");
         assert_eq!(count_label(1, "host", "hosts"), "1 host");
         assert_eq!(count_label(3, "grupo", "grupos"), "3 grupos");
+    }
+
+    #[test]
+    fn compact_hosts_keeps_actions_and_groups_visible_and_restores_navigation_on_resize() {
+        use eframe::App as _;
+
+        let config = Config::from_toml(
+            r#"
+            [[entries]]
+            kind = "folder"
+            id = "b0000000-0000-4000-8000-000000000001"
+            name = "Plataforma Digital"
+            [[entries]]
+            kind = "folder"
+            id = "b0000000-0000-4000-8000-000000000002"
+            name = "Observabilidade"
+            [[entries]]
+            kind = "session"
+            id = "b0000000-0000-4000-8000-000000000003"
+            name = "Desktop QA"
+            [entries.target]
+            protocol = "rdp"
+            host = "desktop.example.test"
+            port = 3389
+        "#,
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp {
+            config,
+            config_path: Some("sessions.toml".into()),
+            ..Default::default()
+        };
+        let mut frame = eframe::Frame::_new_kittest();
+        for (size, sidebar_width) in [
+            (egui::vec2(960.0, 600.0), 230.0 * 0.82),
+            (egui::vec2(480.0, 320.0), 58.0),
+            (egui::vec2(600.0, 600.0), 180.0 * 0.82),
+            (egui::vec2(960.0, 600.0), 230.0 * 0.82),
+        ] {
+            let narrow = size.x == 480.0;
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            let _ = ctx.run(input.clone(), |ctx| app.update(ctx, &mut frame));
+            let output = ctx.run(input, |ctx| app.update(ctx, &mut frame));
+            let find = |label: &str| {
+                output.shapes.iter().find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == label => {
+                        let rect = text.galley.rect.translate(text.pos.to_vec2());
+                        shape.clip_rect.contains_rect(rect).then_some(rect)
+                    }
+                    _ => None,
+                })
+            };
+            assert!((ctx.available_rect().left() - sidebar_width).abs() <= 1.0);
+            assert_eq!(find("NAVEGAÇÃO").is_none(), narrow);
+            assert_eq!(find("Configurações").is_none(), narrow);
+            assert!(!app.preferences.sidebar_collapsed);
+            assert!(find("ÁREA DE TRABALHO").is_none());
+            assert!(find("Organize e acesse suas conexões SSH e RDP.").is_none());
+            let new_host = format!("{}  Novo host", icons::PLUS);
+            assert!(
+                find(if size.x < 700.0 {
+                    icons::PLUS
+                } else {
+                    &new_host
+                })
+                .is_some()
+            );
+            let search = find("Buscar hosts").unwrap();
+            let filter = find("Todos os protocolos").unwrap();
+            let groups = find("Grupos").unwrap();
+            let first_group = find("Plataforma Digital").unwrap();
+            let second_group = find("Observabilidade").unwrap();
+            let hosts = find("Todos os hosts").unwrap();
+            assert!(
+                (search.center().y - filter.center().y).abs() <= 4.0,
+                "{size:?}: {search:?} vs. {filter:?}"
+            );
+            assert!(
+                groups.top() - search.bottom() < 44.0,
+                "{size:?}: {search:?} vs. {groups:?}"
+            );
+            assert_eq!(first_group.top(), second_group.top());
+            assert!(hosts.top() > first_group.bottom());
+            assert!(find("Desktop QA").is_some());
+        }
     }
 
     #[test]
