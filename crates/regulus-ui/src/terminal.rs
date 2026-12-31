@@ -21,6 +21,7 @@ use crate::preferences::{Preferences, RightClick, TerminalColors};
 
 const PADDING: f32 = 16.0;
 const SCROLLBAR_WIDTH: f32 = 12.0;
+const SCROLLBAR_MIN_THUMB_HEIGHT: f32 = 18.0;
 
 struct GridSize(Size);
 
@@ -385,8 +386,9 @@ impl Terminal {
             && !self.term.mode().contains(TermMode::ALT_SCREEN)
             && outer.width() > 2.0 * PADDING
             && bar.height() > 0.0;
-        let arrow_height = SCROLLBAR_WIDTH.min(bar.height() / 3.0);
-        let track = bar.shrink2(Vec2::new(0.0, arrow_height));
+        let track_with_arrows = bar.shrink2(Vec2::new(0.0, SCROLLBAR_WIDTH));
+        let show_arrows = show_scrollbar && track_with_arrows.height() > SCROLLBAR_MIN_THUMB_HEIGHT;
+        let track = if show_arrows { track_with_arrows } else { bar };
         let mut surface = outer;
         if show_scrollbar {
             surface.max.x = bar.min.x;
@@ -394,7 +396,7 @@ impl Terminal {
         let response = ui.interact(surface, id, egui::Sense::click_and_drag());
         let scrollbar = show_scrollbar
             .then(|| ui.interact(track, id.with("scrollback"), egui::Sense::click_and_drag()));
-        let arrows = show_scrollbar.then(|| {
+        let arrows = show_arrows.then(|| {
             [
                 (1, bar.with_max_y(track.top()), "Rolar uma linha para cima"),
                 (
@@ -806,7 +808,7 @@ impl Terminal {
         let grid = self.term.grid();
         let history = grid.history_size();
         let height = (track.height() * grid.screen_lines() as f32 / grid.total_lines() as f32)
-            .max(18.0)
+            .max(SCROLLBAR_MIN_THUMB_HEIGHT)
             .min(track.height());
         let fraction = 1.0 - grid.display_offset() as f32 / history.max(1) as f32;
         let top = track.top() + (track.height() - height) * fraction;
@@ -1452,6 +1454,59 @@ mod tests {
         );
         assert_eq!(draw(vec![event(12.0, false)]).0, [history, 0]);
         assert!(terminals[0].term.selection.is_none());
+    }
+
+    #[test]
+    fn compact_multi_exec_scrollbar_still_pages_and_drags() {
+        let ctx = egui::Context::default();
+        let mut terminal = Terminal::default();
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        terminal.advance(&b"history\r\n".repeat(150), preferences.terminal_colors);
+        let mut draw = |events| {
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, Vec2::new(300.0, 54.0))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        terminal.show_multi_exec(ui, false, true, preferences);
+                    });
+                },
+            );
+            let id = terminal.focus_id.unwrap();
+            let bar = ctx.read_response(id.with("scrollback")).unwrap().rect;
+            (
+                id,
+                bar,
+                terminal.scrollbar_thumb(bar),
+                terminal.term.grid().display_offset(),
+                terminal.term.grid().history_size(),
+            )
+        };
+        let event = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let (id, bar, thumb, offset, history) = draw(vec![]);
+        assert_eq!(offset, 0);
+        assert!(
+            ctx.read_response(id.with(("scrollback-arrow", 1)))
+                .is_none()
+        );
+        assert!(bar.height() > thumb.height());
+        let page = Pos2::new(bar.center().x, bar.top() + 1.0);
+        let (_, _, thumb, offset, _) = draw(vec![event(page, true), event(page, false)]);
+        assert_eq!(offset, 1);
+        draw(vec![event(thumb.center(), true)]);
+        assert_eq!(draw(vec![egui::Event::PointerMoved(page)]).3, history);
+        assert_eq!(draw(vec![event(page, false)]).3, history);
     }
 
     #[test]
