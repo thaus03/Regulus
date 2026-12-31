@@ -29,6 +29,8 @@ use crate::{
     terminal_export::TerminalExport,
 };
 
+const MAX_MULTI_EXEC_TABS: usize = 15;
+
 #[derive(Default)]
 pub struct SshTabs {
     tabs: Vec<Tab>,
@@ -75,6 +77,10 @@ impl MultiExec {
         } else {
             self.receiving.remove(&id);
         }
+    }
+
+    fn includes(&self, id: Uuid) -> bool {
+        self.previous_sizes.iter().any(|(member, _)| *member == id)
     }
 }
 
@@ -893,7 +899,9 @@ impl SshTabs {
                 entries,
                 vault,
                 dir,
-                self.multi_exec.is_some(),
+                self.multi_exec
+                    .as_ref()
+                    .is_some_and(|mode| mode.includes(id)),
             )
         })();
         self.focus = true;
@@ -993,7 +1001,7 @@ impl SshTabs {
             tunnel_status: Vec::new(),
             file_route: None,
         });
-        self.active = Some(id);
+        self.select(id);
         self.start_tab(ctx, id, entries, vault, dir);
     }
 
@@ -1044,6 +1052,13 @@ impl SshTabs {
     }
 
     pub fn select(&mut self, id: Uuid) {
+        if self
+            .multi_exec
+            .as_ref()
+            .is_some_and(|mode| !mode.includes(id))
+        {
+            self.stop_multi_exec();
+        }
         self.active = Some(id);
         self.focus = true;
     }
@@ -1077,7 +1092,7 @@ impl SshTabs {
         focus_action: Option<&str>,
     ) -> (bool, bool) {
         let mut action = None;
-        let mut selected = false;
+        let mut selection = None;
         for tab in &self.tabs {
             ui.push_id(tab.id, |ui| {
                 let (status, detail) = match &tab.status {
@@ -1105,14 +1120,16 @@ impl SshTabs {
                     },
                 );
                 if clicked {
-                    self.active = Some(tab.id);
-                    self.focus = true;
-                    selected = true;
+                    selection = Some(tab.id);
                 }
                 if let Some(item) = item {
                     action = Some((tab.id, item));
                 }
             });
+        }
+        let mut selected = selection.is_some();
+        if let Some(id) = selection {
+            self.select(id);
         }
         if let Some((id, TabAction::Close)) = action
             && let Some(index) = self.tabs.iter().position(|tab| tab.id == id)
@@ -1120,16 +1137,20 @@ impl SshTabs {
             self.tabs.remove(index);
             if let Some(mode) = &mut self.multi_exec {
                 mode.set_receiving(id, false);
-                if self.tabs.is_empty() {
+                mode.previous_sizes.retain(|(member, _)| *member != id);
+                if mode.previous_sizes.is_empty() {
                     self.multi_exec = None;
                 }
             }
             if self.active == Some(id) {
-                self.active = self
-                    .tabs
-                    .get(index)
-                    .or_else(|| self.tabs.last())
-                    .map(|tab| tab.id);
+                self.active = if let Some(mode) = &self.multi_exec {
+                    mode.previous_sizes.first().map(|(id, _)| *id)
+                } else {
+                    self.tabs
+                        .get(index)
+                        .or_else(|| self.tabs.last())
+                        .map(|tab| tab.id)
+                };
                 self.focus = true;
             }
         }
@@ -1254,6 +1275,7 @@ impl SshTabs {
 
     pub fn has_multi_exec_toggle(&self) -> bool {
         !self.tabs.is_empty()
+            && (self.tabs.len() <= MAX_MULTI_EXEC_TABS || self.tabs.iter().any(Tab::ssh_connected))
     }
 
     pub fn multi_exec_toggle(&mut self, ui: &mut egui::Ui) -> bool {
@@ -1261,25 +1283,33 @@ impl SshTabs {
         if !ui.add(button).clicked() {
             return false;
         }
-        self.start_multi_exec();
-        true
+        self.start_multi_exec()
     }
 
-    fn start_multi_exec(&mut self) {
+    fn start_multi_exec(&mut self) -> bool {
+        let limited = self.tabs.len() > MAX_MULTI_EXEC_TABS;
+        let members = self
+            .tabs
+            .iter()
+            .filter(|tab| !limited || tab.ssh_connected())
+            .take(MAX_MULTI_EXEC_TABS);
+        let Some(first) = members.clone().next() else {
+            return false;
+        };
         let mut mode = MultiExec::new(
-            self.tabs
-                .iter()
+            members
+                .clone()
                 .filter(|tab| tab.connected())
                 .map(|tab| tab.id),
         );
-        mode.previous_sizes = self
-            .tabs
-            .iter()
-            .map(|tab| (tab.id, tab.terminal.size))
-            .collect();
+        mode.previous_sizes = members.map(|tab| (tab.id, tab.terminal.size)).collect();
+        self.active = self
+            .active
+            .filter(|id| mode.includes(*id))
+            .or(Some(first.id));
         self.multi_exec = Some(mode);
-        self.active = self.active.or_else(|| self.tabs.first().map(|tab| tab.id));
         self.focus = true;
+        true
     }
 
     fn stop_multi_exec(&mut self) {
@@ -1307,8 +1337,23 @@ impl SshTabs {
         })
     }
 
-    pub fn multi_exec_controls(&mut self, ui: &mut egui::Ui, count: &str) {
+    pub fn multi_exec_limit_notice(&self) -> Option<String> {
+        let inside = self.multi_exec.as_ref()?.previous_sizes.len();
+        let total = self.tabs.len();
+        (inside < total).then(|| {
+            format!(
+                "{}  {inside}/{total} sessões · {} fora do MultiExec",
+                design::icons::WARNING,
+                total - inside
+            )
+        })
+    }
+
+    pub fn multi_exec_controls(&mut self, ui: &mut egui::Ui, count: &str, notice: Option<&str>) {
         ui.colored_label(multi_exec_amber(ui), count);
+        if let Some(notice) = notice {
+            ui.colored_label(multi_exec_amber(ui), notice);
+        }
         let label = "Sair do MultiExec";
         let exit = ui
             .add(
@@ -1333,7 +1378,7 @@ impl SshTabs {
     ) {
         let amber = multi_exec_amber(ui);
         let mode = self.multi_exec.as_mut().unwrap();
-        let rows = self.tabs.len().div_ceil(2);
+        let rows = mode.previous_sizes.len().div_ceil(2);
         if rows == 0 {
             return;
         }
@@ -1346,7 +1391,11 @@ impl SshTabs {
         let width = ((grid.width() - gap) / 2.0).max(0.0);
         let height = ((grid.height() - gap * (rows - 1) as f32) / rows as f32).max(0.0);
         let mut pending = Vec::new();
-        for (index, tab) in self.tabs.iter_mut().enumerate() {
+        let mut index = 0;
+        for tab in &mut self.tabs {
+            if !mode.includes(tab.id) {
+                continue;
+            }
             let rect = egui::Rect::from_min_size(
                 grid.min
                     + egui::vec2(
@@ -1355,6 +1404,7 @@ impl SshTabs {
                     ),
                 egui::vec2(width, height),
             );
+            index += 1;
             let mut tile = ui.new_child(
                 egui::UiBuilder::new()
                     .id(("multi-exec-tile", tab.id))
@@ -1382,7 +1432,9 @@ impl SshTabs {
         let source = self
             .tabs
             .iter()
-            .find(|tab| focused.is_some() && tab.terminal.focus_id == focused)
+            .find(|tab| {
+                focused.is_some() && tab.terminal.focus_id == focused && mode.includes(tab.id)
+            })
             .map(|tab| tab.id);
         if let Some(source) = source {
             self.active = Some(source);
@@ -1390,7 +1442,7 @@ impl SshTabs {
                 let connected = self
                     .tabs
                     .iter()
-                    .filter(|tab| tab.connected())
+                    .filter(|tab| tab.connected() && mode.includes(tab.id))
                     .map(|tab| tab.id)
                     .collect::<Vec<_>>();
                 let targets = mode.targets(source, &connected).collect::<HashSet<_>>();
@@ -1658,7 +1710,7 @@ mod tests {
     }
 
     fn multi_exec_tabs(count: usize) -> SshTabs {
-        let tabs = (0..count)
+        let tabs: Vec<_> = (0..count)
             .map(|index| {
                 let id = Uuid::new_v4();
                 Tab {
@@ -1701,9 +1753,11 @@ mod tests {
                 }
             })
             .collect();
+        let mut mode = MultiExec::new([]);
+        mode.previous_sizes = tabs.iter().map(|tab| (tab.id, tab.terminal.size)).collect();
         SshTabs {
             tabs,
-            multi_exec: Some(MultiExec::new([])),
+            multi_exec: Some(mode),
             ..Default::default()
         }
     }
@@ -1726,7 +1780,10 @@ mod tests {
             },
             |ctx| {
                 egui::CentralPanel::default().show(ctx, |ui| {
-                    ui.horizontal(|ui| tabs.multi_exec_controls(ui, "Terminais recebendo"));
+                    let notice = tabs.multi_exec_limit_notice();
+                    ui.horizontal(|ui| {
+                        tabs.multi_exec_controls(ui, "Terminais recebendo", notice.as_deref())
+                    });
                     ui.separator();
                     tabs.workspace(
                         ui,
@@ -2121,6 +2178,52 @@ mod tests {
         let events = &mut tabs.tabs[index].connection.as_mut().unwrap().events;
         assert!(matches!(events.blocking_recv(), Some(Event::Closed(_))));
         tabs.tabs[index].status = Status::Connected { compressed: false };
+    }
+
+    #[test]
+    fn multi_exec_limits_panels_and_recipients_in_tab_order_and_warns_about_exclusions() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = multi_exec_tabs(24);
+        tabs.multi_exec = None;
+        for index in 1..24 {
+            attach_failed_transport(&ctx, &mut tabs, index, dir.path());
+        }
+        let ids: Vec<_> = tabs.tab_ids().collect();
+        let expected = &ids[1..16];
+        tabs.select(ids[23]);
+        assert!(tabs.start_multi_exec());
+        assert_eq!(tabs.active(), Some(expected[0]));
+        let frame = draw_multi_exec_events(&ctx, &mut tabs, egui::vec2(480.0, 320.0), vec![]);
+        let mode = tabs.multi_exec.as_ref().unwrap();
+        assert_eq!(tabs.multi_exec_recipients(), 15);
+        assert_eq!(
+            mode.targets(expected[0], &ids[1..]).collect::<Vec<_>>(),
+            expected
+        );
+        assert_eq!(
+            tabs.tabs
+                .iter()
+                .filter(|tab| tab.terminal.focus_id.is_some())
+                .map(|tab| tab.id)
+                .collect::<Vec<_>>(),
+            expected,
+        );
+        assert!(frame.shapes.iter().any(|shape| matches!(
+            &shape.shape, egui::Shape::Text(text) if text.galley.text().contains("15/24 sessões · 9 fora do MultiExec")
+        )));
+        tabs.select(ids[23]);
+        assert!(!tabs.in_multi_exec());
+        assert_eq!(tabs.active(), Some(ids[23]));
+        assert_eq!(tabs.tab_ids().count(), 24);
+    }
+
+    #[test]
+    fn multi_exec_does_not_warn_when_all_tabs_fit() {
+        let mut tabs = multi_exec_tabs(15);
+        assert!(tabs.start_multi_exec());
+        assert!(tabs.multi_exec_limit_notice().is_none());
     }
 
     #[test]
