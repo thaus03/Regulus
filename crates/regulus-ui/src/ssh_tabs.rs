@@ -537,12 +537,23 @@ impl Tab {
         let online = matches!(self.status, Status::Connected { .. });
         self.show_input_warning(ui);
         if !compact && matches!(self.session.target, SessionTarget::Ssh(_)) {
-            let min_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
+            let preferred_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
             let monitor_height = match &self.session.target {
                 SessionTarget::Ssh(settings) if settings.remote_monitor => {
-                    Monitor::collapsed_height(ui)
+                    self.monitor.summary_height(ui)
                 }
                 _ => 0.0,
+            };
+            let min_terminal_height = if monitor_height > 0.0
+                && preferred_terminal_height + monitor_height > ui.available_height()
+            {
+                (1..4)
+                    .rev()
+                    .map(|rows| self.terminal.height_for_rows(ui, *preferences, rows))
+                    .find(|height| height + monitor_height <= ui.available_height())
+                    .unwrap_or(preferred_terminal_height)
+            } else {
+                preferred_terminal_height
             };
             self.show_tunnels(ui, min_terminal_height + monitor_height);
             if let SessionTarget::Ssh(settings) = &self.session.target
@@ -1920,7 +1931,49 @@ mod tests {
     }
 
     #[test]
-    fn short_ssh_workspace_preserves_four_rows_with_many_tunnels_and_monitoring() {
+    fn minimum_ssh_workspace_keeps_the_monitor_bar_and_terminal_visible() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected { compressed: false };
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        let mut preferences = Preferences::default();
+        for (height, terminal_size) in [(136.0, 14), (160.0, 22)] {
+            preferences.terminal_size = terminal_size;
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(410.0, height),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, false, true, &mut preferences, false);
+                    });
+                },
+            );
+            for label in ["CPU", design::icons::ARROWS_IN_LINE_VERTICAL] {
+                assert!(
+                    output.shapes.iter().any(|shape| matches!(
+                        &shape.shape,
+                        egui::Shape::Text(text) if text.galley.text() == label
+                            && shape.clip_rect.contains_rect(text.visual_bounding_rect())
+                    )),
+                    "workspace height {height}, terminal font {terminal_size}: missing {label}"
+                );
+            }
+            assert!(tab.terminal.size.rows >= 1);
+        }
+    }
+
+    #[test]
+    fn short_ssh_workspace_preserves_as_many_as_four_rows_with_tunnels_and_monitoring() {
         let ctx = egui::Context::default();
         design::install(&ctx);
         let mut tabs = multi_exec_tabs(1);
@@ -1976,13 +2029,83 @@ mod tests {
         };
         frame(330.0, vec![click(true)]);
         frame(330.0, vec![click(false)]);
-        for height in [266.0, 238.0, 192.0] {
-            let (rows, _) = frame(height, vec![]);
+        for (height, min_rows) in [(266.0, 4), (238.0, 4), (192.0, 3)] {
+            let (rows, host) = frame(height, vec![]);
+            assert!(host.is_some(), "workspace height {height}: missing monitor");
             assert!(
-                rows >= 4,
+                rows >= min_rows,
                 "workspace height {height}: only {rows} terminal rows"
             );
         }
+    }
+
+    #[test]
+    fn ssh_monitor_host_button_opens_details_when_tunnels_use_the_inline_space() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut tabs = multi_exec_tabs(1);
+        let tab = &mut tabs.tabs[0];
+        tab.status = Status::Connected { compressed: false };
+        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
+            unreachable!()
+        };
+        settings.remote_monitor = true;
+        settings.tunnels = (4000..4010)
+            .map(|listen_port| regulus_core::SshTunnel {
+                listen_port,
+                kind: SshTunnelKind::Dynamic,
+            })
+            .collect();
+        let mut preferences = Preferences {
+            terminal_size: 22,
+            ..Preferences::default()
+        };
+        let mut frame = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(568.0, 266.0),
+                    )),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        tab.show(ui, false, true, &mut preferences, false);
+                    });
+                },
+            )
+        };
+        let locate = |output: egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text().ends_with(label) => {
+                    let pos = text.pos + text.galley.size() * 0.5;
+                    shape.clip_rect.contains(pos).then_some(pos)
+                }
+                _ => None,
+            })
+        };
+        let pos = locate(frame(vec![]), "localhost").expect("monitor host button");
+        assert!(
+            locate(
+                frame(vec![egui::Event::PointerMoved(pos)]),
+                "Túneis SSH · 10"
+            )
+            .is_some()
+        );
+        let click = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        frame(vec![click(true)]);
+        frame(vec![click(false)]);
+        assert!(
+            locate(frame(vec![]), "CPU · —").is_some(),
+            "missing CPU chart"
+        );
     }
 
     #[test]
@@ -2022,7 +2145,7 @@ mod tests {
                         let spacing = ui.spacing().item_spacing.y;
                         compact_height = height - ui.available_height()
                             + tab.terminal.height_for_rows(ui, preferences, 4)
-                            + Monitor::collapsed_height(ui)
+                            + tab.monitor.summary_height(ui)
                             + ui.spacing().interact_size.y
                             + 1.5 * spacing;
                         tab.show(ui, false, true, &mut preferences, false);

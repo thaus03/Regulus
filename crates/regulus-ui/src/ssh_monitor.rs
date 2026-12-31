@@ -1,9 +1,10 @@
 use std::{
     collections::VecDeque,
+    ops::Range,
     time::{Duration, Instant},
 };
 
-use eframe::egui::{self, Color32, Pos2, Stroke, Ui, vec2};
+use eframe::egui::{self, Color32, FontId, Pos2, Stroke, Ui, vec2};
 use regulus_ssh::monitor::{Mount, Sample, User};
 
 use crate::design::icons;
@@ -11,6 +12,10 @@ use crate::design::icons;
 const HISTORY: Duration = Duration::from_secs(300);
 const UNKNOWN: &str = "—";
 const HOST_BUTTON_HEIGHT: f32 = 22.0;
+const GROUPED_HEIGHT: f32 = 32.0;
+const METRIC_GAP: f32 = 4.0;
+const CONTROL_WIDTH: f32 = 24.0;
+const SHORT_WORKSPACE_HEIGHT: f32 = 144.0;
 
 #[derive(Default)]
 pub struct Monitor {
@@ -18,6 +23,8 @@ pub struct Monitor {
     history: VecDeque<Point>,
     expanded: bool,
     pending: bool,
+    retracted: bool,
+    page: usize,
 }
 
 struct Point {
@@ -62,9 +69,16 @@ impl Monitor {
             .corner_radius(8)
     }
 
-    pub fn collapsed_height(ui: &Ui) -> f32 {
-        ui.spacing().interact_size.y.max(HOST_BUTTON_HEIGHT)
-            + Self::frame(ui).total_margin().sum().y
+    fn row_height(&self) -> f32 {
+        if self.retracted {
+            HOST_BUTTON_HEIGHT
+        } else {
+            GROUPED_HEIGHT
+        }
+    }
+
+    pub fn summary_height(&self, ui: &Ui) -> f32 {
+        self.row_height() + Self::frame(ui).total_margin().sum().y
     }
 
     pub fn show(
@@ -76,7 +90,7 @@ impl Monitor {
         min_terminal_height: f32,
     ) {
         let id = ui.make_persistent_id("ssh-monitor");
-        let collapsed_height = Self::collapsed_height(ui);
+        let collapsed_height = self.summary_height(ui);
         let height = ui.available_height();
         if height < min_terminal_height + collapsed_height {
             return;
@@ -84,63 +98,202 @@ impl Monitor {
         let max_details = (height - collapsed_height - min_terminal_height)
             .clamp(0.0, (height * 0.48).clamp(0.0, 234.0));
         let details_overhead = 12.0;
-        let expanded = self.expanded && max_details > details_overhead;
+        let details_in_popup = height < SHORT_WORKSPACE_HEIGHT
+            || max_details < details_overhead + ui.text_style_height(&egui::TextStyle::Body);
+        let expanded = !details_in_popup && self.expanded;
         let fraction = ui.ctx().animate_bool(id, expanded);
-        let details = if max_details > details_overhead {
+        let details = if !details_in_popup {
             fraction * max_details
         } else {
             0.0
         };
         let frame = Self::frame(ui);
-        let panel_height =
-            collapsed_height + details - frame.outer_margin.sum().y - 2.0 * frame.stroke.width;
         egui::TopBottomPanel::bottom(id)
-            .exact_height(panel_height)
-            .frame(frame)
+            .exact_height(collapsed_height + details)
+            .frame(egui::Frame::NONE)
             .show_inside(ui, |ui| {
-                ui.horizontal(|ui| {
-                    let width = (ui.available_width() * 0.27).clamp(70.0, 175.0);
-                    let arrow = if expanded {
-                        icons::CARET_DOWN
-                    } else {
-                        icons::CARET_UP
-                    };
-                    let button = egui::Button::new(format!("{arrow}  {host}"))
-                        .truncate()
-                        .min_size(vec2(width, 0.0));
-                    if ui
-                        .add_enabled_ui(enabled, |ui| {
-                            ui.add_sized([width, HOST_BUTTON_HEIGHT], button)
-                        })
-                        .inner
-                        .on_hover_text(host)
-                        .clicked()
-                    {
-                        self.expanded = !self.expanded;
-                        ui.ctx().request_repaint();
+                frame.show(ui, |ui| {
+                    ui.set_min_width(ui.available_width());
+                    ui.spacing_mut().interact_size.y = self.row_height();
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = METRIC_GAP;
+                        ui.spacing_mut().button_padding = vec2(4.0, 2.0);
+                        let arrow = if expanded {
+                            icons::CARET_DOWN
+                        } else {
+                            icons::CARET_UP
+                        };
+                        let label = format!("{arrow}  {host}");
+                        let font = egui::TextStyle::Button.resolve(ui.style());
+                        let width = ui
+                            .painter()
+                            .layout_no_wrap(label.clone(), font, ui.visuals().text_color())
+                            .size()
+                            .x
+                            + 2.0 * ui.spacing().button_padding.x
+                            + 2.0;
+                        let width =
+                            width.clamp(88.0, (ui.available_width() * 0.22).clamp(108.0, 144.0));
+                        let button = egui::Button::new(label)
+                            .small()
+                            .truncate()
+                            .min_size(vec2(width, HOST_BUTTON_HEIGHT));
+                        let button = ui
+                            .add_enabled_ui(enabled, |ui| {
+                                ui.add_sized([width, HOST_BUTTON_HEIGHT], button)
+                            })
+                            .inner;
+                        let button = if self.sample.is_some() {
+                            button.on_hover_text(host)
+                        } else {
+                            let status = if online && self.pending {
+                                "Coletando métricas…"
+                            } else {
+                                "Monitoramento indisponível"
+                            };
+                            button.on_hover_text(format!("{host}\n{status}"))
+                        };
+                        if details_in_popup {
+                            let viewport = ui.ctx().content_rect();
+                            egui::Popup::menu(&button)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_width((viewport.width() - 32.0).min(360.0));
+                                    self.details(ui, (viewport.height() * 0.48).min(192.0));
+                                });
+                        } else if button.clicked() {
+                            self.expanded = !self.expanded;
+                            ui.ctx().request_repaint();
+                        }
+                        self.summary(ui, enabled);
+                    });
+                    if details > details_overhead {
+                        ui.separator();
+                        let height = (details - details_overhead).min(ui.available_height());
+                        if height >= 1.0 {
+                            self.details(ui, height);
+                        }
                     }
-                    egui::ScrollArea::horizontal()
-                        .id_salt("metrics")
-                        .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                if let Some(sample) = &self.sample {
-                                    summary(ui, sample);
-                                } else if online && self.pending {
-                                    ui.weak("Coletando métricas…");
-                                } else {
-                                    ui.weak("Monitoramento indisponível");
-                                }
-                            });
-                        });
                 });
-                if details > details_overhead {
-                    ui.separator();
-                    let height = (details - details_overhead).min(ui.available_height());
-                    if height >= 1.0 {
-                        self.details(ui, height);
+            });
+    }
+
+    fn summary(&mut self, ui: &mut Ui, enabled: bool) {
+        let metrics = metrics(self.sample.as_ref());
+        let painter = ui.painter();
+        let value_font = FontId::monospace(11.0);
+        let label_font = FontId::proportional(11.0);
+        let labels = metrics.each_ref().map(|metric| {
+            painter.layout_no_wrap(
+                if self.retracted {
+                    metric.icon
+                } else {
+                    metric.name
+                }
+                .into(),
+                label_font.clone(),
+                ui.visuals().weak_text_color(),
+            )
+        });
+        let values = metrics.each_ref().map(|metric| {
+            painter.layout_no_wrap(
+                metric.value.clone(),
+                value_font.clone(),
+                ui.visuals().text_color(),
+            )
+        });
+        let widths: [f32; 7] = std::array::from_fn(|index| {
+            let label = labels[index].size().x;
+            let value = values[index].size().x;
+            METRIC_GAP
+                + if self.retracted {
+                    label + METRIC_GAP + value
+                } else {
+                    label.max(value)
+                }
+        });
+        let available = (ui.available_width() - CONTROL_WIDTH - METRIC_GAP).max(0.0);
+        let paged = metrics_width(&widths) > available;
+        let budget = if paged {
+            (available - 2.0 * (CONTROL_WIDTH + METRIC_GAP)).max(0.0)
+        } else {
+            available
+        };
+        let pages = metric_pages(&widths, budget);
+        self.page = self.page.min(pages.len() - 1);
+        let (icon, label) = if self.retracted {
+            (icons::ARROWS_OUT_LINE_VERTICAL, "Agrupar métricas")
+        } else {
+            (icons::ARROWS_IN_LINE_VERTICAL, "Retrair barra")
+        };
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let toggle = summary_button(ui, icon, label, enabled);
+            if paged {
+                if summary_button(
+                    ui,
+                    icons::CARET_RIGHT,
+                    "Próximas métricas",
+                    enabled && self.page + 1 < pages.len(),
+                ) {
+                    self.page += 1;
+                }
+                if summary_button(
+                    ui,
+                    icons::CARET_LEFT,
+                    "Métricas anteriores",
+                    enabled && self.page > 0,
+                ) {
+                    self.page -= 1;
+                }
+            }
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let range = pages[self.page].clone();
+                for index in range.clone() {
+                    let (rect, response) = ui.allocate_exact_size(
+                        vec2(widths[index].min(budget), self.row_height()),
+                        egui::Sense::hover(),
+                    );
+                    let painter = ui.painter().with_clip_rect(rect);
+                    let label = &labels[index];
+                    let value = &values[index];
+                    let left = rect.left() + METRIC_GAP;
+                    let (label_pos, value_pos) = if self.retracted {
+                        (
+                            Pos2::new(left, rect.center().y - label.size().y / 2.0),
+                            Pos2::new(
+                                left + label.size().x + METRIC_GAP,
+                                rect.center().y - value.size().y / 2.0,
+                            ),
+                        )
+                    } else {
+                        (
+                            Pos2::new(left, rect.center().y - label.size().y),
+                            Pos2::new(left, rect.center().y),
+                        )
+                    };
+                    painter.galley(label_pos, label.clone(), ui.visuals().weak_text_color());
+                    painter.galley(value_pos, value.clone(), ui.visuals().text_color());
+                    if index + 1 < range.end {
+                        let x = rect.right() - 0.5;
+                        painter.vline(
+                            x,
+                            rect.y_range().shrink(4.0),
+                            ui.visuals().widgets.noninteractive.bg_stroke,
+                        );
+                    }
+                    if self.retracted || widths[index] > budget {
+                        response.on_hover_text(format!(
+                            "{} · {}",
+                            metrics[index].name, metrics[index].value
+                        ));
                     }
                 }
             });
+            if toggle {
+                self.retracted = !self.retracted;
+                self.page = 0;
+            }
+        });
     }
 
     fn details(&self, ui: &mut Ui, height: f32) {
@@ -221,42 +374,92 @@ impl Monitor {
     }
 }
 
-fn summary(ui: &mut Ui, sample: &Sample) {
-    let cpu = sample
-        .cpu_percent
-        .map_or_else(|| UNKNOWN.into(), |p| format!("{p:.0}%"));
-    let memory = sample
-        .memory
-        .map_or_else(|| UNKNOWN.into(), |m| size_pair(m.used, m.total));
-    let root = sample
-        .mounts
-        .iter()
-        .find(|m| m.path == "/")
-        .map_or_else(|| UNKNOWN.into(), |m| format!("{}%", m.percent));
-    let net = sample.network.map_or_else(
-        || UNKNOWN.into(),
-        |(down, up)| format!("↓ {}/s  ↑ {}/s", size(down), size(up)),
+fn summary_button(ui: &mut Ui, icon: &str, label: &str, enabled: bool) -> bool {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new(icon)
+            .small()
+            .min_size(vec2(CONTROL_WIDTH, HOST_BUTTON_HEIGHT)),
     );
-    let up = sample.uptime.map_or_else(|| UNKNOWN.into(), duration);
-    let load = sample.load.map_or_else(
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    response.on_hover_text(label).clicked()
+}
+
+fn metrics_width(widths: &[f32]) -> f32 {
+    widths.iter().sum::<f32>() + METRIC_GAP * widths.len().saturating_sub(1) as f32
+}
+
+fn metric_pages(widths: &[f32; 7], budget: f32) -> Vec<Range<usize>> {
+    let mut pages = Vec::new();
+    let mut start = 0;
+    while start < widths.len() {
+        let mut end = start + 1;
+        while end < widths.len() && metrics_width(&widths[start..=end]) <= budget {
+            end += 1;
+        }
+        pages.push(start..end);
+        start = end;
+    }
+    pages
+}
+
+struct Metric {
+    name: &'static str,
+    icon: &'static str,
+    value: String,
+}
+
+fn metrics(sample: Option<&Sample>) -> [Metric; 7] {
+    let cpu = sample
+        .and_then(|sample| sample.cpu_percent)
+        .map_or_else(|| UNKNOWN.into(), |p| format!("{p:.0}%"));
+    let memory = sample.and_then(|sample| sample.memory).map_or_else(
+        || UNKNOWN.into(),
+        |m| compact_pair(size(m.used as f64), size(m.total as f64), "", " / ", ""),
+    );
+    let root = sample
+        .and_then(|sample| sample.mounts.iter().find(|m| m.path == "/"))
+        .map_or_else(|| UNKNOWN.into(), |m| format!("{}%", m.percent));
+    let net = sample.and_then(|sample| sample.network).map_or_else(
+        || UNKNOWN.into(),
+        |(down, up)| compact_pair(size(down), size(up), "↓", " ↑", "/s"),
+    );
+    let up = sample
+        .and_then(|sample| sample.uptime)
+        .map_or_else(|| UNKNOWN.into(), duration);
+    let load = sample.and_then(|sample| sample.load).map_or_else(
         || UNKNOWN.into(),
         |[a, b, c]| format!("{a:.2} {b:.2} {c:.2}"),
     );
     let users = sample
-        .users
-        .as_ref()
+        .and_then(|sample| sample.users.as_ref())
         .map_or_else(|| UNKNOWN.into(), |u| u.len().to_string());
-    for (name, value) in [
-        ("CPU", cpu),
-        ("Memória", memory),
-        ("Disco /", root),
-        ("Rede", net),
-        ("Uptime", up),
-        ("Carga", load),
-        ("Usuários", users),
-    ] {
-        ui.label(format!("{name} {value}"));
+    [
+        ("CPU", icons::CPU, cpu),
+        ("Memória", icons::MEMORY, memory),
+        ("Disco /", icons::HARD_DRIVE, root),
+        ("Rede", icons::ARROWS_DOWN_UP, net),
+        ("Uptime", icons::CLOCK, up),
+        ("Carga", icons::GAUGE, load),
+        ("Usuários", icons::USERS, users),
+    ]
+    .map(|(name, icon, value)| Metric { name, icon, value })
+}
+
+fn compact_pair(
+    first: String,
+    second: String,
+    prefix: &str,
+    separator: &str,
+    suffix: &str,
+) -> String {
+    if let (Some((value, unit)), Some((_, other_unit))) =
+        (first.rsplit_once(' '), second.rsplit_once(' '))
+        && unit == other_unit
+    {
+        return format!("{prefix}{value}{separator}{second}{suffix}");
     }
+    format!("{prefix}{first}{suffix}{separator}{second}{suffix}")
 }
 
 fn mounts_panel(ui: &mut Ui, sample: Option<&Sample>, height: Option<f32>) {
@@ -457,7 +660,7 @@ mod tests {
                 },
             );
             if time == 0.0 || time == 2.0 {
-                for label in ["linux.example", "CPU 46%"] {
+                for label in ["linux.example", "CPU", "46%"] {
                     let (bounds, clip) = output
                         .shapes
                         .iter()
@@ -478,6 +681,129 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn missing_summary_values_are_dashes_but_measured_zero_is_preserved() {
+        assert!(metrics(None).iter().all(|metric| metric.value == UNKNOWN));
+        let partial = Sample {
+            cpu_percent: Some(0.0),
+            memory: None,
+            network: Some((0.0, 1024.0)),
+            uptime: None,
+            load: None,
+            mounts: Vec::new(),
+            users: Some(Vec::new()),
+        };
+        assert_eq!(
+            metrics(Some(&partial)).map(|metric| metric.value),
+            [
+                "0%",
+                UNKNOWN,
+                UNKNOWN,
+                "↓0 B/s ↑1.0 KiB/s",
+                UNKNOWN,
+                UNKNOWN,
+                "0"
+            ]
+        );
+    }
+
+    #[test]
+    fn retracted_bar_has_tooltips_and_pages_to_every_metric_at_minimum_width() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let mut monitor = Monitor::default();
+        monitor.record(Some(Sample {
+            cpu_percent: Some(12.0),
+            memory: Some(regulus_ssh::monitor::Memory {
+                used: 4 << 30,
+                total: 16 << 30,
+            }),
+            network: Some((38400.0, 12697.0)),
+            uptime: Some(709200),
+            load: Some([0.23, 0.31, 0.28]),
+            mounts: Vec::new(),
+            users: Some(Vec::new()),
+        }));
+        let draw = |monitor: &mut Monitor, time, events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(Pos2::ZERO, vec2(410.0, 220.0))),
+                    time: Some(time),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        monitor.show(ui, "api-01", true, true, 65.0);
+                    });
+                },
+            )
+        };
+        let locate = |output: &egui::FullOutput, label: &str| {
+            output.shapes.iter().find_map(|shape| match &shape.shape {
+                egui::Shape::Text(text) if text.galley.text() == label => {
+                    let bounds = text.visual_bounding_rect();
+                    shape
+                        .clip_rect
+                        .contains_rect(bounds)
+                        .then(|| bounds.center())
+                }
+                _ => None,
+            })
+        };
+        let click = |pos| {
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+        };
+        draw(&mut monitor, 0.0, vec![]);
+        let grouped = draw(&mut monitor, 0.1, vec![]);
+        assert!(locate(&grouped, "CPU").is_some());
+        let retract = locate(&grouped, icons::ARROWS_IN_LINE_VERTICAL).unwrap();
+        draw(&mut monitor, 0.2, click(retract));
+        assert!(monitor.retracted && !monitor.expanded);
+        let first = draw(&mut monitor, 0.3, vec![]);
+        let cpu = locate(&first, icons::CPU).unwrap();
+        draw(&mut monitor, 0.4, vec![egui::Event::PointerMoved(cpu)]);
+        draw(&mut monitor, 1.0, vec![]);
+        let tooltip = draw(&mut monitor, 1.3, vec![]);
+        assert!(locate(&tooltip, "CPU · 12%").is_some());
+
+        let expected = metrics(None).map(|metric| metric.icon);
+        let mut passed = Vec::new();
+        let mut time = 1.4;
+        let mut output = first;
+        for page in 0..expected.len() {
+            passed.extend(
+                expected
+                    .into_iter()
+                    .filter(|icon| locate(&output, icon).is_some()),
+            );
+            if passed.len() == expected.len() {
+                break;
+            }
+            let next = locate(&output, icons::CARET_RIGHT).expect("next page button");
+            draw(&mut monitor, time, click(next));
+            assert_eq!(monitor.page, page + 1);
+            time += 0.1;
+            output = draw(&mut monitor, time, vec![]);
+            time += 0.1;
+        }
+        assert_eq!(passed, expected);
+        let prev = locate(&output, icons::CARET_LEFT).unwrap();
+        let page = monitor.page;
+        draw(&mut monitor, time, click(prev));
+        assert_eq!(monitor.page, page - 1);
+        let output = draw(&mut monitor, time + 0.1, vec![]);
+        let host = locate(&output, &format!("{}  api-01", icons::CARET_UP)).unwrap();
+        draw(&mut monitor, time + 0.2, click(host));
+        assert!(monitor.expanded && monitor.retracted);
     }
 
     #[test]
