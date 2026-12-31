@@ -415,15 +415,34 @@ impl RegulusApp {
             Some((_, Entry::Folder(folder))) => folder.entries.as_slice(),
             _ => &self.config.entries,
         };
-        let narrow = ui.available_width() < 460.0;
+        let short = ui.available_height() < 250.0;
+        let compact = ui.available_width() < 460.0 || short;
         let inset = if ui.available_width() > 600.0 { 24 } else { 6 };
+        let breadcrumb = |ui: &mut egui::Ui| {
+            if let Some((parent, Entry::Folder(folder))) = current_folder {
+                let back = egui::Button::new(format!("{}  Voltar", icons::CARET_LEFT));
+                let back = ui.add(if short { back.small() } else { back }).clicked();
+                ui.add(egui::Label::new(egui::RichText::new(&folder.name).weak()).truncate())
+                    .on_hover_text(&folder.name);
+                back.then_some(parent)
+            } else {
+                None
+            }
+        };
         ui.scope(|ui| {
             egui::Frame::new()
-                .inner_margin(egui::Margin::symmetric(inset, if narrow { 2 } else { 12 }))
+                .inner_margin(egui::Margin::symmetric(inset, if compact { 2 } else { 12 }))
                 .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing = egui::vec2(8.0, if narrow { 4.0 } else { 8.0 });
-                    ui.spacing_mut().interact_size.y = if narrow { 30.0 } else { 36.0 };
-                    if !narrow {
+                    let vertical_gap = if short {
+                        2.0
+                    } else if compact {
+                        4.0
+                    } else {
+                        8.0
+                    };
+                    ui.spacing_mut().item_spacing = egui::vec2(8.0, vertical_gap);
+                    ui.spacing_mut().interact_size.y = if compact { 30.0 } else { 36.0 };
+                    if !compact {
                         ui.horizontal(|ui| {
                             ui.label(design::title("Hosts", 28.0));
                             ui.with_layout(
@@ -478,7 +497,7 @@ impl RegulusApp {
                                         left: 30,
                                         ..egui::Margin::symmetric(8, 4)
                                     })
-                                    .desired_width(if narrow { 120.0 } else { 180.0 })
+                                    .desired_width(if compact { 120.0 } else { 180.0 })
                                     .min_size(egui::vec2(0.0, height))
                                     .vertical_align(egui::Align::Center)
                                     .hint_text("Buscar hosts"),
@@ -506,7 +525,7 @@ impl RegulusApp {
                             });
                         let enabled = self.config_path.is_some();
                         let mut actions = |ui: &mut egui::Ui| {
-                            if narrow
+                            if compact
                                 && ui
                                     .add_enabled(
                                         enabled,
@@ -523,11 +542,11 @@ impl RegulusApp {
                             ));
                             if ui.add_enabled(enabled, folder).clicked() {
                                 action = Some(TreeAction::AddFolder(self.folder));
-                                if narrow {
+                                if compact {
                                     ui.close();
                                 }
                             }
-                            let label = if narrow {
+                            let label = if compact {
                                 "Importar do MobaXterm…"
                             } else {
                                 "Importar…"
@@ -539,11 +558,11 @@ impl RegulusApp {
                             {
                                 self.dialog_error = None;
                                 self.dialog = Some(Dialog::Import(ImportStep::File(String::new())));
-                                if narrow {
+                                if compact {
                                     ui.close();
                                 }
                             }
-                            if narrow {
+                            if compact {
                                 ui.separator();
                                 for (list, label) in [(false, "Grade"), (true, "Lista")] {
                                     if ui
@@ -556,7 +575,7 @@ impl RegulusApp {
                                 }
                             }
                         };
-                        if narrow {
+                        if compact {
                             let more = ui.button(icons::DOTS_THREE_VERTICAL);
                             more.widget_info(|| {
                                 egui::WidgetInfo::labeled(
@@ -572,18 +591,13 @@ impl RegulusApp {
                             actions(ui);
                         }
                     });
-                    if let Some((parent, Entry::Folder(folder))) = current_folder {
-                        ui.horizontal(|ui| {
-                            if ui
-                                .button(format!("{}  Voltar", icons::CARET_LEFT))
-                                .clicked()
-                            {
-                                self.folder = parent;
-                            }
-                            ui.weak(&folder.name);
-                        });
+                    if !short
+                        && current_folder.is_some()
+                        && let Some(parent) = ui.horizontal(breadcrumb).inner
+                    {
+                        self.folder = parent;
                     }
-                    if narrow {
+                    if compact {
                         ui.spacing_mut().interact_size.y = 22.0;
                     }
                     let query = self.search.trim().to_lowercase();
@@ -603,14 +617,14 @@ impl RegulusApp {
                         })
                         .collect();
                     if !groups.is_empty() {
-                        ui.add_space(if narrow { 0.0 } else { 8.0 });
+                        ui.add_space(if compact { 0.0 } else { 8.0 });
                         if let Some(folder) =
-                            Self::host_groups(ui, &groups, self.folder, narrow, &mut action)
+                            Self::host_groups(ui, &groups, self.folder, compact, &mut action)
                         {
                             self.folder = Some(folder);
                         }
                     }
-                    ui.add_space(if narrow { 0.0 } else { 8.0 });
+                    ui.add_space(if compact { 0.0 } else { 8.0 });
                     let mut hosts = Vec::new();
                     sessions::collect(entries, query, self.protocol_filter, &mut hosts);
                     ui.horizontal(|ui| {
@@ -623,6 +637,9 @@ impl RegulusApp {
                             17.0,
                         ));
                         ui.weak(count_label(hosts.len(), "host", "hosts"));
+                        if short && let Some(parent) = breadcrumb(ui) {
+                            self.folder = parent;
+                        }
                     });
                     egui::ScrollArea::vertical()
                         .id_salt("host-list")
@@ -665,7 +682,7 @@ impl RegulusApp {
                                         };
                                         let card = sessions::card(
                                             ui,
-                                            egui::vec2(width, if narrow { 44.0 } else { 66.0 }),
+                                            egui::vec2(width, if compact { 44.0 } else { 66.0 }),
                                             icon,
                                             &session.name,
                                             &address,
@@ -3624,6 +3641,92 @@ mod tests {
                 )));
             }
         }
+    }
+
+    #[test]
+    fn short_hosts_window_keeps_a_full_host_row_visible_inside_a_folder() {
+        let folder_id = Uuid::new_v4();
+        let config = Config {
+            entries: vec![Entry::Folder(Folder {
+                id: folder_id,
+                name: "Pasta QA".into(),
+                entries: vec![
+                    test_host_folder("Subgrupo QA", vec![]),
+                    Entry::Session(jump_session("Primeiro host", vec![])),
+                ],
+                default_credential_id: None,
+            })],
+            ..Default::default()
+        };
+        for (size, list_hosts) in [480.0, 960.0].into_iter().flat_map(|width| {
+            [false, true].map(|list_hosts| (egui::vec2(width, 320.0), list_hosts))
+        }) {
+            let ctx = egui::Context::default();
+            design::install(&ctx);
+            let mut app = RegulusApp {
+                config: config.clone(),
+                folder: Some(folder_id),
+                list_hosts,
+                ..Default::default()
+            };
+            draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+            let output = draw_hosts_test_frame(&ctx, &mut app, size, vec![]);
+            for label in ["Pasta QA", "Subgrupo QA", "Primeiro host", "example.test"] {
+                assert!(
+                    hosts_test_text(&output, label).is_some(),
+                    "{label}, {size:?}, list={list_hosts}: {:?}",
+                    output
+                        .shapes
+                        .iter()
+                        .filter_map(|shape| match &shape.shape {
+                            egui::Shape::Text(text) if text.galley.text() == label => {
+                                Some((
+                                    text.galley.rect.translate(text.pos.to_vec2()),
+                                    shape.clip_rect,
+                                ))
+                            }
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                );
+            }
+        }
+    }
+
+    fn test_host_folder(name: &str, entries: Vec<Entry>) -> Entry {
+        Entry::Folder(Folder {
+            id: Uuid::new_v4(),
+            name: name.into(),
+            entries,
+            default_credential_id: None,
+        })
+    }
+
+    fn draw_hosts_test_frame(
+        ctx: &egui::Context,
+        app: &mut RegulusApp,
+        size: egui::Vec2,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        use eframe::App as _;
+        ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, size)),
+                events,
+                ..Default::default()
+            },
+            |ctx| app.update(ctx, &mut eframe::Frame::_new_kittest()),
+        )
+    }
+
+    fn hosts_test_text(output: &egui::FullOutput, label: &str) -> Option<egui::Rect> {
+        output.shapes.iter().find_map(|shape| match &shape.shape {
+            egui::Shape::Text(text) if text.galley.text() == label => {
+                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                shape.clip_rect.contains_rect(rect).then_some(rect)
+            }
+            _ => None,
+        })
     }
 
     #[test]
