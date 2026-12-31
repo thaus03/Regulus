@@ -1764,7 +1764,8 @@ impl RegulusApp {
                 }
                 if multi {
                     let count = format!("{} terminais recebendo", self.ssh.multi_exec_recipients());
-                    self.ssh.multi_exec_controls(ui, &count);
+                    let notice = self.ssh.multi_exec_limit_notice();
+                    self.ssh.multi_exec_controls(ui, &count, notice.as_deref());
                 } else if has_session
                     && ui
                         .button(focus_label)
