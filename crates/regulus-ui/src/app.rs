@@ -3656,7 +3656,6 @@ mod tests {
                 ],
                 default_credential_id: None,
             })],
-            ..Default::default()
         };
         for (size, list_hosts) in [480.0, 960.0].into_iter().flat_map(|width| {
             [false, true].map(|list_hosts| (egui::vec2(width, 320.0), list_hosts))
@@ -3703,10 +3702,7 @@ mod tests {
         let mut entries = vec![test_host_folder("Pasta QA", sessions("Interno"))];
         entries.extend(sessions("Externo"));
         let mut app = RegulusApp {
-            config: Config {
-                entries,
-                ..Default::default()
-            },
+            config: Config { entries },
             list_hosts: true,
             ..Default::default()
         };
@@ -3747,10 +3743,7 @@ mod tests {
             test_host_folder("Grupo 4", vec![test_host_folder("Subgrupo", vec![])]),
         ];
         let mut app = RegulusApp {
-            config: Config {
-                entries,
-                ..Default::default()
-            },
+            config: Config { entries },
             ..Default::default()
         };
         let ctx = egui::Context::default();
