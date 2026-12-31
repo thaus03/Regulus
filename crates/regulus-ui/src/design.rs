@@ -351,6 +351,90 @@ const TAB_CLOSE_WIDTH: f32 = 24.0;
 const TAB_STATUS_OFFSET: f32 = 6.0;
 const TAB_STATUS_GAP: f32 = 8.0;
 
+pub fn tab_overflow_popup(button: &egui::Response) -> egui::Popup<'_> {
+    egui::Popup::menu(button).close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+}
+
+#[cfg(test)]
+#[test]
+fn overflow_scrollbar_click_scrolls_without_dismissing_the_popup() {
+    let ctx = egui::Context::default();
+    let mut button_pos = egui::Pos2::ZERO;
+    let mut popup_id = egui::Id::NULL;
+    let mut frame = |events| {
+        let mut scroll = None;
+        let mut item_pos = None;
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                events,
+                ..Default::default()
+            },
+            |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    let button = ui.button("Abas");
+                    button_pos = button.rect.center();
+                    let popup = tab_overflow_popup(&button);
+                    popup_id = popup.get_id();
+                    popup.width(180.0).show(|ui| {
+                        ui.spacing_mut().scroll = egui::style::ScrollStyle::solid();
+                        let output = egui::ScrollArea::vertical()
+                            .scroll_bar_visibility(
+                                egui::scroll_area::ScrollBarVisibility::AlwaysVisible,
+                            )
+                            .max_height(120.0)
+                            .show(ui, |ui| {
+                                for index in 0..20 {
+                                    let row = ui.button(format!("Terminal {index}"));
+                                    if ui.clip_rect().contains(row.rect.center()) {
+                                        item_pos = Some(row.rect.center());
+                                    }
+                                    if row.clicked() {
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        let track_id = output.id.with(1_usize);
+                        if let Some(bar) = ctx.read_response(track_id) {
+                            scroll = Some((
+                                egui::pos2(bar.rect.center().x, bar.rect.bottom() - 16.0),
+                                output.state.offset.y,
+                            ));
+                        }
+                    });
+                });
+            },
+        );
+        (button_pos, popup_id, scroll, item_pos)
+    };
+    let click = |pos| {
+        let button = |pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: egui::Modifiers::NONE,
+        };
+        vec![egui::Event::PointerMoved(pos), button(true), button(false)]
+    };
+    let (button, _, _, _) = frame(vec![]);
+    frame(click(button));
+    let (_, popup, scroll, _) = frame(vec![]);
+    let (track, initial_offset) = scroll.expect("overflow is open");
+    assert_eq!(initial_offset, 0.0);
+    let mut events = click(track);
+    let release = events.pop().unwrap();
+    frame(events);
+    frame(vec![release]);
+    assert!(egui::Popup::is_id_open(&ctx, popup));
+    let (_, _, scroll, row) = frame(vec![]);
+    assert!(scroll.expect("overflow stayed open").1 > initial_offset);
+    frame(click(row.expect("a visible row")));
+    assert!(!egui::Popup::is_id_open(&ctx, popup));
+}
+
 pub fn fit_tabs(
     widths: &[f32],
     active: Option<usize>,

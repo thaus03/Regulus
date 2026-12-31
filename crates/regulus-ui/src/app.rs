@@ -1630,7 +1630,7 @@ impl RegulusApp {
                         egui::Button::new(overflow_label(hidden_count)),
                     );
                     let height = (ui.ctx().content_rect().height() * 0.55).min(280.0);
-                    egui::Popup::menu(&button).width(224.0).show(|ui| {
+                    design::tab_overflow_popup(&button).width(224.0).show(|ui| {
                         ui.set_width(224.0);
                         ui.spacing_mut().interact_size.y = 24.0;
                         ui.spacing_mut().item_spacing.y = 4.0;
