@@ -98,6 +98,35 @@ enum Port {
     Unavailable,
 }
 
+enum ProbeState {
+    Success,
+    Failure,
+    Probing,
+    Unavailable,
+}
+
+impl ProbeState {
+    fn show(self, ui: &mut egui::Ui, label: &str) {
+        let dark = ui.visuals().dark_mode;
+        let (icon, color) = match self {
+            Self::Success => (
+                icons::CHECK_CIRCLE,
+                design::hex(if dark { 0x71dbad } else { 0x146743 }),
+            ),
+            Self::Failure => (
+                icons::X_CIRCLE,
+                design::hex(if dark { 0xffa4a9 } else { 0xa8293b }),
+            ),
+            Self::Probing => (icons::HOURGLASS, ui.visuals().weak_text_color()),
+            Self::Unavailable => (icons::MINUS_CIRCLE, ui.visuals().weak_text_color()),
+        };
+        ui.add(
+            egui::Label::new(egui::RichText::new(format!("{icon}  {label}")).color(color))
+                .truncate(),
+        );
+    }
+}
+
 struct Sample {
     elapsed: Duration,
     ping: Ping,
@@ -175,7 +204,7 @@ impl ServerMonitor {
             let close = design::dialog_heading(
                 ui,
                 icons::ACTIVITY,
-                "Aguardando o servidor voltar",
+                "Monitorar servidor",
                 &format!("MONITORAR · {}", self.target.protocol),
             );
             ui.separator();
@@ -206,13 +235,15 @@ impl ServerMonitor {
         }
         ui.separator();
         let latest = self.history.front();
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.colored_label(ui.visuals().hyperlink_color, "Ping (ICMP)");
-            ui.label(match latest.map(|sample| &sample.ping) {
-                Some(Ping::Reply(_)) => "Respondendo",
-                Some(ping) => ping.detail(),
-                None => "Sondando…",
-            });
+            let (state, label) = match latest.map(|sample| &sample.ping) {
+                Some(Ping::Reply(_)) => (ProbeState::Success, "Respondendo"),
+                Some(ping @ Ping::NoReply) => (ProbeState::Failure, ping.detail()),
+                Some(ping @ Ping::Unavailable) => (ProbeState::Unavailable, ping.detail()),
+                None => (ProbeState::Probing, "Sondando…"),
+            };
+            state.show(ui, label);
         });
         ui.weak(format!(
             "Última resposta: {} · {} respostas · {} sem resposta",
@@ -221,17 +252,18 @@ impl ServerMonitor {
             self.no_reply,
         ));
         ui.separator();
-        ui.horizontal_wrapped(|ui| {
+        ui.horizontal(|ui| {
             ui.colored_label(
                 ui.visuals().hyperlink_color,
                 format!("Porta {} · TCP {}", self.target.protocol, self.target.port),
             );
-            ui.label(match latest.map(|sample| &sample.port) {
-                Some(Port::Open) => "Aceitando conexões",
-                Some(Port::NoConnection) => "Sem conexão",
-                Some(Port::Unavailable) => "Endereço indisponível",
-                None => "Sondando…",
-            });
+            let (state, label) = match latest.map(|sample| &sample.port) {
+                Some(Port::Open) => (ProbeState::Success, "Aceitando conexões"),
+                Some(Port::NoConnection) => (ProbeState::Failure, "Sem conexão"),
+                Some(Port::Unavailable) => (ProbeState::Unavailable, "Endereço indisponível"),
+                None => (ProbeState::Probing, "Sondando…"),
+            };
+            state.show(ui, label);
         });
         ui.weak("Checagem direta da porta, sem autenticação.");
         ui.separator();
@@ -508,6 +540,117 @@ mod tests {
         assert_eq!(tcp(&[address], &stop), Port::Open);
         stop.store(true, Ordering::Relaxed);
         assert_eq!(tcp(&[address], &stop), Port::NoConnection);
+    }
+
+    #[test]
+    fn open_monitor_shows_independent_probe_states_without_moving_the_status_rows() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        ctx.set_visuals(egui::Visuals::light());
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let (sender, receiver) = mpsc::channel();
+        let (wake, _waiting) = mpsc::channel();
+        let mut monitor = ServerMonitor {
+            target: Target {
+                name: "API QA".into(),
+                host: address.ip().to_string(),
+                port: address.port(),
+                protocol: "SSH",
+                uses_jump: false,
+            },
+            start: Instant::now(),
+            receiver,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            _wake: wake,
+            history: VecDeque::new(),
+            replies: 0,
+            no_reply: 0,
+            last_latency: None,
+        };
+        let mut draw = |ping, port| {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(480.0, 320.0),
+                )),
+                ..Default::default()
+            };
+            let mut render = |ctx: &egui::Context| assert!(!monitor.show(ctx));
+            let _ = ctx.run(input.clone(), &mut render);
+            let output = ctx.run(input, render);
+            let labels: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) => Some(text),
+                    _ => None,
+                })
+                .collect();
+            let status = |(icon, label, color), index| {
+                let expected = format!("{icon}  {label}");
+                let found = labels
+                    .iter()
+                    .filter(|text| text.galley.text() == expected)
+                    .nth(index)
+                    .unwrap_or_else(|| panic!("Missing status: {label}"));
+                assert_eq!(found.galley.job.sections[0].format.color, color);
+                assert!(!found.galley.elided, "{label}");
+                found.pos
+            };
+            let heading = labels
+                .iter()
+                .find(|text| text.galley.text() == "Ping (ICMP)")
+                .unwrap()
+                .pos;
+            (
+                status(ping, 0) - heading,
+                status(port, usize::from(ping == port)) - heading,
+            )
+        };
+        let green = design::hex(0x146743);
+        let red = design::hex(0xa8293b);
+        let neutral = egui::Visuals::light().weak_text_color();
+        let probing = (icons::HOURGLASS, "Sondando…", neutral);
+        let replying = (icons::CHECK_CIRCLE, "Respondendo", green);
+        let open = (icons::CHECK_CIRCLE, "Aceitando conexões", green);
+        let closed = (icons::X_CIRCLE, "Sem conexão", red);
+        let positions = draw(probing, probing);
+
+        let send = |ping| {
+            sender
+                .send(Sample {
+                    elapsed: Duration::ZERO,
+                    ping,
+                    port: tcp(&[address], &AtomicBool::new(false)),
+                })
+                .unwrap();
+        };
+        send(Ping::Reply("0.1 ms".into()));
+        assert_eq!(draw(replying, open), positions);
+        drop(listener);
+        send(Ping::Reply("0.1 ms".into()));
+        assert_eq!(draw(replying, closed), positions);
+        let _listener = TcpListener::bind(address).unwrap();
+        send(Ping::NoReply);
+        assert_eq!(
+            draw((icons::X_CIRCLE, "Sem resposta ao ping", red), open),
+            positions
+        );
+        sender
+            .send(Sample {
+                elapsed: Duration::ZERO,
+                ping: Ping::Unavailable,
+                port: Port::Unavailable,
+            })
+            .unwrap();
+        assert_eq!(
+            draw(
+                (icons::MINUS_CIRCLE, "Ping indisponível", neutral),
+                (icons::MINUS_CIRCLE, "Endereço indisponível", neutral),
+            ),
+            positions
+        );
     }
 
     #[test]
