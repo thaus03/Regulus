@@ -1275,7 +1275,7 @@ impl SshTabs {
 
     pub fn has_multi_exec_toggle(&self) -> bool {
         !self.tabs.is_empty()
-            && (self.tabs.len() <= MAX_MULTI_EXEC_TABS || self.tabs.iter().any(Tab::ssh_connected))
+            && (self.tabs.len() <= MAX_MULTI_EXEC_TABS || self.tabs.iter().any(Tab::connected))
     }
 
     pub fn multi_exec_toggle(&mut self, ui: &mut egui::Ui) -> bool {
@@ -1291,7 +1291,7 @@ impl SshTabs {
         let members = self
             .tabs
             .iter()
-            .filter(|tab| !limited || tab.ssh_connected())
+            .filter(|tab| !limited || tab.connected())
             .take(MAX_MULTI_EXEC_TABS);
         let Some(first) = members.clone().next() else {
             return false;
@@ -2224,6 +2224,47 @@ mod tests {
         let mut tabs = multi_exec_tabs(15);
         assert!(tabs.start_multi_exec());
         assert!(tabs.multi_exec_limit_notice().is_none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn multi_exec_counts_connected_wsl_and_ssh_together_toward_the_limit() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut tabs = multi_exec_tabs(24);
+        tabs.multi_exec = None;
+        let tab = &mut tabs.tabs[1];
+        tab.session.target = SessionTarget::Wsl(regulus_core::WslSettings {
+            distro: "Test".into(),
+            username: None,
+            directory: None,
+        });
+        tab.wsl = Some(crate::wsl::Connection::for_test(tab.terminal.size));
+        tab.status = Status::Connected { compressed: false };
+        let ids: Vec<_> = tabs.tab_ids().collect();
+        assert!(tabs.has_multi_exec_toggle());
+        assert!(tabs.start_multi_exec());
+        assert_eq!(tabs.multi_exec_recipients(), 1);
+        assert!(tabs.multi_exec.as_ref().unwrap().includes(ids[1]));
+        tabs.stop_multi_exec();
+
+        for index in 2..24 {
+            attach_failed_transport(&ctx, &mut tabs, index, dir.path());
+        }
+        assert!(tabs.start_multi_exec());
+        let mode = tabs.multi_exec.as_ref().unwrap();
+        assert_eq!(tabs.multi_exec_recipients(), 15);
+        assert_eq!(
+            mode.previous_sizes
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            ids[1..16]
+        );
+        assert_eq!(
+            mode.targets(ids[1], &ids[1..]).collect::<Vec<_>>(),
+            ids[1..16]
+        );
     }
 
     #[test]
