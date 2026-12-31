@@ -1545,6 +1545,129 @@ impl RegulusApp {
         }
     }
 
+    fn workspace_tabs(&mut self, ui: &mut egui::Ui, multi: bool, focus_label: &str) -> bool {
+        let dir = self.config_path.as_deref().and_then(Path::parent);
+        let tabs = self
+            .ssh
+            .tab_specs()
+            .map(|tab| (tab, false))
+            .chain(
+                self.rdp
+                    .tab_specs()
+                    .filter(|_| !multi)
+                    .map(|tab| (tab, true)),
+            )
+            .collect::<Vec<_>>();
+        if tabs.is_empty() {
+            return false;
+        }
+        let active = self.ssh.active().or_else(|| self.rdp.active());
+        let active = tabs.iter().position(|(tab, _)| Some(tab.id) == active);
+        let gap = 4.0;
+        let overflow_label = |count| format!("{} {count} abas", icons::CARET_DOWN);
+        let overflow_width = ui
+            .painter()
+            .layout_no_wrap(
+                overflow_label(tabs.len()),
+                egui::TextStyle::Button.resolve(ui.style()),
+                egui::Color32::PLACEHOLDER,
+            )
+            .size()
+            .x
+            + 2.0 * ui.spacing().button_padding.x;
+        let widths = design::fit_tabs(
+            &tabs
+                .iter()
+                .map(|(tab, _)| tab.width(ui))
+                .collect::<Vec<_>>(),
+            active,
+            ui.available_width(),
+            gap,
+            overflow_width,
+        );
+        let hidden: HashSet<_> = tabs
+            .iter()
+            .zip(&widths)
+            .filter_map(|((tab, _), width)| width.is_none().then_some(tab.id))
+            .collect();
+        let hidden_count = hidden.len();
+        let ssh_count = tabs.iter().take_while(|(_, rdp)| !rdp).count();
+        let mut overflow_select = None;
+        let toggle_focus = ui
+            .horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().interact_size.y = design::TAB_HEIGHT;
+                let action = (!multi).then_some(focus_label);
+                let (selected, focus) = self.ssh.tabs(
+                    ui,
+                    &widths[..ssh_count],
+                    &self.config.entries,
+                    self.vault.as_ref(),
+                    dir,
+                    action,
+                );
+                if selected {
+                    self.rdp.hide();
+                }
+                let mut toggle = focus;
+                if !multi {
+                    let (selected, focus) = self.rdp.tabs(
+                        ui,
+                        &widths[ssh_count..],
+                        &self.config.entries,
+                        self.vault.as_ref(),
+                        dir,
+                        action,
+                    );
+                    if selected {
+                        self.ssh.hide();
+                    }
+                    toggle |= focus;
+                }
+                if hidden_count != 0 {
+                    let button = ui.add_sized(
+                        [overflow_width, design::TAB_HEIGHT],
+                        egui::Button::new(overflow_label(hidden_count)),
+                    );
+                    let height = (ui.ctx().content_rect().height() * 0.55).min(280.0);
+                    egui::Popup::menu(&button).width(224.0).show(|ui| {
+                        ui.set_width(224.0);
+                        ui.spacing_mut().interact_size.y = 24.0;
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        egui::ScrollArea::vertical()
+                            .max_height(height)
+                            .show(ui, |ui| {
+                                let tabs = self.ssh.tab_specs().map(|tab| (tab, false)).chain(
+                                    self.rdp
+                                        .tab_specs()
+                                        .filter(|_| !multi)
+                                        .map(|tab| (tab, true)),
+                                );
+                                for (tab, rdp) in tabs {
+                                    if hidden.contains(&tab.id) && tab.overflow_item(ui).clicked() {
+                                        overflow_select = Some((tab.id, rdp));
+                                        ui.close();
+                                    }
+                                }
+                            });
+                    });
+                }
+                toggle
+            })
+            .inner;
+        if let Some((id, rdp)) = overflow_select {
+            if rdp {
+                self.ssh.hide();
+                self.rdp.select(id);
+            } else {
+                self.rdp.hide();
+                self.ssh.select(id);
+            }
+            ui.ctx().request_repaint();
+        }
+        toggle_focus
+    }
+
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
         let multi = self.ssh.in_multi_exec();
         let compact = self.focus_mode || multi;
@@ -1553,124 +1676,59 @@ impl RegulusApp {
         } else {
             ENTER_FOCUS
         };
-        let has_session = self.ssh.active().is_some() || self.rdp.active().is_some();
+        let mut toggle_focus = self.workspace_tabs(ui, multi, focus_label);
         let dir = self.config_path.as_deref().and_then(Path::parent);
-        let mut toggle_focus = false;
+        let has_session = self.ssh.active().is_some() || self.rdp.active().is_some();
         let new_host = ui
             .horizontal(|ui| {
-                ui.spacing_mut().interact_size.y = design::TAB_HEIGHT;
-                ui.spacing_mut().button_padding = egui::vec2(8.0, 4.0);
-                let sftp = !compact && self.ssh.has_sftp_toggle();
-                let multi_sftp = !compact && self.ssh.has_multi_transfer_toggle();
-                let multi_exec = !compact && self.ssh.has_multi_exec_toggle();
-                let count = multi
-                    .then(|| format!("{} terminais recebendo", self.ssh.multi_exec_recipients()));
-                let action_width = |text: &str| {
-                    ui.painter()
-                        .layout_no_wrap(
-                            text.to_owned(),
-                            egui::TextStyle::Button.resolve(ui.style()),
-                            egui::Color32::PLACEHOLDER,
+                ui.spacing_mut().interact_size.y = 24.0;
+                ui.spacing_mut().button_padding = egui::vec2(4.0, 4.0);
+                ui.spacing_mut().item_spacing.x = 4.0;
+                ui.visuals_mut().button_frame = false;
+                if !compact {
+                    let home = ui
+                        .add(egui::Button::new(icons::HOUSE_SIMPLE).selected(!has_session))
+                        .on_hover_text("Início");
+                    home.widget_info(|| {
+                        egui::WidgetInfo::selected(
+                            egui::WidgetType::Button,
+                            ui.is_enabled(),
+                            !has_session,
+                            "Início",
                         )
-                        .size()
-                        .x
-                        + 2.0 * ui.spacing().button_padding.x
-                        + ui.spacing().item_spacing.x
-                };
-                let width = (ui.available_width()
-                    - if sftp { 92.0 } else { 0.0 }
-                    - if multi_sftp {
-                        action_width("Multi-SFTP")
-                    } else {
-                        0.0
+                    });
+                    if home.clicked() {
+                        self.ssh.hide();
+                        self.rdp.hide();
                     }
-                    - if multi_exec { 92.0 } else { 0.0 }
-                    - if has_session && !multi {
-                        action_width(focus_label)
-                    } else {
-                        0.0
-                    }
-                    - count.as_deref().map_or(0.0, |label| {
-                        action_width(label) + action_width("Sair do MultiExec")
-                    }))
-                .max(0.0);
-                let new_host = egui::ScrollArea::horizontal()
-                    .id_salt("workspace-tabs")
-                    .max_width(width)
-                    .auto_shrink([false, true])
-                    .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            if !compact
-                                && ui
-                                    .add(
-                                        egui::Button::new(format!(
-                                            "{}  Início",
-                                            icons::HOUSE_SIMPLE
-                                        ))
-                                        .selected(
-                                            self.ssh.active().is_none()
-                                                && self.rdp.active().is_none(),
-                                        )
-                                        .min_size(egui::vec2(104.0, design::TAB_HEIGHT)),
-                                    )
-                                    .clicked()
-                            {
-                                self.ssh.hide();
-                                self.rdp.hide();
-                            }
-                            let action = (!multi).then_some(focus_label);
-                            let (selected, focus) = self.ssh.tabs(
-                                ui,
-                                &self.config.entries,
-                                self.vault.as_ref(),
-                                dir,
-                                action,
-                            );
-                            if selected {
-                                self.rdp.hide();
-                            }
-                            let mut toggle = focus;
-                            if !multi {
-                                let (selected, focus) = self.rdp.tabs(
-                                    ui,
-                                    &self.config.entries,
-                                    self.vault.as_ref(),
-                                    dir,
-                                    action,
-                                );
-                                if selected {
-                                    self.ssh.hide();
-                                }
-                                toggle |= focus;
-                            }
-                            toggle_focus |= toggle;
-                            !compact
-                                && ui
-                                    .add_enabled(
-                                        dir.is_some(),
-                                        egui::Button::new(icons::PLUS)
-                                            .min_size(egui::Vec2::splat(design::TAB_HEIGHT)),
-                                    )
-                                    .on_hover_text("Novo host")
-                                    .clicked()
-                        })
-                        .inner
-                    })
-                    .inner;
-                if multi_exec && self.ssh.multi_exec_toggle(ui) {
+                }
+                let new_host = !compact
+                    && ui
+                        .add_enabled(dir.is_some(), egui::Button::new(icons::PLUS))
+                        .on_hover_text("Novo host")
+                        .clicked();
+                if !compact
+                    && (has_session
+                        || self.ssh.has_multi_exec_toggle()
+                        || self.ssh.has_multi_transfer_toggle())
+                {
+                    ui.separator();
+                }
+                if !compact && self.ssh.has_multi_exec_toggle() && self.ssh.multi_exec_toggle(ui) {
                     self.rdp.hide();
                 }
-                if sftp {
+                if !compact && self.ssh.has_sftp_toggle() {
                     self.ssh.sftp_toggle(ui);
                 }
-                if multi_sftp {
+                if !compact && self.ssh.has_multi_transfer_toggle() {
                     self.ssh.multi_transfer_toggle(ui);
                 }
-                if let Some(count) = count {
+                if multi {
+                    let count = format!("{} terminais recebendo", self.ssh.multi_exec_recipients());
                     self.ssh.multi_exec_controls(ui, &count);
                 } else if has_session
                     && ui
-                        .add(egui::Button::new(focus_label))
+                        .button(focus_label)
                         .on_hover_text("Ctrl+Shift+F11")
                         .clicked()
                 {
@@ -2627,17 +2685,11 @@ mod tests {
     }
 
     #[test]
-    fn workspace_tabs_and_controls_use_a_compact_row() {
+    fn workspace_tabs_and_controls_use_separate_compact_rows() {
         let (ctx, mut app, _directory) = zoom_workspace();
         let output = workspace_frame(&ctx, &mut app, vec![]);
-        for label in [
-            "Início",
-            "SSH de teste",
-            "RDP de teste",
-            icons::PLUS,
-            "MultiExec",
-        ] {
-            let center = output
+        let center = |label: &str| {
+            output
                 .shapes
                 .iter()
                 .find_map(|shape| match &shape.shape {
@@ -2646,11 +2698,15 @@ mod tests {
                     }
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("missing {label}"));
-            assert!(
-                (center - 24.0).abs() <= 3.0,
-                "unexpected {label} center: {center}"
-            );
+                .unwrap_or_else(|| panic!("missing {label}"))
+        };
+        for label in ["SSH de teste", "RDP de teste"] {
+            assert!((center(label) - 24.0).abs() <= 3.0, "{label}");
+        }
+        let toolbar = center("MultiExec");
+        assert!(toolbar - center("SSH de teste") >= 28.0);
+        for label in [icons::HOUSE_SIMPLE, icons::PLUS, ENTER_FOCUS] {
+            assert!((center(label) - toolbar).abs() <= 3.0, "{label}");
         }
     }
 

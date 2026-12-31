@@ -230,9 +230,14 @@ impl RdpTabs {
         }
     }
 
+    pub fn tab_specs(&self) -> impl Iterator<Item = design::TabSpec<'_>> {
+        self.tabs.iter().map(|tab| tab.spec())
+    }
+
     pub fn tabs(
         &mut self,
         ui: &mut egui::Ui,
+        widths: &[Option<f32>],
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: Option<&Path>,
@@ -240,22 +245,14 @@ impl RdpTabs {
     ) -> (bool, bool) {
         let mut action = None;
         let mut select = None;
-        for tab in &self.tabs {
+        for (tab, width) in self.tabs.iter().zip(widths) {
+            let Some(width) = *width else { continue };
             ui.push_id(tab.id, |ui| {
-                let status = if tab.connected {
-                    ConnectionStatus::Connected
-                } else if tab.connection.is_some() {
-                    ConnectionStatus::Connecting
-                } else {
-                    ConnectionStatus::Disconnected
-                };
                 let (clicked, item) = design::connection_tab(
                     ui,
-                    design::icons::MONITOR,
-                    tab.alias.as_deref().unwrap_or(&tab.session.name),
+                    tab.spec(),
+                    width,
                     self.active == Some(tab.id),
-                    status,
-                    &tab.status,
                     design::TabMenu {
                         focus: focus_action,
                         terminal_export: false,
@@ -586,6 +583,23 @@ fn password(
 }
 
 impl Tab {
+    fn spec(&self) -> design::TabSpec<'_> {
+        design::TabSpec {
+            id: self.id,
+            icon: design::icons::MONITOR,
+            name: self.alias.as_deref().unwrap_or(&self.session.name),
+            status: if self.connected {
+                ConnectionStatus::Connected
+            } else if self.connection.is_some() {
+                ConnectionStatus::Connecting
+            } else {
+                ConnectionStatus::Disconnected
+            },
+            detail: &self.status,
+            flash: false,
+        }
+    }
+
     fn refresh_session(&mut self, entries: &[Entry]) -> Result<(), String> {
         match sessions::locate(entries, self.session.id, None) {
             Some((_, Entry::Session(session)))
