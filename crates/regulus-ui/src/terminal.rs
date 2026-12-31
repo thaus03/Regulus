@@ -409,7 +409,7 @@ impl Terminal {
                 let arrow = ui.interact(
                     rect,
                     id.with(("scrollback-arrow", lines)),
-                    egui::Sense::click(),
+                    egui::Sense::CLICK,
                 );
                 arrow.widget_info(|| {
                     egui::WidgetInfo::labeled(egui::WidgetType::Button, ui.is_enabled(), label)
@@ -1486,6 +1486,7 @@ mod tests {
                 terminal.scrollbar_thumb(bar),
                 terminal.term.grid().display_offset(),
                 terminal.term.grid().history_size(),
+                terminal.term.grid().screen_lines(),
             )
         };
         let event = |pos, pressed| egui::Event::PointerButton {
@@ -1494,7 +1495,7 @@ mod tests {
             pressed,
             modifiers: Modifiers::NONE,
         };
-        let (id, bar, thumb, offset, history) = draw(vec![]);
+        let (id, bar, thumb, offset, history, screen_lines) = draw(vec![]);
         assert_eq!(offset, 0);
         assert!(
             ctx.read_response(id.with(("scrollback-arrow", 1)))
@@ -1502,8 +1503,8 @@ mod tests {
         );
         assert!(bar.height() > thumb.height());
         let page = Pos2::new(bar.center().x, bar.top() + 1.0);
-        let (_, _, thumb, offset, _) = draw(vec![event(page, true), event(page, false)]);
-        assert_eq!(offset, 1);
+        let (_, _, thumb, offset, _, _) = draw(vec![event(page, true), event(page, false)]);
+        assert_eq!(offset, screen_lines);
         draw(vec![event(thumb.center(), true)]);
         assert_eq!(draw(vec![egui::Event::PointerMoved(page)]).3, history);
         assert_eq!(draw(vec![event(page, false)]).3, history);
@@ -1610,13 +1611,13 @@ mod tests {
         assert_eq!(draw(click(16.0), false).0, [0, 0]);
         draw(vec![], true);
         let (_, history, _, _) = draw(vec![], false);
-        let up = ctx.read_response(up).unwrap().rect.center().y;
+        let up = ctx.read_response(up).unwrap();
         let down = ctx
             .read_response(terminal_id.with(("scrollback-arrow", -1)))
-            .unwrap()
-            .rect
-            .center()
-            .y;
+            .unwrap();
+        assert!(!up.sense.is_focusable());
+        assert!(!down.sense.is_focusable());
+        let (up, down) = (up.rect.center().y, down.rect.center().y);
         for (y, expected) in [(down, 0), (up, 1), (up, 2), (down, 1), (down, 0)] {
             let (offsets, _, _, inputs) = draw(click(y), false);
             assert_eq!(offsets, [expected, 0]);
@@ -1631,6 +1632,22 @@ mod tests {
         let (_, _, _, [input, neighbor]) = draw(vec![egui::Event::Text("x".into())], false);
         assert!(matches!(input.as_slice(), [TerminalInput::Bytes(bytes)] if bytes == b"x"));
         assert!(neighbor.is_empty());
+        let (_, _, _, [input, neighbor]) = draw(
+            vec![egui::Event::Key {
+                key: Key::Tab,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: Modifiers::NONE,
+            }],
+            false,
+        );
+        assert!(matches!(
+            input.as_slice(),
+            [TerminalInput::Key(Key::Tab, Modifiers::NONE)]
+        ));
+        assert!(neighbor.is_empty());
+        assert_eq!(ctx.memory(|memory| memory.focused()), Some(terminal_id));
     }
 
     #[test]
