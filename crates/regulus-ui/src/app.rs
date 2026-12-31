@@ -1565,6 +1565,7 @@ impl RegulusApp {
                 let multi_exec = !compact && self.ssh.has_multi_exec_toggle();
                 let count = multi
                     .then(|| format!("{} terminais recebendo", self.ssh.multi_exec_recipients()));
+                let notice = self.ssh.multi_exec_limit_notice();
                 let action_width = |text: &str| {
                     ui.painter()
                         .layout_no_wrap(
@@ -1591,8 +1592,9 @@ impl RegulusApp {
                         0.0
                     }
                     - count.as_deref().map_or(0.0, |label| {
-                        action_width(label) + action_width("Sair do MultiExec")
-                    }))
+                        action_width(label) + design::TAB_HEIGHT + ui.spacing().item_spacing.x
+                    })
+                    - notice.as_deref().map_or(0.0, action_width))
                 .max(0.0);
                 let new_host = egui::ScrollArea::horizontal()
                     .id_salt("workspace-tabs")
@@ -1667,7 +1669,7 @@ impl RegulusApp {
                     self.ssh.multi_transfer_toggle(ui);
                 }
                 if let Some(count) = count {
-                    self.ssh.multi_exec_controls(ui, &count);
+                    self.ssh.multi_exec_controls(ui, &count, notice.as_deref());
                 } else if has_session
                     && ui
                         .add(egui::Button::new(focus_label))

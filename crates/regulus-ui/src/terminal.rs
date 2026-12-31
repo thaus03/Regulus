@@ -82,7 +82,9 @@ enum ZoomInput {
         allowed: bool,
         sftp_path_focused: bool,
     },
-    FocusedTerminal,
+    FocusedTerminal {
+        multi_exec: bool,
+    },
 }
 
 impl Default for Terminal {
@@ -327,6 +329,7 @@ impl Terminal {
         })
     }
 
+    #[cfg(test)]
     pub fn show_input(
         &mut self,
         ui: &mut egui::Ui,
@@ -334,7 +337,29 @@ impl Terminal {
         enabled: bool,
         preferences: Preferences,
     ) -> Vec<TerminalInput> {
-        self.show_with_zoom(ui, focus, enabled, preferences, ZoomInput::FocusedTerminal)
+        self.show_with_zoom(
+            ui,
+            focus,
+            enabled,
+            preferences,
+            ZoomInput::FocusedTerminal { multi_exec: false },
+        )
+    }
+
+    pub fn show_multi_exec(
+        &mut self,
+        ui: &mut egui::Ui,
+        focus: bool,
+        enabled: bool,
+        preferences: Preferences,
+    ) -> Vec<TerminalInput> {
+        self.show_with_zoom(
+            ui,
+            focus,
+            enabled,
+            preferences,
+            ZoomInput::FocusedTerminal { multi_exec: true },
+        )
     }
 
     fn show_with_zoom(
@@ -346,6 +371,12 @@ impl Terminal {
         zoom: ZoomInput,
     ) -> Vec<TerminalInput> {
         let (id, outer) = ui.allocate_space(ui.available_size());
+        let multi_exec = matches!(zoom, ZoomInput::FocusedTerminal { multi_exec: true });
+        let id = if multi_exec {
+            ui.make_persistent_id("multi-exec-terminal")
+        } else {
+            id
+        };
         let track = Rect::from_min_max(
             outer.right_top() + Vec2::new(-SCROLLBAR_WIDTH - 2.0, 4.0),
             outer.right_bottom() + Vec2::new(-2.0, -4.0),
@@ -387,7 +418,7 @@ impl Terminal {
                     .is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
                 (allowed, allowed && (sftp_path_focused || !editing_text))
             }
-            ZoomInput::FocusedTerminal => (enabled, enabled && response.has_focus()),
+            ZoomInput::FocusedTerminal { .. } => (enabled, enabled && response.has_focus()),
         };
         if zoom_allowed && (keyboard_zoom || response.hovered()) {
             ui.input_mut(|input| {
@@ -426,12 +457,38 @@ impl Terminal {
                 })
             });
         }
-        let font = self.font(preferences);
-        let cell =
-            ui.fonts_mut(|fonts| Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font)));
-        let mut rect = outer.shrink(PADDING);
+        let mut font = self.font(preferences);
+        let padding = if multi_exec {
+            Vec2::new(4.0, if outer.height() < 24.0 { 0.0 } else { 1.0 })
+        } else {
+            Vec2::splat(PADDING)
+        };
+        let mut rect = outer.shrink2(padding);
         rect.max.x = rect.max.x.min(track.min.x - 4.0);
         let extent = rect.size().max(Vec2::ZERO);
+        if multi_exec && extent.y < 76.0 {
+            let compact_default = if extent.y < 24.0 { 8.0 } else { 10.0 };
+            font.size = (default_size.min(compact_default) + (font.size - default_size)).max(8.0);
+        }
+        let cell = ui.fonts_mut(|fonts| {
+            if multi_exec && self.zoom_size.is_some() && fonts.row_height(&font) > extent.y {
+                let mut fits = 8.0;
+                let mut overflows = 32.0;
+                loop {
+                    font.size = f32::midpoint(fits, overflows);
+                    if font.size == fits || font.size == overflows {
+                        font.size = fits;
+                        break;
+                    }
+                    if fonts.row_height(&font) <= extent.y {
+                        fits = font.size;
+                    } else {
+                        overflows = font.size;
+                    }
+                }
+            }
+            Vec2::new(fonts.glyph_width(&font, 'M'), fonts.row_height(&font))
+        });
         let cols = (extent.x / cell.x).floor().clamp(2.0, 1000.0) as u16;
         let rows = (extent.y / cell.y).floor().clamp(1.0, 500.0) as u16;
         let scale = ui.ctx().pixels_per_point();
@@ -1483,6 +1540,74 @@ mod tests {
 
     #[test]
     fn multi_exec_zoom_resizes_only_the_focused_terminal() {
+        check_multi_exec_zoom(230.0);
+    }
+
+    #[test]
+    fn compact_multi_exec_zoom_takes_effect_without_leaving_the_grid() {
+        check_multi_exec_zoom(40.0);
+        check_multi_exec_zoom(12.0);
+    }
+
+    #[test]
+    fn compact_multi_exec_wheel_zoom_does_not_shrink_at_the_height_limit() {
+        let ctx = egui::Context::default();
+        crate::design::install(&ctx);
+        let preferences = Preferences {
+            terminal_custom_font: false,
+            ..Preferences::default()
+        };
+        let mut terminal = Terminal::default();
+        terminal.advance(b"Q", preferences.terminal_colors);
+        let mut draw = |events| {
+            let frame = ctx.run(
+                egui::RawInput {
+                    events,
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(350.0, 12.0),
+                            egui::Layout::top_down(egui::Align::Min),
+                            |ui| {
+                                terminal.show_multi_exec(ui, false, true, preferences);
+                            },
+                        );
+                    });
+                },
+            );
+            frame
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == "Q" => {
+                        Some(text.galley.job.sections[0].format.font_id.size)
+                    }
+                    _ => None,
+                })
+                .unwrap()
+        };
+        let initial = draw(vec![egui::Event::PointerMoved(egui::pos2(30.0, 12.0))]);
+        let mut previous = initial;
+        for _ in 0..64 {
+            let size = draw(vec![egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: egui::vec2(0.0, 3.0),
+                modifiers: Modifiers::CTRL | Modifiers::COMMAND,
+            }]);
+            assert!(
+                size >= previous,
+                "zoom-in shrank the font: {previous} to {size}"
+            );
+            previous = size;
+        }
+        assert!(previous > initial);
+        assert!(previous < initial + 8.0);
+        assert_eq!(terminal.zoom_size, Some(22.0));
+    }
+
+    fn check_multi_exec_zoom(tile_height: f32) {
         let ctx = egui::Context::default();
         crate::design::install(&ctx);
         let mut terminals = [Terminal::default(), Terminal::default()];
@@ -1500,19 +1625,21 @@ mod tests {
                     egui::CentralPanel::default().show(ctx, |ui| {
                         ui.horizontal(|ui| {
                             for (index, terminal) in terminals.iter_mut().enumerate() {
-                                ui.allocate_ui_with_layout(
-                                    egui::vec2(350.0, 230.0),
-                                    egui::Layout::top_down(egui::Align::Min),
-                                    |ui| {
-                                        let input = terminal.show_input(
-                                            ui,
-                                            focus == Some(index),
-                                            true,
-                                            preferences,
-                                        );
-                                        assert!(input.is_empty());
-                                    },
-                                );
+                                ui.push_id(index, |ui| {
+                                    ui.allocate_ui_with_layout(
+                                        egui::vec2(350.0, tile_height),
+                                        egui::Layout::top_down(egui::Align::Min),
+                                        |ui| {
+                                            let input = terminal.show_multi_exec(
+                                                ui,
+                                                focus == Some(index),
+                                                true,
+                                                preferences,
+                                            );
+                                            assert!(input.is_empty());
+                                        },
+                                    );
+                                });
                             }
                         });
                     });

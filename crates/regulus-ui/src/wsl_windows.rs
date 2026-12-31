@@ -103,6 +103,16 @@ fn pty_size(size: Size) -> PtySize {
 }
 
 impl Connection {
+    #[cfg(test)]
+    pub fn for_test(size: Size) -> Self {
+        Self {
+            events: mpsc::channel().1,
+            input: mpsc::sync_channel(1).0,
+            pending_size: Arc::new(Mutex::new(pty_size(size))),
+            _stop: mpsc::channel().0,
+        }
+    }
+
     pub fn open(ctx: &egui::Context, settings: WslSettings, size: Size) -> Result<Self, String> {
         let (outgoing, events) = mpsc::sync_channel(64);
         let (input, incoming) = mpsc::sync_channel(32);
