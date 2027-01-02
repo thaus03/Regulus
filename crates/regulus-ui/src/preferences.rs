@@ -1,6 +1,7 @@
 use std::{fs, io, path::Path};
 
 use eframe::egui::ThemePreference;
+use regulus_ssh::SshOptions;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
@@ -32,6 +33,8 @@ pub struct Preferences {
     pub vault_timeout_minutes: u8,
     pub allow_delete_used_credentials: bool,
     pub sidebar_collapsed: bool,
+    pub ssh_compression: bool,
+    pub ssh_remote_monitor: bool,
 }
 
 impl Default for Preferences {
@@ -47,13 +50,27 @@ impl Default for Preferences {
             vault_timeout_minutes: 0,
             allow_delete_used_credentials: false,
             sidebar_collapsed: false,
+            ssh_compression: false,
+            ssh_remote_monitor: false,
         }
     }
 }
 
 impl Preferences {
+    pub fn ssh_options(self) -> SshOptions {
+        SshOptions {
+            compression: self.ssh_compression,
+            remote_monitor: self.ssh_remote_monitor,
+        }
+    }
+
     pub fn show(&mut self, ui: &mut eframe::egui::Ui, theme: &mut ThemePreference) {
         use eframe::egui::{ComboBox, DragValue};
+        ui.separator();
+        ui.strong("SSH");
+        ui.checkbox(&mut self.ssh_compression, "Compressão SSH");
+        ui.checkbox(&mut self.ssh_remote_monitor, "Monitorar servidor Linux");
+        ui.weak("Para novas conexões e reconexões SSH.");
         ui.separator();
         ui.strong("Aparência");
         ui.horizontal(|ui| {
@@ -263,6 +280,7 @@ mod tests {
         assert!(!baseline.sidebar_collapsed);
         assert_eq!(baseline.sftp_panel_width, None);
         assert_eq!(baseline.right_click, RightClick::Paste);
+        assert_eq!(baseline.ssh_options(), SshOptions::default());
         let customized = Preferences {
             terminal_size: 19,
             terminal_colors: TerminalColors::Light,
@@ -274,14 +292,22 @@ mod tests {
             vault_timeout_minutes: 15,
             allow_delete_used_credentials: true,
             sidebar_collapsed: true,
+            ssh_compression: true,
+            ssh_remote_monitor: false,
         };
         customized.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), customized);
-        assert!(
-            !toml::from_str::<Preferences>("terminal_size = 19")
-                .unwrap()
-                .sidebar_collapsed
-        );
+        let legacy = toml::from_str::<Preferences>("terminal_size = 19").unwrap();
+        assert!(!legacy.sidebar_collapsed);
+        assert_eq!(legacy.terminal_size, 19);
+        assert_eq!(legacy.ssh_options(), SshOptions::default());
+        let customized = Preferences {
+            ssh_compression: false,
+            ssh_remote_monitor: true,
+            ..customized
+        };
+        customized.save(&path).unwrap();
+        assert_eq!(Preferences::load(&path).unwrap(), customized);
     }
 
     #[cfg(target_os = "linux")]

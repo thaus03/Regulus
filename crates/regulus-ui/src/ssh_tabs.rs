@@ -11,7 +11,8 @@ use regulus_core::{
     resolve_jump_hosts,
 };
 use regulus_ssh::{
-    Connection, Endpoint, Event, KnownHosts, REMOTE_FORWARD_BIND_ADDRESS, SshClient, Trust,
+    Connection, Endpoint, Event, KnownHosts, REMOTE_FORWARD_BIND_ADDRESS, SshClient, SshOptions,
+    Trust,
 };
 use regulus_vault::Vault;
 use tokio::sync::{mpsc::error::TryRecvError, oneshot};
@@ -37,6 +38,7 @@ pub struct SshTabs {
     active: Option<Uuid>,
     focus: bool,
     client: Option<SshClient>,
+    options: SshOptions,
     rename: Option<(Uuid, String)>,
     export: Option<(Uuid, TerminalExport)>,
     multi_exec: Option<MultiExec>,
@@ -93,7 +95,7 @@ struct Tab {
     wsl: Option<crate::wsl::Connection>,
     terminal: Terminal,
     files: FilePanel,
-    monitor: Monitor,
+    monitor: Option<Monitor>,
     status: Status,
     prompt: Option<Prompt>,
     input_busy: Option<Instant>,
@@ -310,7 +312,11 @@ impl Tab {
                     self.status = Status::Connected { compressed };
                     ctx.request_repaint();
                 }
-                Ok(Event::Monitor(sample)) => self.monitor.record(sample),
+                Ok(Event::Monitor(sample)) => {
+                    if let Some(monitor) = &mut self.monitor {
+                        monitor.record(sample);
+                    }
+                }
                 Ok(Event::Tunnel {
                     index,
                     error,
@@ -366,7 +372,9 @@ impl Tab {
                     });
                     self.connection = None;
                     self.files.disconnected();
-                    self.monitor.record(None);
+                    if let Some(monitor) = &mut self.monitor {
+                        monitor.record(None);
+                    }
                     self.prompt = None;
                     return;
                 }
@@ -375,7 +383,9 @@ impl Tab {
                     self.status = Status::Closed("A conexão foi encerrada.".into());
                     self.connection = None;
                     self.files.disconnected();
-                    self.monitor.record(None);
+                    if let Some(monitor) = &mut self.monitor {
+                        monitor.record(None);
+                    }
                     self.prompt = None;
                     return;
                 }
@@ -437,7 +447,7 @@ impl Tab {
         entries: &[Entry],
         vault: Option<&Vault>,
         dir: &Path,
-        multi_exec_active: bool,
+        options: StartOptions,
     ) -> Result<(), StartError> {
         let mut file_route = Vec::new();
         let jumps = resolve_jump_hosts(entries, &self.session)
@@ -472,7 +482,7 @@ impl Tab {
             self.files.changed_server();
         }
         self.file_route = Some(file_route);
-        if multi_exec_active {
+        if options.multi_exec_active {
             destination.settings.startup_command = None;
         }
         let tunnel_count = destination.settings.tunnels.len();
@@ -488,14 +498,18 @@ impl Tab {
             self.terminal.reset_for_connection();
         }
         self.files.disconnected();
-        self.monitor = Monitor::connecting();
+        self.monitor = options.ssh.remote_monitor.then(Monitor::connecting);
         self.prompt = None;
-        self.connection =
-            Some(
-                client.connect_via(destination, jumps, known_hosts, size, move || {
-                    ctx.request_repaint();
-                }),
-            );
+        self.connection = Some(client.connect_via(
+            destination,
+            jumps,
+            options.ssh,
+            known_hosts,
+            size,
+            move || {
+                ctx.request_repaint();
+            },
+        ));
         self.status = Status::Connecting;
         self.tunnel_status = vec![None; tunnel_count];
         self.input_busy = None;
@@ -538,12 +552,10 @@ impl Tab {
         self.show_input_warning(ui);
         if !compact && matches!(self.session.target, SessionTarget::Ssh(_)) {
             let preferred_terminal_height = self.terminal.height_for_rows(ui, *preferences, 4);
-            let monitor_height = match &self.session.target {
-                SessionTarget::Ssh(settings) if settings.remote_monitor => {
-                    self.monitor.summary_height(ui)
-                }
-                _ => 0.0,
-            };
+            let monitor_height = self
+                .monitor
+                .as_ref()
+                .map_or(0.0, |monitor| monitor.summary_height(ui));
             let min_terminal_height = if monitor_height > 0.0
                 && preferred_terminal_height + monitor_height > ui.available_height()
             {
@@ -557,9 +569,9 @@ impl Tab {
             };
             self.show_tunnels(ui, min_terminal_height + monitor_height);
             if let SessionTarget::Ssh(settings) = &self.session.target
-                && settings.remote_monitor
+                && let Some(monitor) = &mut self.monitor
             {
-                self.monitor.show(
+                monitor.show(
                     ui,
                     &settings.connection.host,
                     online,
@@ -922,7 +934,17 @@ fn endpoint(
     })
 }
 
+#[derive(Default)]
+struct StartOptions {
+    ssh: SshOptions,
+    multi_exec_active: bool,
+}
+
 impl SshTabs {
+    pub fn set_options(&mut self, options: SshOptions) {
+        self.options = options;
+    }
+
     fn start_tab(
         &mut self,
         ctx: &egui::Context,
@@ -955,9 +977,13 @@ impl SshTabs {
                 entries,
                 vault,
                 dir,
-                self.multi_exec
-                    .as_ref()
-                    .is_some_and(|mode| mode.includes(id)),
+                StartOptions {
+                    ssh: self.options,
+                    multi_exec_active: self
+                        .multi_exec
+                        .as_ref()
+                        .is_some_and(|mode| mode.includes(id)),
+                },
             )
         })();
         self.focus = true;
@@ -1049,7 +1075,7 @@ impl SshTabs {
             wsl: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
-            monitor: Monitor::default(),
+            monitor: None,
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
@@ -1812,9 +1838,7 @@ mod tests {
                             },
                             auth: SshAuth::Agent,
                             keepalive_seconds: 30,
-                            compression: false,
                             startup_command: None,
-                            remote_monitor: false,
                             jump_hosts: Vec::new(),
                             tunnels: Vec::new(),
                         }),
@@ -1825,7 +1849,7 @@ mod tests {
                     wsl: None,
                     terminal: Terminal::default(),
                     files: FilePanel::default(),
-                    monitor: Monitor::default(),
+                    monitor: None,
                     status: Status::Connecting,
                     prompt: None,
                     input_busy: None,
@@ -1931,16 +1955,51 @@ mod tests {
     }
 
     #[test]
+    fn ssh_connections_and_reconnections_use_the_current_global_options() {
+        let ctx = egui::Context::default();
+        let dir = tempfile::tempdir().unwrap();
+        let mut session = multi_exec_tabs(1).tabs.pop().unwrap().session;
+        let SessionTarget::Ssh(ssh) = &mut session.target else {
+            unreachable!()
+        };
+        ssh.connection.host = "127.0.0.1".into();
+        ssh.connection.port = 0;
+        ssh.connection.username = Some("tester".into());
+        let entries = [Entry::Session(session.clone())];
+        let mut tabs = SshTabs::default();
+        tabs.open(&ctx, session.clone(), &entries, None, dir.path());
+        let initial = tabs.active.unwrap();
+        assert!(tabs.tabs[0].connection.is_some());
+        assert!(tabs.tabs[0].monitor.is_none());
+
+        tabs.set_options(SshOptions {
+            compression: true,
+            remote_monitor: true,
+        });
+        assert!(tabs.tabs[0].monitor.is_none());
+        tabs.reconnect(&ctx, initial, &entries, None, dir.path());
+        assert!(tabs.tabs[0].connection.is_some());
+        assert!(tabs.tabs[0].monitor.is_some());
+        tabs.open(&ctx, session, &entries, None, dir.path());
+        assert!(tabs.tabs[1].connection.is_some());
+        assert!(tabs.tabs[1].monitor.is_some());
+
+        tabs.set_options(SshOptions::default());
+        assert!(tabs.tabs[0].monitor.is_some());
+        tabs.reconnect(&ctx, initial, &entries, None, dir.path());
+        assert!(tabs.tabs[0].connection.is_some());
+        assert!(tabs.tabs[0].monitor.is_none());
+        assert!(tabs.tabs[1].monitor.is_some());
+    }
+
+    #[test]
     fn minimum_ssh_workspace_keeps_the_monitor_bar_and_terminal_visible() {
         let ctx = egui::Context::default();
         design::install(&ctx);
         let mut tabs = multi_exec_tabs(1);
         let tab = &mut tabs.tabs[0];
         tab.status = Status::Connected { compressed: false };
-        let SessionTarget::Ssh(settings) = &mut tab.session.target else {
-            unreachable!()
-        };
-        settings.remote_monitor = true;
+        tab.monitor = Some(Monitor::default());
         let mut preferences = Preferences::default();
         for (height, terminal_size) in [(136.0, 14), (160.0, 22)] {
             preferences.terminal_size = terminal_size;
@@ -1983,7 +2042,7 @@ mod tests {
         let SessionTarget::Ssh(settings) = &mut tab.session.target else {
             unreachable!()
         };
-        settings.remote_monitor = true;
+        tab.monitor = Some(Monitor::default());
         settings.tunnels = (4000..4010)
             .map(|listen_port| regulus_core::SshTunnel {
                 listen_port,
@@ -2049,7 +2108,7 @@ mod tests {
         let SessionTarget::Ssh(settings) = &mut tab.session.target else {
             unreachable!()
         };
-        settings.remote_monitor = true;
+        tab.monitor = Some(Monitor::default());
         settings.tunnels = (4000..4010)
             .map(|listen_port| regulus_core::SshTunnel {
                 listen_port,
@@ -2120,7 +2179,7 @@ mod tests {
         let SessionTarget::Ssh(settings) = &mut tab.session.target else {
             unreachable!()
         };
-        settings.remote_monitor = true;
+        tab.monitor = Some(Monitor::default());
         settings.tunnels = (4000..4020)
             .map(|listen_port| regulus_core::SshTunnel {
                 listen_port,
@@ -2145,7 +2204,7 @@ mod tests {
                         let spacing = ui.spacing().item_spacing.y;
                         compact_height = height - ui.available_height()
                             + tab.terminal.height_for_rows(ui, preferences, 4)
-                            + tab.monitor.summary_height(ui)
+                            + tab.monitor.as_ref().unwrap().summary_height(ui)
                             + ui.spacing().interact_size.y
                             + 1.5 * spacing;
                         tab.show(ui, false, true, &mut preferences, false);
@@ -2587,9 +2646,7 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
-                compression: false,
                 startup_command: None,
-                remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),
@@ -2757,9 +2814,7 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
-                compression: false,
                 startup_command: None,
-                remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),
@@ -2773,7 +2828,7 @@ mod tests {
             wsl: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
-            monitor: Monitor::default(),
+            monitor: None,
             status: Status::Connecting,
             prompt: None,
             input_busy: None,
@@ -2782,7 +2837,7 @@ mod tests {
             file_route: None,
             unread_output: None,
         };
-        tab.start(&ui, &client, &[], None, dir.path(), false)
+        tab.start(&ui, &client, &[], None, dir.path(), StartOptions::default())
             .unwrap();
         tab.status = Status::Connected { compressed: false };
         tab.files = FilePanel::with_pending_overwrite();
@@ -2791,7 +2846,7 @@ mod tests {
             settings.connection.host = "127.0.0.2".into();
         }
         tab.refresh_session(&[Entry::Session(saved)]).unwrap();
-        tab.start(&ui, &client, &[], None, dir.path(), false)
+        tab.start(&ui, &client, &[], None, dir.path(), StartOptions::default())
             .unwrap();
         assert!(!tab.files.has_dialog());
         assert!(tab.files.open);
@@ -2823,11 +2878,25 @@ mod tests {
         vault
             .set_named_credential(id, credential("old-user"))
             .unwrap();
-        tab.start(&ctx, &client, &entries, Some(&vault), dir.path(), false)
-            .unwrap();
+        tab.start(
+            &ctx,
+            &client,
+            &entries,
+            Some(&vault),
+            dir.path(),
+            StartOptions::default(),
+        )
+        .unwrap();
         tab.files = FilePanel::with_pending_overwrite();
-        tab.start(&ctx, &client, &entries, Some(&vault), dir.path(), false)
-            .unwrap();
+        tab.start(
+            &ctx,
+            &client,
+            &entries,
+            Some(&vault),
+            dir.path(),
+            StartOptions::default(),
+        )
+        .unwrap();
         assert!(
             tab.files.has_dialog(),
             "same effective account must keep the queue"
@@ -2835,8 +2904,15 @@ mod tests {
         vault
             .set_named_credential(id, credential("new-user"))
             .unwrap();
-        tab.start(&ctx, &client, &entries, Some(&vault), dir.path(), false)
-            .unwrap();
+        tab.start(
+            &ctx,
+            &client,
+            &entries,
+            Some(&vault),
+            dir.path(),
+            StartOptions::default(),
+        )
+        .unwrap();
         assert!(
             !tab.files.has_dialog(),
             "changed effective account must invalidate the queue"
@@ -2865,9 +2941,7 @@ mod tests {
                         },
                         auth: SshAuth::Password,
                         keepalive_seconds: 30,
-                        compression: false,
                         startup_command: None,
-                        remote_monitor: false,
                         jump_hosts: Vec::new(),
                         tunnels: Vec::new(),
                     }),
@@ -2878,7 +2952,7 @@ mod tests {
                 wsl: None,
                 terminal: Terminal::default(),
                 files: FilePanel::default(),
-                monitor: Monitor::default(),
+                monitor: None,
                 status: Status::Connected { compressed: false },
                 prompt: None,
                 input_busy: None,
@@ -3095,9 +3169,7 @@ mod tests {
                 },
                 auth: SshAuth::Password,
                 keepalive_seconds: 30,
-                compression: false,
                 startup_command: None,
-                remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),
@@ -3111,7 +3183,7 @@ mod tests {
             wsl: None,
             terminal: Terminal::default(),
             files: FilePanel::default(),
-            monitor: Monitor::default(),
+            monitor: None,
             status: Status::Closed("Offline".into()),
             prompt: None,
             input_busy: None,

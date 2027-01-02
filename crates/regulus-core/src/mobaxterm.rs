@@ -270,10 +270,8 @@ fn parse_session(record: &str) -> Result<(Session, bool), IgnoreReason> {
             connection,
             auth: SshAuth::Password,
             keepalive_seconds: default_ssh_keepalive(),
-            compression: false,
             startup_command: None,
             jump_hosts: Vec::new(),
-            remote_monitor: false,
             tunnels: Vec::new(),
         }),
         _ => SessionTarget::Rdp(RdpSettings {
@@ -395,6 +393,12 @@ mod tests {
         .to_toml()
         .unwrap();
         assert!(!toml.contains("IGNORAR_CREDENCIAL_FICTICIA"));
+        assert!(!toml.contains("compression ="));
+        assert!(!toml.contains("remote_monitor ="));
+        assert_eq!(
+            crate::Config::from_toml(&toml).unwrap().to_toml().unwrap(),
+            toml
+        );
     }
 
     #[test]

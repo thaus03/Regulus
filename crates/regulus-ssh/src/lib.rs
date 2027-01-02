@@ -137,6 +137,12 @@ impl Events {
 
 pub struct SshClient(Runtime);
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SshOptions {
+    pub compression: bool,
+    pub remote_monitor: bool,
+}
+
 pub struct Endpoint {
     pub settings: SshSettings,
     pub password: Option<Zeroizing<String>>,
@@ -174,6 +180,7 @@ impl SshClient {
     pub fn connect(
         &self,
         settings: SshSettings,
+        options: SshOptions,
         password: Option<Zeroizing<String>>,
         known_hosts: KnownHosts,
         size: Size,
@@ -187,6 +194,7 @@ impl SshClient {
                 prompt_for_password: false,
             },
             Vec::new(),
+            options,
             known_hosts,
             size,
             wake,
@@ -197,6 +205,7 @@ impl SshClient {
         &self,
         destination: Endpoint,
         jumps: Vec<Endpoint>,
+        options: SshOptions,
         known_hosts: KnownHosts,
         size: Size,
         wake: impl Fn() + Send + Sync + 'static,
@@ -211,8 +220,8 @@ impl SshClient {
         };
         let task = self.0.spawn(async move {
             let result = run(
-                destination,
-                jumps,
+                (destination, jumps),
+                options,
                 known_hosts,
                 &events_out,
                 commands,
@@ -559,6 +568,7 @@ async fn open_endpoint(
         shared_key,
         prompt_for_password,
     }: Endpoint,
+    compress: bool,
     upstream: Option<&client::Handle<Handler>>,
     routes: tunnels::RemoteRoutes,
     paths: &KnownHosts,
@@ -578,7 +588,7 @@ async fn open_endpoint(
             .then(|| Duration::from_secs(u64::from(settings.keepalive_seconds))),
         ..Default::default()
     };
-    config.preferred.compression = compression_preferences(settings.compression);
+    config.preferred.compression = compression_preferences(compress);
     paths.prioritize(&host, &mut config.preferred)?;
     let (awaiting_trust, trust_state) = watch::channel(false);
     let (compressed, compression_state) = watch::channel(false);
@@ -652,15 +662,14 @@ async fn open_endpoint(
 }
 
 async fn run(
-    mut destination: Endpoint,
-    jumps: Vec<Endpoint>,
+    (mut destination, jumps): (Endpoint, Vec<Endpoint>),
+    options: SshOptions,
     paths: KnownHosts,
     events: &Events,
     mut input: mpsc::Receiver<Vec<u8>>,
     mut sizes: watch::Receiver<Size>,
     files: files::Commands,
 ) -> Result<Option<u32>, SshError> {
-    let remote_monitor = destination.settings.remote_monitor;
     let startup_command = destination.settings.startup_command.take();
     let (routes, incoming) = tunnels::remote_routes();
     let tunnel_rules = std::mem::take(&mut destination.settings.tunnels);
@@ -671,6 +680,7 @@ async fn run(
         let host = format!("{}:{}", address.host, address.port);
         let (session, transport, _) = open_endpoint(
             hop,
+            options.compression,
             chain.last(),
             tunnels::remote_routes().0,
             &paths,
@@ -686,8 +696,15 @@ async fn run(
             root = Some(transport);
         }
     }
-    let (session, destination_transport, compressed) =
-        open_endpoint(destination, chain.last(), routes.clone(), &paths, events).await?;
+    let (session, destination_transport, compressed) = open_endpoint(
+        destination,
+        options.compression,
+        chain.last(),
+        routes.clone(),
+        &paths,
+        events,
+    )
+    .await?;
     let _transport = root.or(destination_transport);
 
     let mut channel = session.channel_open_session().await?;
@@ -748,7 +765,7 @@ async fn run(
     let result = tokio::select! {
         result = shell => result,
         () = files::serve(&session, files) => Ok(None),
-        () = monitor::poll(&session, events), if remote_monitor => Ok(None),
+        () = monitor::poll(&session, events), if options.remote_monitor => Ok(None),
         () = tunnels::serve(Arc::clone(&session), tunnel_rules, routes, incoming, events) => Ok(None),
     };
     let _ = session
@@ -890,9 +907,7 @@ mod tests {
             },
             auth: SshAuth::Password,
             keepalive_seconds: 30,
-            compression: false,
             startup_command: None,
-            remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
         };

@@ -13,7 +13,9 @@ use std::{
 
 use regulus_core::{ConnectionSettings, SshAuth, SshSettings, SshTunnel, SshTunnelKind};
 use regulus_ssh::files::{Command as FileCommand, Error as FileError, Protocol, Response};
-use regulus_ssh::{Connection, Endpoint, Event, KnownHosts, Size, SshClient, SshError, Trust};
+use regulus_ssh::{
+    Connection, Endpoint, Event, KnownHosts, Size, SshClient, SshError, SshOptions, Trust,
+};
 use zeroize::Zeroizing;
 
 const PASSPHRASE: &str = "regulus-integration-test-key";
@@ -389,15 +391,17 @@ fn localhost_encrypted_key_shell_resize_and_host_key_verification() {
             key_path: root.join("user"),
         },
         keepalive_seconds: 30,
-        compression: true,
         startup_command: None,
-        remote_monitor: true,
         jump_hosts: Vec::new(),
         tunnels: Vec::new(),
     };
     let connect = || {
         client.connect(
             settings.clone(),
+            SshOptions {
+                compression: true,
+                remote_monitor: true,
+            },
             None,
             paths.clone(),
             Size::default(),
@@ -520,10 +524,8 @@ fn sftp_fixture(
                 key_path: dir.join("user"),
             },
             keepalive_seconds: 30,
-            compression: false,
             startup_command: None,
             jump_hosts: Vec::new(),
-            remote_monitor: false,
             tunnels: Vec::new(),
         },
         password: None,
@@ -569,6 +571,7 @@ fn localhost_runs_startup_command_on_every_connection_and_keeps_shell_open() {
     for _ in 0..2 {
         let mut connection = client.connect(
             destination.settings.clone(),
+            SshOptions::default(),
             None,
             paths.clone(),
             Size::default(),
@@ -613,6 +616,7 @@ fn localhost_sftp_uploads_to_two_destinations_independently() {
     let connect = |endpoint: Endpoint, root: &Path| {
         let mut connection = client.connect(
             endpoint.settings,
+            SshOptions::default(),
             None,
             KnownHosts {
                 openssh: None,
@@ -688,6 +692,7 @@ fn localhost_recursive_sftp_and_resume_after_disconnect() {
         let port = endpoint.settings.connection.port;
         let mut connection = client.connect(
             endpoint.settings.clone(),
+            SshOptions::default(),
             None,
             KnownHosts {
                 openssh: None,
@@ -990,6 +995,7 @@ fn localhost_authenticates_with_shared_key_without_the_original_file() {
     let mut connection = client.connect_via(
         endpoint,
         Vec::new(),
+        SshOptions::default(),
         KnownHosts {
             openssh: None,
             regulus: dir.path().join("known_hosts"),
@@ -1023,8 +1029,7 @@ fn localhost_connects_through_two_jump_hosts() {
         tempfile::tempdir().unwrap(),
         tempfile::tempdir().unwrap(),
     );
-    let (_target, mut destination) = jump_fixture(target.path(), &username, None);
-    destination.settings.remote_monitor = true;
+    let (_target, destination) = jump_fixture(target.path(), &username, None);
     let target_port = destination.settings.connection.port;
     let (_middle, second) = jump_fixture(middle.path(), &username, Some(target_port));
     let middle_port = second.settings.connection.port;
@@ -1038,6 +1043,10 @@ fn localhost_connects_through_two_jump_hosts() {
     let mut connection = client.connect_via(
         destination,
         vec![first, second],
+        SshOptions {
+            remote_monitor: true,
+            ..Default::default()
+        },
         paths.clone(),
         Size::default(),
         || {},
@@ -1104,6 +1113,7 @@ fn localhost_rejects_changed_key_on_intermediate_jump() {
     let mut connection = client.connect_via(
         destination,
         vec![first_hop, second],
+        SshOptions::default(),
         paths,
         Size::default(),
         || {},
@@ -1258,10 +1268,8 @@ fn check_tunnels(via_jump: bool) {
                     key_path: root.join("user"),
                 },
                 keepalive_seconds: 30,
-                compression: true,
                 startup_command: None,
                 jump_hosts: Vec::new(),
-                remote_monitor: via_jump,
                 tunnels: rules
                     .into_iter()
                     .map(|(listen_port, kind)| SshTunnel { listen_port, kind })
@@ -1270,6 +1278,10 @@ fn check_tunnels(via_jump: bool) {
             password: None,
         },
         jumps,
+        SshOptions {
+            compression: true,
+            remote_monitor: via_jump,
+        },
         KnownHosts {
             openssh: None,
             regulus: root.join("known_hosts"),

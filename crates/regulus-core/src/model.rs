@@ -84,12 +84,8 @@ pub struct SshSettings {
     pub auth: SshAuth,
     #[serde(default = "default_ssh_keepalive")]
     pub keepalive_seconds: u16,
-    #[serde(default)]
-    pub compression: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub startup_command: Option<String>,
-    #[serde(default)]
-    pub remote_monitor: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub jump_hosts: Vec<Uuid>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]

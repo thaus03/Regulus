@@ -70,9 +70,7 @@ pub struct SessionEditor {
     domain: String,
     key_path: String,
     keepalive: String,
-    compression: bool,
     startup_command: String,
-    remote_monitor: bool,
     jump_hosts: Vec<Uuid>,
     tunnels: Vec<SshTunnel>,
     protocol: Protocol,
@@ -110,9 +108,7 @@ impl SessionEditor {
             domain: String::new(),
             key_path: String::new(),
             keepalive: regulus_core::default_ssh_keepalive().to_string(),
-            compression: false,
             startup_command: String::new(),
-            remote_monitor: false,
             jump_hosts: Vec::new(),
             tunnels: Vec::new(),
             protocol: Protocol::Ssh,
@@ -152,9 +148,7 @@ impl SessionEditor {
             match &session.target {
                 SessionTarget::Ssh(settings) => {
                     editor.keepalive = settings.keepalive_seconds.to_string();
-                    editor.compression = settings.compression;
                     editor.startup_command = settings.startup_command.clone().unwrap_or_default();
-                    editor.remote_monitor = settings.remote_monitor;
                     editor.jump_hosts.clone_from(&settings.jump_hosts);
                     editor.tunnels.clone_from(&settings.tunnels);
                     match &settings.auth {
@@ -480,16 +474,8 @@ impl SessionEditor {
         if self.protocol == Protocol::Ssh {
             ui.separator();
             ui.strong("Opções da sessão");
-            ui.horizontal_wrapped(|ui| {
-                ui.vertical(|ui| {
-                    text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
-                    ui.weak("Use 0 para desativar o keepalive.");
-                });
-                ui.vertical(|ui| {
-                    ui.checkbox(&mut self.remote_monitor, "Monitorar servidor Linux");
-                    ui.checkbox(&mut self.compression, "Compressão SSH");
-                });
-            });
+            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
+            ui.weak("Use 0 para desativar o keepalive.");
             text_field(ui, "Executar comando", &mut self.startup_command, width);
             ui.weak("Não inclua senhas ou outros segredos: o comando é salvo em texto simples.");
         }
@@ -903,11 +889,9 @@ impl SessionEditor {
                 let (keepalive_seconds, auth) = self.ssh_options().map_err(EditorError::general)?;
                 SessionTarget::Ssh(SshSettings {
                     connection,
-                    remote_monitor: self.remote_monitor,
                     jump_hosts: self.jump_hosts.clone(),
                     tunnels: self.tunnels.clone(),
                     keepalive_seconds,
-                    compression: self.compression,
                     startup_command: optional_field(&self.startup_command),
                     auth,
                 })
@@ -1325,9 +1309,7 @@ mod tests {
                     key_path: "id".into(),
                 },
                 keepalive_seconds: 30,
-                compression: false,
                 startup_command: None,
-                remote_monitor: false,
                 jump_hosts: Vec::new(),
                 tunnels: Vec::new(),
             }),

@@ -64,9 +64,7 @@ mod tests {
                                 key_path: "/home/example/.ssh/id_ed25519".into(),
                             },
                             keepalive_seconds: 45,
-                            compression: true,
                             startup_command: Some("tmux attach || tmux".into()),
-                            remote_monitor: true,
                             jump_hosts: Vec::new(),
                             tunnels: vec![
                                 SshTunnel {
@@ -117,17 +115,9 @@ mod tests {
 
         let encoded = config.to_toml().unwrap();
         assert_eq!(Config::from_toml(&encoded).unwrap(), config);
-        let legacy = Config::from_toml(
-            &encoded
-                .lines()
-                .filter(|line| {
-                    !line.starts_with("startup_command") && !line.starts_with("compression")
-                })
-                .collect::<Vec<_>>()
-                .join("\n")
-                .replace("remote_monitor = true", ""),
-        )
-        .unwrap();
+        let legacy =
+            Config::from_toml(&encoded.replace("startup_command = \"tmux attach || tmux\"\n", ""))
+                .unwrap();
         let Entry::Folder(folder) = &legacy.entries[0] else {
             panic!("expected folder")
         };
@@ -137,8 +127,6 @@ mod tests {
         let SessionTarget::Ssh(settings) = &session.target else {
             panic!("expected SSH")
         };
-        assert!(!settings.remote_monitor);
-        assert!(!settings.compression);
         assert!(settings.startup_command.is_none());
 
         let directory = tempfile::tempdir().unwrap();
@@ -146,6 +134,27 @@ mod tests {
         assert_eq!(Config::load(&path).unwrap(), Config::default());
         config.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), config);
+        for (compression, monitor) in [
+            ("", ""),
+            ("compression = true\n", "remote_monitor = false\n"),
+            ("compression = false\n", "remote_monitor = true\n"),
+            ("", "remote_monitor = true\n"),
+            ("compression = true\n", ""),
+        ] {
+            let input = encoded.replace(
+                "keepalive_seconds = 45\n",
+                &format!("keepalive_seconds = 45\n{compression}{monitor}"),
+            );
+            std::fs::write(&path, &input).unwrap();
+            let loaded = Config::load(&path).unwrap();
+            assert_eq!(loaded, config);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+            loaded.save(&path).unwrap();
+            let saved = std::fs::read_to_string(&path).unwrap();
+            assert!(!saved.contains("compression ="));
+            assert!(!saved.contains("remote_monitor ="));
+            assert_eq!(saved, encoded);
+        }
         Config::default().save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), Config::default());
     }
@@ -168,10 +177,8 @@ mod tests {
                     },
                     auth: SshAuth::Agent,
                     keepalive_seconds: default_ssh_keepalive(),
-                    compression: false,
                     startup_command: None,
                     jump_hosts,
-                    remote_monitor: false,
                     tunnels: Vec::new(),
                 }),
             }

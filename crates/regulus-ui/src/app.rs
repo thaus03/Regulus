@@ -213,6 +213,7 @@ impl RegulusApp {
                 app.error = Some(format!("Não foi possível ler as preferências: {error}"))
             }
         }
+        app.ssh.set_options(app.preferences.ssh_options());
         ctx.set_theme(app.theme);
         #[cfg(target_os = "linux")]
         crate::preferences::detect_system_theme(ctx.clone());
@@ -1626,21 +1627,38 @@ impl RegulusApp {
         let Some((theme, prefs)) = &mut self.settings else {
             return;
         };
-        let modal =
-            design::modal_with_popups(ctx, egui::Id::new("local-preferences")).show(ctx, |ui| {
-                ui.set_width(ctx.content_rect().width().min(620.0) - 32.0);
-                let close =
-                    design::dialog_heading(ui, icons::GEAR, "Configurações", "Preferências locais");
-                egui::ScrollArea::vertical()
-                    .max_height((ctx.content_rect().height() - 130.0).max(100.0))
-                    .show(ui, |ui| prefs.show(ui, theme));
-                ui.separator();
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        let modal = design::modal_with_popups(ctx, egui::Id::new("local-preferences"));
+        let frame_margin = modal.frame.as_ref().unwrap().total_margin().sum();
+        let content_size = ctx.content_rect().size() - frame_margin - egui::Vec2::splat(16.0);
+        let modal = modal.show(ctx, |ui| {
+            let width = content_size.x.clamp(1.0, 588.0);
+            ui.set_width(width);
+            let close =
+                design::dialog_heading(ui, icons::GEAR, "Configurações", "Preferências locais");
+            let header_height = ui.cursor().top() - ui.min_rect().top();
+            let separator_height = 6.0;
+            let button_height = 40.0_f32.max(ui.spacing().interact_size.y).max(
+                ui.text_style_height(&egui::TextStyle::Button)
+                    + 2.0 * ui.spacing().button_padding.y,
+            );
+            let footer_height =
+                separator_height + button_height + 2.0 * ui.spacing().item_spacing.y;
+            egui::ScrollArea::vertical()
+                .max_height((content_size.y - header_height - footer_height).max(1.0))
+                .min_scrolled_height(0.0)
+                .auto_shrink([false, true])
+                .show(ui, |ui| prefs.show(ui, theme));
+            ui.add(egui::Separator::default().spacing(separator_height));
+            ui.allocate_ui_with_layout(
+                egui::vec2(width, button_height),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
                     let save = ui.add(design::primary(ui, "Salvar")).clicked();
                     (ui.button("Cancelar").clicked() || close, save)
-                })
-                .inner
-            });
+                },
+            )
+            .inner
+        });
         if modal.inner.0 || modal.should_close() {
             self.settings = None;
         } else if modal.inner.1 {
@@ -1658,6 +1676,7 @@ impl RegulusApp {
                 }
             }
             self.preferences = *prefs;
+            self.ssh.set_options(prefs.ssh_options());
             self.theme = *theme;
             ctx.set_theme(*theme);
             self.vault_deadline = None;
@@ -2463,10 +2482,8 @@ mod tests {
                 },
                 auth: SshAuth::Agent,
                 keepalive_seconds: 30,
-                compression: false,
                 startup_command: None,
                 jump_hosts,
-                remote_monitor: false,
                 tunnels: Vec::new(),
             }),
         }
@@ -2851,6 +2868,114 @@ mod tests {
                 app.rdp.prompt(ctx, &mut app.error);
             },
         )
+    }
+
+    #[test]
+    fn settings_keep_header_and_actions_visible_while_the_body_scrolls_at_minimum_size() {
+        for theme in [egui::ThemePreference::Light, egui::ThemePreference::Dark] {
+            let ctx = egui::Context::default();
+            design::install(&ctx);
+            ctx.set_theme(theme);
+            ctx.style_mut(|style| style.animation_time = 0.0);
+            let mut app = RegulusApp {
+                settings: Some((theme, Preferences::default())),
+                ..Default::default()
+            };
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 320.0));
+            let mut draw = |events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.show_settings(ctx),
+                )
+            };
+            let visible = |output: &egui::FullOutput, label| {
+                hosts_test_text(output, label)
+                    .filter(|rect| screen.contains_rect(*rect))
+                    .unwrap_or_else(|| panic!("{label} should be fully visible"))
+            };
+            draw(vec![]);
+            draw(vec![]);
+            let output = draw(vec![]);
+            let fixed = ["Configurações", icons::X, "Cancelar", "Salvar"];
+            let fixed_rects = fixed.map(|label| visible(&output, label));
+            let compression = visible(&output, "Compressão SSH");
+            visible(&output, "Monitorar servidor Linux");
+            assert!(hosts_test_text(&output, "Bloqueio automático do cofre").is_none());
+
+            draw(vec![
+                egui::Event::PointerMoved(compression.center()),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -750.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ]);
+            let output = (0..20).map(|_| draw(vec![])).last().unwrap();
+            visible(&output, "Bloqueio automático do cofre");
+            assert_eq!(fixed.map(|label| visible(&output, label)), fixed_rects);
+            assert!(hosts_test_text(&output, "Compressão SSH").is_none());
+
+            let pos = fixed_rects[2].center();
+            for pressed in [true, false] {
+                draw(vec![
+                    egui::Event::PointerMoved(pos),
+                    egui::Event::PointerButton {
+                        pos,
+                        button: egui::PointerButton::Primary,
+                        pressed,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                ]);
+            }
+            assert!(app.settings.is_none());
+        }
+    }
+
+    #[test]
+    fn global_ssh_options_are_applied_only_after_saving_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("preferences.toml");
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut app = RegulusApp::load(dir.path(), false, &ctx);
+        let click = |app: &mut RegulusApp, label| {
+            let output = workspace_frame(&ctx, app, vec![]);
+            let pos = hosts_test_text(&output, label).unwrap().center();
+            let button = |pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            workspace_frame(
+                &ctx,
+                app,
+                vec![egui::Event::PointerMoved(pos), button(true)],
+            );
+            workspace_frame(&ctx, app, vec![button(false)]);
+        };
+        app.settings = Some((app.theme, app.preferences));
+        workspace_frame(&ctx, &mut app, vec![]);
+        click(&mut app, "Compressão SSH");
+        assert!(app.settings.unwrap().1.ssh_compression);
+        click(&mut app, "Cancelar");
+        assert!(app.settings.is_none());
+        assert!(!app.preferences.ssh_compression);
+        assert!(!path.exists());
+
+        app.settings = Some((app.theme, app.preferences));
+        workspace_frame(&ctx, &mut app, vec![]);
+        click(&mut app, "Monitorar servidor Linux");
+        assert!(app.settings.unwrap().1.ssh_remote_monitor);
+        click(&mut app, "Salvar");
+        assert!(app.settings.is_none());
+        let restarted = RegulusApp::load(dir.path(), false, &ctx);
+        assert!(restarted.preferences.ssh_remote_monitor);
+        assert!(!restarted.preferences.ssh_compression);
     }
 
     fn workspace_zoom_key() -> egui::Event {
