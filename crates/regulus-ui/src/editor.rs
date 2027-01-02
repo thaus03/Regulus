@@ -249,20 +249,21 @@ impl SessionEditor {
         ui.weak("Sessões WSL locais estão disponíveis apenas no Windows.");
         #[cfg(windows)]
         {
-            let width = ui.available_width();
-            ui.strong("Sessão local");
-            text_field(ui, "Nome", &mut self.name, width);
             let result = self
                 .wsl_distros
                 .poll(ui.ctx())
                 .map(|result| result.map_err(String::as_str));
-            if wsl_distro_picker(ui, &mut self.wsl_distro, result) {
+            if wsl_connection_fields(
+                ui,
+                &mut self.name,
+                &mut self.wsl_distro,
+                &mut self.wsl_user,
+                &mut self.wsl_directory,
+                result,
+            ) {
                 self.wsl_distros = Default::default();
                 ui.ctx().request_repaint();
             }
-            text_field(ui, "Usuário", &mut self.wsl_user, width);
-            text_field(ui, "Diretório inicial", &mut self.wsl_directory, width);
-            ui.weak("Em branco, usa o usuário e o diretório padrão da distribuição.");
         }
     }
 
@@ -969,6 +970,39 @@ impl SessionEditor {
 }
 
 #[cfg(any(windows, test))]
+fn wsl_connection_fields(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    distro: &mut String,
+    user: &mut String,
+    directory: &mut String,
+    result: Option<Result<&[String], &str>>,
+) -> bool {
+    let columns = ui.available_width() - ui.spacing().item_spacing.x;
+    let wide = columns * 0.67;
+    let narrow = columns - wide;
+    ui.strong("Sessão local");
+    ui.horizontal_top(|ui| {
+        text_field(ui, "Nome", name, wide);
+        text_field(ui, "Usuário", user, narrow);
+    });
+    let refresh = ui
+        .horizontal_top(|ui| {
+            let refresh = ui
+                .vertical(|ui| {
+                    ui.set_width(wide);
+                    wsl_distro_picker(ui, distro, result)
+                })
+                .inner;
+            text_field(ui, "Diretório inicial", directory, narrow);
+            refresh
+        })
+        .inner;
+    ui.weak("Em branco, usa o usuário e o diretório padrão da distribuição.");
+    refresh
+}
+
+#[cfg(any(windows, test))]
 fn wsl_distro_picker(
     ui: &mut egui::Ui,
     distro: &mut String,
@@ -979,26 +1013,32 @@ fn wsl_distro_picker(
         distro.clear();
     }
     ui.weak("Distribuição instalada");
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     let refresh = ui
-        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let refresh = ui.add_enabled(result.is_some(), egui::Button::new("Atualizar lista"));
-            ui.add_enabled_ui(!distros.is_empty(), |ui| {
-                egui::ComboBox::from_id_salt("wsl-distro")
-                    .width(ui.available_width())
-                    .truncate()
-                    .selected_text(if distro.is_empty() {
-                        "Selecionar distribuição…"
-                    } else {
-                        distro.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        for installed in distros {
-                            ui.selectable_value(distro, installed.clone(), installed);
-                        }
-                    });
-            });
-            refresh.clicked()
-        })
+        .allocate_ui_with_layout(
+            row,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let refresh =
+                    ui.add_enabled(result.is_some(), egui::Button::new("Atualizar lista"));
+                ui.add_enabled_ui(!distros.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt("wsl-distro")
+                        .width(ui.available_width())
+                        .truncate()
+                        .selected_text(if distro.is_empty() {
+                            "Selecionar distribuição…"
+                        } else {
+                            distro.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for installed in distros {
+                                ui.selectable_value(distro, installed.clone(), installed);
+                            }
+                        });
+                });
+                refresh.clicked()
+            },
+        )
         .inner;
     match result {
         None => {
@@ -1066,6 +1106,82 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wsl_connection_fields_fit_two_columns_without_scrolling() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let installed = ["Ubuntu".to_owned()];
+        for result in [
+            None,
+            Some(Ok(installed.as_slice())),
+            Some(Ok(&[][..])),
+            Some(Err("WSL indisponível")),
+        ] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(558.0, 320.0), |ui| {
+                            let body = egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .min_scrolled_height(0.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.spacing_mut().interact_size.y = 28.0;
+                                    wsl_connection_fields(
+                                        ui,
+                                        &mut "Local QA".into(),
+                                        &mut "Ubuntu".into(),
+                                        &mut "operacoes".into(),
+                                        &mut "/home/operacoes".into(),
+                                        result,
+                                    );
+                                });
+                            assert!(
+                                body.content_size.y <= 320.0,
+                                "WSL form needs scrolling: {body_size:?}",
+                                body_size = body.content_size,
+                            );
+                            assert!(body.content_size.x <= 559.0, "{:?}", body.content_size);
+                        });
+                    });
+                },
+            );
+            let visible = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            shape.clip_rect.contains_rect(rect).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("hidden: {label}"))
+            };
+            let name = visible("Nome");
+            let user = visible("Usuário");
+            let distro = visible("Distribuição instalada");
+            let directory = visible("Diretório inicial");
+            for (left, right) in [(name, user), (distro, directory)] {
+                assert!(left.right() < right.left());
+                assert!((left.top() - right.top()).abs() < 1.0);
+            }
+            assert!(distro.top() > name.top());
+            visible("operacoes");
+            visible("/home/operacoes");
+            visible("Atualizar lista");
+        }
+    }
 
     #[test]
     fn wsl_picker_keeps_refresh_visible_and_preserves_installed_selection() {
