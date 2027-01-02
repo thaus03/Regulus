@@ -1,8 +1,10 @@
 use std::{fs, io, path::Path};
 
-use eframe::egui::ThemePreference;
+use eframe::egui::{self, ThemePreference};
 use regulus_ssh::SshOptions;
 use serde::{Deserialize, Serialize};
+
+use crate::design::{self, icons};
 
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -56,6 +58,167 @@ impl Default for Preferences {
     }
 }
 
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub enum SettingsSection {
+    #[default]
+    Appearance,
+    Terminal,
+    Ssh,
+    Sftp,
+    Security,
+}
+
+impl SettingsSection {
+    pub const ALL: [Self; 5] = [
+        Self::Appearance,
+        Self::Terminal,
+        Self::Ssh,
+        Self::Sftp,
+        Self::Security,
+    ];
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Self::Appearance => "Aparência",
+            Self::Terminal => "Terminal",
+            Self::Ssh => "SSH",
+            Self::Sftp => "SFTP",
+            Self::Security => "Cofre e segurança",
+        }
+    }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Appearance => icons::PALETTE,
+            Self::Terminal => icons::TERMINAL_WINDOW,
+            Self::Ssh => icons::PLUGS_CONNECTED,
+            Self::Sftp => icons::SWAP,
+            Self::Security => icons::SHIELD_CHECK,
+        }
+    }
+
+    pub fn icon_label(self) -> String {
+        format!("{}  {}", self.icon(), self.title())
+    }
+}
+
+const CONTROL_WIDTH: f32 = 144.0;
+
+fn settings_row(
+    ui: &mut egui::Ui,
+    label: &str,
+    help: &str,
+    control: impl FnOnce(&mut egui::Ui) -> egui::Response,
+) {
+    ui.push_id(label, |ui| {
+        ui.horizontal_top(|ui| {
+            let label_width = ui.available_width() - CONTROL_WIDTH - ui.spacing().item_spacing.x;
+            let label_id = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(label_width.max(1.0), 32.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        ui.set_width(label_width.max(1.0));
+                        ui.spacing_mut().item_spacing.y = 4.0;
+                        let response = ui.label(design::title(label, 14.0));
+                        ui.weak(help);
+                        response.id
+                    },
+                )
+                .inner;
+            ui.allocate_ui_with_layout(
+                egui::vec2(CONTROL_WIDTH, 32.0),
+                egui::Layout::top_down(egui::Align::Max),
+                |ui| control(ui).labelled_by(label_id),
+            );
+        });
+    });
+}
+
+fn settings_divider(ui: &mut egui::Ui) {
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 12.0), egui::Sense::hover());
+    ui.painter()
+        .hline(rect.x_range(), rect.center().y, ui.visuals().window_stroke);
+}
+
+fn settings_choice<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    choices: &[(T, &str)],
+) -> egui::Response {
+    let label = choices.iter().find(|(item, _)| item == value).unwrap().1;
+    settings_combo(ui, value, choices, label)
+}
+
+fn settings_combo<T: Copy + PartialEq>(
+    ui: &mut egui::Ui,
+    value: &mut T,
+    choices: &[(T, &str)],
+    label: impl Into<egui::WidgetText>,
+) -> egui::Response {
+    egui::ComboBox::from_id_salt("value")
+        .width(CONTROL_WIDTH)
+        .wrap_mode(egui::TextWrapMode::Truncate)
+        .selected_text(label)
+        .show_ui(ui, |ui| {
+            for (item, label) in choices {
+                ui.selectable_value(value, *item, *label);
+            }
+        })
+        .response
+}
+
+fn settings_toggle(ui: &mut egui::Ui, value: &mut bool) -> egui::Response {
+    ui.scope(|ui| {
+        let outline = ui.visuals().weak_text_color().gamma_multiply(0.7);
+        let widgets = &mut ui.visuals_mut().widgets;
+        widgets.inactive.bg_stroke.color = outline;
+        for style in [
+            &mut widgets.inactive,
+            &mut widgets.hovered,
+            &mut widgets.active,
+            &mut widgets.open,
+        ] {
+            style.corner_radius = 3.into();
+        }
+        ui.checkbox(value, "")
+    })
+    .inner
+}
+
+fn settings_theme_preview(ui: &mut egui::Ui, theme: ThemePreference) {
+    let theme = match theme {
+        ThemePreference::Light => egui::Theme::Light,
+        ThemePreference::Dark => egui::Theme::Dark,
+        ThemePreference::System => ui.ctx().system_theme().unwrap_or(ui.ctx().theme()),
+    };
+    let style = ui.ctx().style_of(theme);
+    let visuals = &style.visuals;
+    ui.add_space(16.0);
+    ui.spacing_mut().item_spacing.y = 4.0;
+    ui.weak("Prévia da paleta");
+    ui.horizontal(|ui| {
+        for (label, color) in [
+            ("Fundo", visuals.panel_fill),
+            ("Superfície", visuals.window_fill),
+            ("Seleção", visuals.selection.bg_fill),
+            ("Destaque", visuals.hyperlink_color),
+        ] {
+            let (rect, response) =
+                ui.allocate_exact_size(egui::vec2(32.0, 24.0), egui::Sense::hover());
+            ui.painter().rect(
+                rect,
+                4,
+                color,
+                visuals.window_stroke,
+                egui::StrokeKind::Inside,
+            );
+            response.on_hover_text(label);
+        }
+    });
+}
+
 impl Preferences {
     pub fn ssh_options(self) -> SshOptions {
         SshOptions {
@@ -64,75 +227,127 @@ impl Preferences {
         }
     }
 
-    pub fn show(&mut self, ui: &mut eframe::egui::Ui, theme: &mut ThemePreference) {
-        use eframe::egui::{ComboBox, DragValue};
-        ui.separator();
-        ui.strong("SSH");
-        ui.checkbox(&mut self.ssh_compression, "Compressão SSH");
-        ui.checkbox(&mut self.ssh_remote_monitor, "Monitorar servidor Linux");
-        ui.weak("Para novas conexões e reconexões SSH.");
-        ui.separator();
-        ui.strong("Aparência");
-        ui.horizontal(|ui| {
-            ui.label("Tema");
-            ComboBox::from_id_salt("pref-theme")
-                .selected_text(THEMES.iter().find(|entry| entry.0 == *theme).unwrap().1)
-                .show_ui(ui, |ui| {
-                    for (value, label) in THEMES {
-                        ui.selectable_value(theme, value, label);
-                    }
+    pub fn show(
+        &mut self,
+        ui: &mut egui::Ui,
+        theme: &mut ThemePreference,
+        section: SettingsSection,
+    ) {
+        match section {
+            SettingsSection::Appearance => {
+                settings_row(ui, "Tema", "Aparência das janelas e dos painéis.", |ui| {
+                    settings_choice(ui, theme, &THEMES)
                 });
-        });
-        ui.separator();
-        ui.strong("Terminal");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Fonte");
-            ui.selectable_value(&mut self.terminal_custom_font, true, "JetBrains Mono");
-            ui.selectable_value(&mut self.terminal_custom_font, false, "Padrão do egui");
-        });
-        ui.horizontal(|ui| {
-            ui.label("Tamanho da fonte");
-            ui.add(DragValue::new(&mut self.terminal_size).range(8..=32));
-        });
-        ui.horizontal(|ui| {
-            ui.label("Esquema de cores");
-            ui.selectable_value(&mut self.terminal_colors, TerminalColors::Dark, "Escuro");
-            ui.selectable_value(&mut self.terminal_colors, TerminalColors::Light, "Claro");
-        });
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Botão direito");
-            ui.selectable_value(&mut self.right_click, RightClick::Paste, "Colar");
-            ui.selectable_value(&mut self.right_click, RightClick::Menu, "Menu de contexto");
-        });
-        ui.checkbox(&mut self.copy_selection, "Copiar texto ao selecionar");
-        ui.separator();
-        ui.strong("SFTP");
-        ui.checkbox(
-            &mut self.confirm_overwrite,
-            "Permitir sobrescrita somente após confirmação",
-        );
-        ui.weak("Desmarque para recusar sobrescritas.");
-        ui.separator();
-        ui.strong("Segurança");
-        ui.checkbox(
-            &mut self.allow_delete_used_credentials,
-            "Permitir excluir credenciais em uso",
-        );
-        ui.weak("Hosts vinculados passam a pedir a senha ao conectar.");
-        ui.horizontal_wrapped(|ui| {
-            ui.label("Bloqueio automático do cofre");
-            ComboBox::from_id_salt("pref-vault-timeout")
-                .selected_text(timeout_label(self.vault_timeout_minutes))
-                .show_ui(ui, |ui| {
-                    for mins in [0, 5, 15, 30] {
-                        ui.selectable_value(
+                settings_theme_preview(ui, *theme);
+            }
+            SettingsSection::Terminal => {
+                settings_row(ui, "Fonte", "Tipografia usada no terminal.", |ui| {
+                    settings_choice(
+                        ui,
+                        &mut self.terminal_custom_font,
+                        &[(true, "JetBrains Mono"), (false, "Padrão do egui")],
+                    )
+                });
+                settings_divider(ui);
+                settings_row(
+                    ui,
+                    "Tamanho da fonte",
+                    "Tamanho do texto no terminal.",
+                    |ui| ui.add(egui::DragValue::new(&mut self.terminal_size).range(8..=32)),
+                );
+                settings_divider(ui);
+                settings_row(
+                    ui,
+                    "Esquema de cores",
+                    "Paleta do terminal, independente do tema do app.",
+                    |ui| {
+                        settings_choice(
+                            ui,
+                            &mut self.terminal_colors,
+                            &[
+                                (TerminalColors::Dark, "Escuro"),
+                                (TerminalColors::Light, "Claro"),
+                            ],
+                        )
+                    },
+                );
+                settings_divider(ui);
+                settings_row(
+                    ui,
+                    "Botão direito",
+                    "Cola o texto ou abre o menu do terminal.",
+                    |ui| {
+                        settings_choice(
+                            ui,
+                            &mut self.right_click,
+                            &[
+                                (RightClick::Paste, "Colar"),
+                                (RightClick::Menu, "Menu de contexto"),
+                            ],
+                        )
+                    },
+                );
+                settings_divider(ui);
+                settings_row(
+                    ui,
+                    "Copiar texto ao selecionar",
+                    "Copia a seleção para a área de transferência.",
+                    |ui| settings_toggle(ui, &mut self.copy_selection),
+                );
+            }
+            SettingsSection::Ssh => {
+                settings_row(
+                    ui,
+                    "Compressão SSH",
+                    "Comprime o tráfego nas próximas conexões e reconexões.",
+                    |ui| settings_toggle(ui, &mut self.ssh_compression),
+                );
+                settings_divider(ui);
+                settings_row(
+                    ui,
+                    "Monitorar servidor Linux",
+                    "Coleta e exibe métricas do host nas próximas conexões e reconexões.",
+                    |ui| settings_toggle(ui, &mut self.ssh_remote_monitor),
+                );
+            }
+            SettingsSection::Sftp => {
+                settings_row(
+                    ui,
+                    "Confirmar sobrescrita",
+                    "Se desativado, o Regulus recusa sobrescritas.",
+                    |ui| settings_toggle(ui, &mut self.confirm_overwrite),
+                );
+            }
+            SettingsSection::Security => {
+                settings_row(
+                    ui,
+                    "Bloqueio automático do cofre",
+                    "Bloqueia o cofre após um período de inatividade.",
+                    |ui| {
+                        let choices = [0, 5, 15, 30].map(|mins| (mins, timeout_label(mins)));
+                        let label = match self.vault_timeout_minutes {
+                            0 => "Desativado".to_owned(),
+                            mins => format!("Após {mins} min"),
+                        };
+                        settings_combo(
+                            ui,
                             &mut self.vault_timeout_minutes,
-                            mins,
-                            timeout_label(mins),
-                        );
-                    }
-                });
-        });
+                            &choices
+                                .each_ref()
+                                .map(|(mins, label)| (*mins, label.as_str())),
+                            label,
+                        )
+                    },
+                );
+                settings_divider(ui);
+                settings_row(
+                    ui,
+                    "Permitir excluir credenciais em uso",
+                    "Hosts vinculados passam a pedir a senha ao conectar.",
+                    |ui| settings_toggle(ui, &mut self.allow_delete_used_credentials),
+                );
+            }
+        }
     }
 
     pub fn load(path: &Path) -> io::Result<Self> {
@@ -308,6 +523,63 @@ mod tests {
         };
         customized.save(&path).unwrap();
         assert_eq!(Preferences::load(&path).unwrap(), customized);
+    }
+
+    #[test]
+    fn settings_sections_expose_existing_options_without_changing_saved_values() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let saved = Preferences {
+            terminal_size: 19,
+            terminal_colors: TerminalColors::Light,
+            terminal_custom_font: false,
+            right_click: RightClick::Menu,
+            copy_selection: false,
+            confirm_overwrite: false,
+            sftp_panel_width: Some(385),
+            vault_timeout_minutes: 20,
+            allow_delete_used_credentials: true,
+            sidebar_collapsed: true,
+            ssh_compression: true,
+            ssh_remote_monitor: false,
+        };
+        let mut prefs = saved;
+        let mut theme = ThemePreference::Dark;
+        let labels: [&[&str]; 5] = [
+            &["Tema", "Escuro", "Prévia da paleta"],
+            &[
+                "Fonte",
+                "Padrão do egui",
+                "Tamanho da fonte",
+                "19",
+                "Esquema de cores",
+                "Claro",
+                "Botão direito",
+                "Menu de contexto",
+                "Copiar texto ao selecionar",
+            ],
+            &["Compressão SSH", "Monitorar servidor Linux"],
+            &["Confirmar sobrescrita"],
+            &[
+                "Bloqueio automático do cofre",
+                "Após 20 min",
+                "Permitir excluir credenciais em uso",
+            ],
+        ];
+        for (section, labels) in SettingsSection::ALL.into_iter().zip(labels) {
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    prefs.show(ui, &mut theme, section);
+                });
+            });
+            for label in labels {
+                assert!(output.shapes.iter().any(|shape| {
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.text() == *label)
+                }), "missing setting or value: {label}");
+            }
+            assert_eq!(prefs, saved);
+            assert_eq!(theme, ThemePreference::Dark);
+        }
     }
 
     #[cfg(target_os = "linux")]
