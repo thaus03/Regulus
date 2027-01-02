@@ -18,6 +18,78 @@ enum Protocol {
     Wsl,
 }
 
+const HOST_FIELD_HEIGHT: f32 = 28.0;
+const PROTOCOL_CHOICES: &[(Protocol, &str, &str)] = &[
+    (Protocol::Ssh, "SSH", icons::TERMINAL_WINDOW),
+    (Protocol::Rdp, "RDP", icons::MONITOR),
+    #[cfg(windows)]
+    (Protocol::Wsl, "WSL local", icons::LINUX_LOGO),
+];
+
+fn protocol_selector(ui: &mut egui::Ui, protocol: &mut Protocol) -> egui::Response {
+    let width = 116.0;
+    let spacing = 4.0;
+    let row_width = (width + spacing) * PROTOCOL_CHOICES.len() as f32 - spacing;
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_width, HOST_FIELD_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            for &(choice, label, icon) in PROTOCOL_CHOICES {
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(width, HOST_FIELD_HEIGHT),
+                    egui::Sense::click(),
+                );
+                let selected = *protocol == choice;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        selected,
+                        label,
+                    )
+                });
+                let painter = ui.painter();
+                let visuals = ui.visuals();
+                if selected {
+                    painter.rect_filled(rect, 6, visuals.selection.bg_fill);
+                }
+                if response.hovered() || response.has_focus() {
+                    painter.rect_stroke(
+                        rect,
+                        6,
+                        ui.style().interact(&response).bg_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let y = rect.center().y;
+                for (x, text, size) in [(8.0, icon, 14.0), (28.0, label, 13.0)] {
+                    painter.text(
+                        egui::pos2(rect.left() + x, y),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        egui::FontId::proportional(size),
+                        visuals.text_color(),
+                    );
+                }
+                if selected {
+                    painter.text(
+                        egui::pos2(rect.right() - 8.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        icons::CHECK_CIRCLE,
+                        egui::FontId::proportional(13.0),
+                        visuals.hyperlink_color,
+                    );
+                }
+                if response.clicked() {
+                    *protocol = choice;
+                }
+            }
+        },
+    )
+    .response
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Auth {
     Password,
@@ -61,6 +133,7 @@ impl EditorError {
 pub struct SessionEditor {
     pub parent: Option<Uuid>,
     pub existing: Option<Uuid>,
+    scroll_id: Uuid,
     original_credential: Option<Uuid>,
     original_ssh_key: bool,
     name: String,
@@ -99,6 +172,7 @@ impl SessionEditor {
         let mut editor = Self {
             parent,
             existing: None,
+            scroll_id: Uuid::new_v4(),
             original_credential: None,
             original_ssh_key: false,
             name: String::new(),
@@ -192,26 +266,13 @@ impl SessionEditor {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        folder: &str,
         entries: &[Entry],
         height: f32,
         vault: Option<&Vault>,
     ) {
         let top = ui.next_widget_position().y;
         let mut protocol = self.protocol;
-        ui.horizontal_wrapped(|ui| {
-            design::segmented(
-                ui,
-                &mut protocol,
-                &[
-                    (Protocol::Ssh, "SSH"),
-                    (Protocol::Rdp, "RDP"),
-                    #[cfg(windows)]
-                    (Protocol::Wsl, "WSL local"),
-                ],
-            );
-            ui.weak(format!("{}  Pasta: {folder}", icons::FOLDER_SIMPLE));
-        });
+        protocol_selector(ui, &mut protocol);
         if protocol != self.protocol {
             if (protocol == Protocol::Ssh && self.port == "3389")
                 || (protocol == Protocol::Rdp && self.port == "22")
@@ -229,30 +290,20 @@ impl SessionEditor {
             self.show_validation = false;
         }
 
-        if protocol == Protocol::Ssh {
-            let width = ui.available_width();
-            let spacing = ui.spacing().item_spacing.x;
-            let host_width = (width - spacing * 2.0) * 0.48;
-            let port_width = (width - spacing * 2.0) * 0.15;
-            let user_width = width - spacing * 2.0 - host_width - port_width;
-            ui.horizontal(|ui| {
-                text_field(ui, "Host", &mut self.host, host_width);
-                self.show_username(ui, user_width, entries, vault);
-                text_field(ui, "Porta", &mut self.port, port_width);
-            });
-            self.show_tabs(ui);
-        }
-        let height = (height - (ui.next_widget_position().y - top)).max(36.0);
+        let height = (height - (ui.next_widget_position().y - top)).max(1.0);
         egui::ScrollArea::vertical()
-            .id_salt(self.tab as u8)
+            .id_salt(("host-form", self.scroll_id, protocol as u8))
             .max_height(height)
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
-            .show(ui, |ui| match self.tab {
-                EditorTab::General if self.protocol == Protocol::Wsl => self.show_wsl(ui),
-                EditorTab::General => self.show_general(ui, entries, vault),
-                EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
-                EditorTab::Tunnels => self.show_tunnels(ui, entries, vault),
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().interact_size.y = HOST_FIELD_HEIGHT;
+                if protocol == Protocol::Wsl {
+                    self.show_wsl(ui);
+                } else {
+                    self.show_general(ui, entries, vault);
+                }
             });
     }
 
@@ -261,25 +312,21 @@ impl SessionEditor {
         ui.weak("Sessões WSL locais estão disponíveis apenas no Windows.");
         #[cfg(windows)]
         {
-            let width = ui.available_width();
-            text_field(ui, "Nome", &mut self.name, width);
-            ui.strong("Sessão local");
             let result = self
                 .wsl_distros
                 .poll(ui.ctx())
                 .map(|result| result.map_err(String::as_str));
-            if wsl_distro_picker(ui, &mut self.wsl_distro, result) {
+            if wsl_connection_fields(
+                ui,
+                &mut self.name,
+                &mut self.wsl_distro,
+                &mut self.wsl_user,
+                &mut self.wsl_directory,
+                result,
+            ) {
                 self.wsl_distros = Default::default();
                 ui.ctx().request_repaint();
             }
-            text_field(ui, "Usuário (opcional)", &mut self.wsl_user, width);
-            text_field(
-                ui,
-                "Diretório inicial (opcional)",
-                &mut self.wsl_directory,
-                width,
-            );
-            ui.weak("Em branco, usa o usuário e o diretório padrão da distribuição.");
         }
     }
 
@@ -312,7 +359,7 @@ impl SessionEditor {
             }
         };
         [
-            (EditorTab::General, "Geral".into()),
+            (EditorTab::General, "Opções da sessão".into()),
             (
                 EditorTab::JumpHosts,
                 counted("Jump hosts", self.jump_hosts.len()),
@@ -368,33 +415,30 @@ impl SessionEditor {
                 );
             });
         } else {
-            text_field(ui, "Usuário (opcional)", &mut self.username, width);
+            text_field(ui, "Usuário", &mut self.username, width);
         }
     }
 
     fn show_general(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
-        ui.separator();
         let width = ui.available_width();
-        if self.protocol == Protocol::Rdp {
-            ui.strong("Conexão");
-        }
-        text_field(ui, "Nome", &mut self.name, width);
+        ui.strong("Conexão");
         let wide = (width - ui.spacing().item_spacing.x) * 0.67;
         let narrow = width - wide - ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            text_field(ui, "Nome", &mut self.name, wide);
+            self.show_username(ui, narrow, entries, vault);
+        });
+        ui.horizontal(|ui| {
+            text_field(ui, "Host", &mut self.host, wide);
+            text_field(ui, "Porta", &mut self.port, narrow);
+        });
         if self.protocol == Protocol::Rdp {
-            ui.horizontal(|ui| {
-                text_field(ui, "Host", &mut self.host, wide);
-                text_field(ui, "Porta", &mut self.port, narrow);
-            });
-            ui.horizontal(|ui| {
-                self.show_username(ui, wide, entries, vault);
-                let label = if self.use_named_credential {
-                    "Sobrescrever domínio"
-                } else {
-                    "Domínio (opcional)"
-                };
-                text_field(ui, label, &mut self.domain, narrow);
-            });
+            let label = if self.use_named_credential {
+                "Sobrescrever domínio"
+            } else {
+                "Domínio"
+            };
+            text_field(ui, label, &mut self.domain, wide);
             if self.use_named_credential {
                 let domain = self
                     .credential_id(entries)
@@ -404,14 +448,16 @@ impl SessionEditor {
                 ui.weak(format!("Em branco usa o domínio da credencial: {domain}."));
             }
         }
-        ui.separator();
+        ui.add_space(8.0);
         ui.strong("Autenticação");
         let method_width = (width - ui.spacing().item_spacing.x) * 0.4;
+        let secret_width = width - method_width - ui.spacing().item_spacing.x;
         let credential = ui
             .horizontal_top(|ui| {
                 ui.vertical(|ui| self.show_auth_method(ui, method_width));
                 if self.inherit_credential {
                     ui.vertical(|ui| {
+                        ui.set_width(secret_width);
                         ui.weak("Origem da credencial");
                         let origin = match self.inherited_origin(entries, vault) {
                             Ok(origin) | Err(origin) => origin,
@@ -422,11 +468,24 @@ impl SessionEditor {
                         );
                     });
                     None
+                } else if self.use_named_credential {
+                    Some(
+                        ui.vertical(|ui| {
+                            ui.set_width(secret_width);
+                            self.show_credential_selector(ui, entries, vault)
+                        })
+                        .inner,
+                    )
                 } else {
-                    self.use_named_credential.then(|| {
-                        ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
-                            .inner
-                    })
+                    if self.accepts_password() {
+                        ui.vertical(|ui| {
+                            ui.set_width(secret_width);
+                            self.show_password(ui);
+                        });
+                    } else if self.protocol == Protocol::Ssh && self.auth == Auth::Key {
+                        text_field(ui, "Caminho da chave", &mut self.key_path, secret_width);
+                    }
+                    None
                 }
             })
             .inner;
@@ -445,20 +504,7 @@ impl SessionEditor {
             }
             _ => {}
         }
-        if !self.use_named_credential && self.protocol == Protocol::Ssh && self.auth == Auth::Key {
-            text_field(ui, "Caminho da chave", &mut self.key_path, width);
-        }
         if self.accepts_password() {
-            ui.weak("Senha (opcional)");
-            ui.add_enabled_ui(!self.forget_password, |ui| {
-                ui.spacing_mut().text_edit_width = f32::INFINITY;
-                let hint = if self.original_credential.is_some() {
-                    "Em branco para manter"
-                } else {
-                    "Informe uma senha"
-                };
-                password_field(ui, &mut self.password, hint);
-            });
             ui.weak(format!(
                 "{}  Se informada, a senha será salva no cofre desbloqueado.",
                 icons::VAULT
@@ -472,13 +518,38 @@ impl SessionEditor {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
         }
         if self.protocol == Protocol::Ssh {
-            ui.separator();
-            ui.strong("Opções da sessão");
-            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
-            ui.weak("Use 0 para desativar o keepalive.");
-            text_field(ui, "Executar comando", &mut self.startup_command, width);
-            ui.weak("Não inclua senhas ou outros segredos: o comando é salvo em texto simples.");
+            ui.add_space(8.0);
+            self.show_tabs(ui);
+            match self.tab {
+                EditorTab::General => {
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            text_field(ui, "Executar comando", &mut self.startup_command, wide);
+                            ui.weak("Salvo em texto simples; não inclua segredos.");
+                        });
+                        ui.vertical(|ui| {
+                            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
+                            ui.weak("0 desativa.");
+                        });
+                    });
+                }
+                EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
+                EditorTab::Tunnels => self.show_tunnels(ui, entries, vault),
+            }
         }
+    }
+
+    fn show_password(&mut self, ui: &mut egui::Ui) {
+        ui.weak("Senha (opcional)");
+        ui.add_enabled_ui(!self.forget_password, |ui| {
+            ui.spacing_mut().text_edit_width = f32::INFINITY;
+            let hint = if self.original_credential.is_some() {
+                "Em branco para manter"
+            } else {
+                "Informe uma senha"
+            };
+            password_field(ui, &mut self.password, hint);
+        });
     }
 
     fn show_credential_selector(
@@ -551,7 +622,6 @@ impl SessionEditor {
     }
 
     fn show_jump_hosts(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
-        ui.separator();
         ui.strong("Saltos SSH (ProxyJump)");
         ui.weak("O primeiro salto é conectado antes dos demais. Cada host usa sua própria autenticação.");
         let mut choices = Vec::new();
@@ -648,7 +718,6 @@ impl SessionEditor {
     }
 
     fn show_tunnels(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
-        ui.separator();
         ui.strong("Túneis SSH");
         ui.weak(format!(
             "Os túneis usam a autenticação desta sessão ({})",
@@ -751,6 +820,7 @@ impl SessionEditor {
         ui.weak("Método");
         let response = egui::ComboBox::from_id_salt("auth-method")
             .width(width)
+            .truncate()
             .selected_text(auth_method_label(method))
             .show_ui(ui, |ui| {
                 let methods: &[_] = if self.protocol == Protocol::Ssh {
@@ -963,6 +1033,39 @@ impl SessionEditor {
 }
 
 #[cfg(any(windows, test))]
+fn wsl_connection_fields(
+    ui: &mut egui::Ui,
+    name: &mut String,
+    distro: &mut String,
+    user: &mut String,
+    directory: &mut String,
+    result: Option<Result<&[String], &str>>,
+) -> bool {
+    let columns = ui.available_width() - ui.spacing().item_spacing.x;
+    let wide = columns * 0.67;
+    let narrow = columns - wide;
+    ui.strong("Sessão local");
+    ui.horizontal_top(|ui| {
+        text_field(ui, "Nome", name, wide);
+        text_field(ui, "Usuário", user, narrow);
+    });
+    let refresh = ui
+        .horizontal_top(|ui| {
+            let refresh = ui
+                .vertical(|ui| {
+                    ui.set_width(wide);
+                    wsl_distro_picker(ui, distro, result)
+                })
+                .inner;
+            text_field(ui, "Diretório inicial", directory, narrow);
+            refresh
+        })
+        .inner;
+    ui.weak("Em branco, usa o usuário e o diretório padrão da distribuição.");
+    refresh
+}
+
+#[cfg(any(windows, test))]
 fn wsl_distro_picker(
     ui: &mut egui::Ui,
     distro: &mut String,
@@ -973,26 +1076,32 @@ fn wsl_distro_picker(
         distro.clear();
     }
     ui.weak("Distribuição instalada");
+    let row = egui::vec2(ui.available_width(), ui.spacing().interact_size.y);
     let refresh = ui
-        .with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let refresh = ui.add_enabled(result.is_some(), egui::Button::new("Atualizar lista"));
-            ui.add_enabled_ui(!distros.is_empty(), |ui| {
-                egui::ComboBox::from_id_salt("wsl-distro")
-                    .width(ui.available_width())
-                    .truncate()
-                    .selected_text(if distro.is_empty() {
-                        "Selecionar distribuição…"
-                    } else {
-                        distro.as_str()
-                    })
-                    .show_ui(ui, |ui| {
-                        for installed in distros {
-                            ui.selectable_value(distro, installed.clone(), installed);
-                        }
-                    });
-            });
-            refresh.clicked()
-        })
+        .allocate_ui_with_layout(
+            row,
+            egui::Layout::right_to_left(egui::Align::Center),
+            |ui| {
+                let refresh =
+                    ui.add_enabled(result.is_some(), egui::Button::new("Atualizar lista"));
+                ui.add_enabled_ui(!distros.is_empty(), |ui| {
+                    egui::ComboBox::from_id_salt("wsl-distro")
+                        .width(ui.available_width())
+                        .truncate()
+                        .selected_text(if distro.is_empty() {
+                            "Selecionar distribuição…"
+                        } else {
+                            distro.as_str()
+                        })
+                        .show_ui(ui, |ui| {
+                            for installed in distros {
+                                ui.selectable_value(distro, installed.clone(), installed);
+                            }
+                        });
+                });
+                refresh.clicked()
+            },
+        )
         .inner;
     match result {
         None => {
@@ -1029,8 +1138,10 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
         ui.set_width(width);
         ui.weak(label);
         ui.add_sized(
-            [width, 36.0],
-            design::input(egui::TextEdit::singleline(value)),
+            [width, ui.spacing().interact_size.y],
+            design::input(egui::TextEdit::singleline(value))
+                .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+                .margin(egui::Margin::symmetric(11, 4)),
         );
     });
 }
@@ -1058,6 +1169,136 @@ fn optional_field(value: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn protocol_segments_match_field_height_and_mark_only_the_active_choice() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut segments = Vec::new();
+        for &(choice, label, _) in PROTOCOL_CHOICES {
+            let mut selected = choice;
+            let mut selection_fill = egui::Color32::TRANSPARENT;
+            let mut field_fill = egui::Color32::TRANSPARENT;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    selection_fill = ui.visuals().selection.bg_fill;
+                    field_fill = ui.visuals().text_edit_bg_color();
+                    protocol_selector(ui, &mut selected);
+                    ui.spacing_mut().interact_size.y = HOST_FIELD_HEIGHT;
+                    text_field(ui, "Host", &mut String::new(), 240.0);
+                });
+            });
+            let rect_with_fill = |fill| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                        _ => None,
+                    })
+                    .expect("control background")
+            };
+            let segment = rect_with_fill(selection_fill);
+            assert_eq!(segment.height(), rect_with_fill(field_fill).height());
+            let marked: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == icons::CHECK_CIRCLE => {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(marked.len(), 1);
+            assert!(
+                segment.contains_rect(marked[0]),
+                "missing marker on {label}"
+            );
+            segments.push(segment);
+        }
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0].width(), pair[1].width());
+            assert_eq!(pair[0].top(), pair[1].top());
+            assert_eq!(pair[1].left() - pair[0].right(), 4.0);
+        }
+    }
+
+    #[test]
+    fn wsl_connection_fields_fit_two_columns_without_scrolling() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let installed = ["Ubuntu".to_owned()];
+        for result in [
+            None,
+            Some(Ok(installed.as_slice())),
+            Some(Ok(&[][..])),
+            Some(Err("WSL indisponível")),
+        ] {
+            let output = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(960.0, 600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ctx| {
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        ui.allocate_ui(egui::vec2(558.0, 320.0), |ui| {
+                            let body = egui::ScrollArea::vertical()
+                                .max_height(320.0)
+                                .min_scrolled_height(0.0)
+                                .auto_shrink([false, false])
+                                .show(ui, |ui| {
+                                    ui.spacing_mut().item_spacing.y = 4.0;
+                                    ui.spacing_mut().interact_size.y = HOST_FIELD_HEIGHT;
+                                    wsl_connection_fields(
+                                        ui,
+                                        &mut "Local QA".into(),
+                                        &mut "Ubuntu".into(),
+                                        &mut "operacoes".into(),
+                                        &mut "/home/operacoes".into(),
+                                        result,
+                                    );
+                                });
+                            assert!(
+                                body.content_size.y <= 320.0,
+                                "WSL form needs scrolling: {body_size:?}",
+                                body_size = body.content_size,
+                            );
+                            assert!(body.content_size.x <= 559.0, "{:?}", body.content_size);
+                        });
+                    });
+                },
+            );
+            let visible = |label| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.text() == label => {
+                            let rect = text.galley.rect.translate(text.pos.to_vec2());
+                            shape.clip_rect.contains_rect(rect).then_some(rect)
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("hidden: {label}"))
+            };
+            let name = visible("Nome");
+            let user = visible("Usuário");
+            let distro = visible("Distribuição instalada");
+            let directory = visible("Diretório inicial");
+            for (left, right) in [(name, user), (distro, directory)] {
+                assert!(left.right() < right.left());
+                assert!((left.top() - right.top()).abs() < 1.0);
+            }
+            assert!(distro.top() > name.top());
+            visible("operacoes");
+            visible("/home/operacoes");
+            visible("Atualizar lista");
+        }
+    }
 
     #[test]
     fn wsl_picker_keeps_refresh_visible_and_preserves_installed_selection() {

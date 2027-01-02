@@ -901,6 +901,12 @@ impl RegulusApp {
         } else {
             design::modal(ctx, id)
         };
+        let frame_margin = modal
+            .frame
+            .as_ref()
+            .map_or(egui::Vec2::ZERO, |frame| frame.total_margin().sum());
+        let host_content_size = ctx.content_rect().size() - frame_margin - egui::Vec2::splat(16.0);
+        let host_footer_height = 40.0;
         let modal = modal.show(ctx, |ui| {
             if importing {
                 ui.set_width(ctx.content_rect().width().min(540.0) - 24.0);
@@ -911,20 +917,14 @@ impl RegulusApp {
             } else if deleting {
                 ui.set_width(ctx.content_rect().width().min(412.0) - 32.0);
             } else {
-                ui.set_width(ctx.content_rect().width().min(590.0) - 32.0);
+                ui.set_width(host_content_size.x.clamp(1.0, 558.0));
+                ui.spacing_mut().item_spacing.y = 4.0;
             }
             let mut dismissed = false;
             let mut can_submit = true;
             let mut show_cancel = true;
             let button = match &mut dialog {
                 Dialog::Session(editor) => {
-                    dismissed = design::dialog_heading(
-                        ui,
-                        icons::DESKTOP_TOWER,
-                        editor.title(),
-                        "CADASTRO DE SERVIDOR",
-                    );
-                    ui.separator();
                     let folder = editor
                         .parent
                         .and_then(|id| sessions::locate(&self.config.entries, id, None))
@@ -933,8 +933,20 @@ impl RegulusApp {
                             _ => None,
                         })
                         .unwrap_or("Raiz");
-                    let height = (ctx.content_rect().height() - 180.0).max(70.0);
-                    editor.show(ui, folder, &self.config.entries, height, self.vault.as_ref());
+                    dismissed = design::dialog_heading(
+                        ui,
+                        icons::DESKTOP_TOWER,
+                        editor.title(),
+                        &format!("Pasta: {folder}"),
+                    );
+                    ui.separator();
+                    if let Some(error) = &self.dialog_error {
+                        ui.colored_label(ui.visuals().error_fg_color, error);
+                    }
+                    let header = ui.cursor().top() - ui.min_rect().top();
+                    let footer = 6.0 + host_footer_height + 2.0 * ui.spacing().item_spacing.y;
+                    let height = (host_content_size.y - header - footer).max(1.0);
+                    editor.show(ui, &self.config.entries, height, self.vault.as_ref());
                     "Salvar host"
                 }
                 Dialog::Import(step) => {
@@ -1052,7 +1064,7 @@ impl RegulusApp {
                     "Excluir"
                 }
             };
-            if let Some(error) = &self.dialog_error {
+            if !editing_host && let Some(error) = &self.dialog_error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.separator();
@@ -1066,7 +1078,9 @@ impl RegulusApp {
             };
             let layout = egui::Layout::right_to_left(egui::Align::Center);
             if importing || deleting || editing_host || editing_folder {
-                let height = if importing {
+                let height = if editing_host {
+                    host_footer_height
+                } else if importing {
                     40.0
                 } else {
                     ui.spacing().interact_size.y
@@ -3224,7 +3238,13 @@ mod tests {
 
     #[test]
     fn host_editor_fits_its_contents_and_keeps_actions_visible_on_short_windows() {
-        for (protocol, height) in [("SSH", 900.0_f32), ("RDP", 900.0), ("SSH", 320.0)] {
+        for (protocol, width, height) in [
+            ("SSH", 960.0, 900.0),
+            ("RDP", 960.0, 900.0),
+            ("SSH", 960.0, 600.0),
+            ("RDP", 480.0, 320.0),
+            ("SSH", 480.0, 320.0),
+        ] {
             let ctx = egui::Context::default();
             design::install(&ctx);
             let session = (protocol == "RDP").then(|| Session {
@@ -3250,7 +3270,7 @@ mod tests {
                 )))),
                 ..Default::default()
             };
-            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960.0, height));
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(width, height));
             for frame in 0..2 {
                 let output = ctx.run(
                     egui::RawInput {
@@ -3265,32 +3285,103 @@ mod tests {
                 let modal = ctx
                     .memory(|memory| memory.area_rect(egui::Id::new("session_action")))
                     .unwrap();
-                let action_y = |label: &str| {
+                let visible = |label: &str| {
                     output
                         .shapes
                         .iter()
                         .find_map(|shape| match &shape.shape {
                             egui::Shape::Text(text) if text.galley.text().contains(label) => {
-                                Some(text.galley.rect.translate(text.pos.to_vec2()))
+                                let rect = text.galley.rect.translate(text.pos.to_vec2());
+                                (shape.clip_rect.contains_rect(rect) && screen.contains_rect(rect))
+                                    .then_some(rect)
                             }
                             _ => None,
                         })
                         .unwrap_or_else(|| panic!("{protocol}: missing {label} at {height}"))
                 };
-                for action in ["Salvar host", "Cancelar"] {
-                    assert!(
-                        screen.contains_rect(action_y(action)),
-                        "{protocol}: {action} is not visible at {height}"
-                    );
+                for label in ["Salvar host", "Cancelar", icons::X, "Pasta: Raiz", "Nome"] {
+                    visible(label);
                 }
-                if height > 320.0 {
+                if height >= 600.0 && protocol == "SSH" {
+                    assert!(visible("Nome").top() < visible("Host").top());
+                    assert!(visible("Host").top() < visible("Método").top());
+                    assert!(visible("Método").top() < visible("Executar comando").top());
+                    visible("Keepalive (s)");
+                    visible("Jump hosts");
+                    visible("Túneis");
+                } else if height >= 600.0 {
+                    visible("Domínio");
+                    visible("Método");
+                }
+                if height == 900.0 {
                     assert!(modal.height() < height - 100.0, "{protocol}: {modal:?}");
                     assert!(
-                        modal.bottom() - action_y("Salvar host").bottom() < 36.0,
+                        modal.bottom() - visible("Salvar host").bottom() < 36.0,
                         "{protocol}"
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn opening_a_host_form_starts_at_the_top_after_saving_a_scrolled_form() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RegulusApp {
+            config_path: Some(dir.path().join("sessions.toml")),
+            ..Default::default()
+        };
+        let standard = egui::vec2(960.0, 600.0);
+        let compact = egui::vec2(480.0, 320.0);
+        let draw = |app: &mut RegulusApp, size| draw_hosts_test_frame(&ctx, app, size, vec![]);
+        let click = |app: &mut RegulusApp, size, pos| click_hosts_test_target(&ctx, app, size, pos);
+        app.tree_action(&ctx, TreeAction::AddSession(None));
+        draw(&mut app, standard);
+        for (label, value) in [("Nome", "QA"), ("Host", "qa.example.test")] {
+            let output = draw(&mut app, standard);
+            let field = hosts_test_text(&output, label).unwrap().center() + egui::vec2(8.0, 26.0);
+            click(&mut app, standard, field);
+            draw_hosts_test_frame(
+                &ctx,
+                &mut app,
+                standard,
+                vec![egui::Event::Text(value.into())],
+            );
+        }
+        draw(&mut app, compact);
+        let output = draw(&mut app, compact);
+        let name = hosts_test_text(&output, "Nome").unwrap().center();
+        draw_hosts_test_frame(
+            &ctx,
+            &mut app,
+            compact,
+            vec![
+                egui::Event::PointerMoved(name),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -800.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let output = (0..20).map(|_| draw(&mut app, compact)).last().unwrap();
+        assert!(hosts_test_text(&output, "Executar comando").is_some());
+        assert!(hosts_test_text(&output, "Host").is_none());
+        click(
+            &mut app,
+            compact,
+            hosts_test_text(&output, "Salvar host").unwrap().center(),
+        );
+        assert!(app.dialog.is_none(), "{:?}", app.dialog_error);
+        assert_eq!(app.config.entries.len(), 1);
+
+        app.tree_action(&ctx, TreeAction::AddSession(None));
+        draw(&mut app, compact);
+        let output = draw(&mut app, compact);
+        for label in ["Nome", "Host", "Porta"] {
+            assert!(hosts_test_text(&output, label).is_some(), "hidden: {label}");
         }
     }
 
