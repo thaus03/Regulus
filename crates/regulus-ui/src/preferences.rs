@@ -111,7 +111,7 @@ fn settings_row(
     control: impl FnOnce(&mut egui::Ui) -> egui::Response,
 ) {
     ui.push_id(label, |ui| {
-        ui.horizontal_top(|ui| {
+        let row = ui.horizontal_top(|ui| {
             let label_width = ui.available_width() - CONTROL_WIDTH - ui.spacing().item_spacing.x;
             let label_id = ui
                 .allocate_ui_with_layout(
@@ -130,8 +130,13 @@ fn settings_row(
                 egui::vec2(CONTROL_WIDTH, 32.0),
                 egui::Layout::top_down(egui::Align::Max),
                 |ui| control(ui).labelled_by(label_id),
-            );
+            )
+            .inner
         });
+        if row.inner.gained_focus() {
+            row.response
+                .scroll_to_me_animation(None, egui::style::ScrollAnimation::none());
+        }
     });
 }
 

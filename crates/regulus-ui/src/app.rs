@@ -3060,6 +3060,69 @@ mod tests {
     }
 
     #[test]
+    fn tabbing_to_the_last_terminal_preference_scrolls_it_into_view() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("preferences-section"),
+                SettingsSection::Terminal,
+            )
+        });
+        let mut app = RegulusApp {
+            settings: Some((egui::ThemePreference::Dark, Preferences::default())),
+            ..Default::default()
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_settings(ctx),
+            )
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let label = "Copiar texto ao selecionar";
+        draw(vec![]);
+        let output = draw(vec![]);
+        assert!(hosts_test_text(&output, label).is_none());
+        let fixed = ["Configurações", "Cancelar", "Salvar"];
+        let fixed_rects = fixed.map(|label| hosts_test_text(&output, label).unwrap());
+
+        let reached_checkbox = (0..20).any(|_| {
+            let output = draw(vec![key(egui::Key::Tab, true)]);
+            draw(vec![key(egui::Key::Tab, false)]);
+            output.platform_output.events.iter().any(|event| {
+                matches!(event, egui::output::OutputEvent::FocusGained(info) if info.typ == egui::WidgetType::Checkbox)
+            })
+        });
+        assert!(reached_checkbox, "Tab must reach the terminal checkbox");
+        let output = (0..30).map(|_| draw(vec![])).last().unwrap();
+        draw(vec![key(egui::Key::Space, true)]);
+        assert!(
+            !app.settings.unwrap().1.copy_selection,
+            "Space must reach the checkbox"
+        );
+        assert!(
+            hosts_test_text(&output, label).is_some(),
+            "focused checkbox was below the fold"
+        );
+        assert_eq!(
+            fixed.map(|label| hosts_test_text(&output, label).unwrap()),
+            fixed_rects
+        );
+    }
+
+    #[test]
     fn global_ssh_options_are_applied_only_after_saving_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.toml");
