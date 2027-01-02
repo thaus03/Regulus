@@ -192,26 +192,22 @@ impl SessionEditor {
     pub fn show(
         &mut self,
         ui: &mut egui::Ui,
-        folder: &str,
         entries: &[Entry],
         height: f32,
         vault: Option<&Vault>,
     ) {
         let top = ui.next_widget_position().y;
         let mut protocol = self.protocol;
-        ui.horizontal_wrapped(|ui| {
-            design::segmented(
-                ui,
-                &mut protocol,
-                &[
-                    (Protocol::Ssh, "SSH"),
-                    (Protocol::Rdp, "RDP"),
-                    #[cfg(windows)]
-                    (Protocol::Wsl, "WSL local"),
-                ],
-            );
-            ui.weak(format!("{}  Pasta: {folder}", icons::FOLDER_SIMPLE));
-        });
+        design::segmented(
+            ui,
+            &mut protocol,
+            &[
+                (Protocol::Ssh, "SSH"),
+                (Protocol::Rdp, "RDP"),
+                #[cfg(windows)]
+                (Protocol::Wsl, "WSL local"),
+            ],
+        );
         if protocol != self.protocol {
             if (protocol == Protocol::Ssh && self.port == "3389")
                 || (protocol == Protocol::Rdp && self.port == "22")
@@ -229,30 +225,20 @@ impl SessionEditor {
             self.show_validation = false;
         }
 
-        if protocol == Protocol::Ssh {
-            let width = ui.available_width();
-            let spacing = ui.spacing().item_spacing.x;
-            let host_width = (width - spacing * 2.0) * 0.48;
-            let port_width = (width - spacing * 2.0) * 0.15;
-            let user_width = width - spacing * 2.0 - host_width - port_width;
-            ui.horizontal(|ui| {
-                text_field(ui, "Host", &mut self.host, host_width);
-                self.show_username(ui, user_width, entries, vault);
-                text_field(ui, "Porta", &mut self.port, port_width);
-            });
-            self.show_tabs(ui);
-        }
-        let height = (height - (ui.next_widget_position().y - top)).max(36.0);
+        let height = (height - (ui.next_widget_position().y - top)).max(1.0);
         egui::ScrollArea::vertical()
-            .id_salt(self.tab as u8)
+            .id_salt(("host-form", self.existing, protocol as u8))
             .max_height(height)
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
-            .show(ui, |ui| match self.tab {
-                EditorTab::General if self.protocol == Protocol::Wsl => self.show_wsl(ui),
-                EditorTab::General => self.show_general(ui, entries, vault),
-                EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
-                EditorTab::Tunnels => self.show_tunnels(ui, entries, vault),
+            .show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 4.0;
+                ui.spacing_mut().interact_size.y = 28.0;
+                if protocol == Protocol::Wsl {
+                    self.show_wsl(ui);
+                } else {
+                    self.show_general(ui, entries, vault);
+                }
             });
     }
 
@@ -262,8 +248,8 @@ impl SessionEditor {
         #[cfg(windows)]
         {
             let width = ui.available_width();
-            text_field(ui, "Nome", &mut self.name, width);
             ui.strong("Sessão local");
+            text_field(ui, "Nome", &mut self.name, width);
             let result = self
                 .wsl_distros
                 .poll(ui.ctx())
@@ -272,13 +258,8 @@ impl SessionEditor {
                 self.wsl_distros = Default::default();
                 ui.ctx().request_repaint();
             }
-            text_field(ui, "Usuário (opcional)", &mut self.wsl_user, width);
-            text_field(
-                ui,
-                "Diretório inicial (opcional)",
-                &mut self.wsl_directory,
-                width,
-            );
+            text_field(ui, "Usuário", &mut self.wsl_user, width);
+            text_field(ui, "Diretório inicial", &mut self.wsl_directory, width);
             ui.weak("Em branco, usa o usuário e o diretório padrão da distribuição.");
         }
     }
@@ -312,7 +293,7 @@ impl SessionEditor {
             }
         };
         [
-            (EditorTab::General, "Geral".into()),
+            (EditorTab::General, "Opções da sessão".into()),
             (
                 EditorTab::JumpHosts,
                 counted("Jump hosts", self.jump_hosts.len()),
@@ -368,33 +349,30 @@ impl SessionEditor {
                 );
             });
         } else {
-            text_field(ui, "Usuário (opcional)", &mut self.username, width);
+            text_field(ui, "Usuário", &mut self.username, width);
         }
     }
 
     fn show_general(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
-        ui.separator();
         let width = ui.available_width();
-        if self.protocol == Protocol::Rdp {
-            ui.strong("Conexão");
-        }
-        text_field(ui, "Nome", &mut self.name, width);
+        ui.strong("Conexão");
         let wide = (width - ui.spacing().item_spacing.x) * 0.67;
         let narrow = width - wide - ui.spacing().item_spacing.x;
+        ui.horizontal_top(|ui| {
+            text_field(ui, "Nome", &mut self.name, wide);
+            self.show_username(ui, narrow, entries, vault);
+        });
+        ui.horizontal(|ui| {
+            text_field(ui, "Host", &mut self.host, wide);
+            text_field(ui, "Porta", &mut self.port, narrow);
+        });
         if self.protocol == Protocol::Rdp {
-            ui.horizontal(|ui| {
-                text_field(ui, "Host", &mut self.host, wide);
-                text_field(ui, "Porta", &mut self.port, narrow);
-            });
-            ui.horizontal(|ui| {
-                self.show_username(ui, wide, entries, vault);
-                let label = if self.use_named_credential {
-                    "Sobrescrever domínio"
-                } else {
-                    "Domínio (opcional)"
-                };
-                text_field(ui, label, &mut self.domain, narrow);
-            });
+            let label = if self.use_named_credential {
+                "Sobrescrever domínio"
+            } else {
+                "Domínio"
+            };
+            text_field(ui, label, &mut self.domain, wide);
             if self.use_named_credential {
                 let domain = self
                     .credential_id(entries)
@@ -404,14 +382,16 @@ impl SessionEditor {
                 ui.weak(format!("Em branco usa o domínio da credencial: {domain}."));
             }
         }
-        ui.separator();
+        ui.add_space(8.0);
         ui.strong("Autenticação");
         let method_width = (width - ui.spacing().item_spacing.x) * 0.4;
+        let secret_width = width - method_width - ui.spacing().item_spacing.x;
         let credential = ui
             .horizontal_top(|ui| {
                 ui.vertical(|ui| self.show_auth_method(ui, method_width));
                 if self.inherit_credential {
                     ui.vertical(|ui| {
+                        ui.set_width(secret_width);
                         ui.weak("Origem da credencial");
                         let origin = match self.inherited_origin(entries, vault) {
                             Ok(origin) | Err(origin) => origin,
@@ -422,11 +402,24 @@ impl SessionEditor {
                         );
                     });
                     None
+                } else if self.use_named_credential {
+                    Some(
+                        ui.vertical(|ui| {
+                            ui.set_width(secret_width);
+                            self.show_credential_selector(ui, entries, vault)
+                        })
+                        .inner,
+                    )
                 } else {
-                    self.use_named_credential.then(|| {
-                        ui.vertical(|ui| self.show_credential_selector(ui, entries, vault))
-                            .inner
-                    })
+                    if self.accepts_password() {
+                        ui.vertical(|ui| {
+                            ui.set_width(secret_width);
+                            self.show_password(ui);
+                        });
+                    } else if self.protocol == Protocol::Ssh && self.auth == Auth::Key {
+                        text_field(ui, "Caminho da chave", &mut self.key_path, secret_width);
+                    }
+                    None
                 }
             })
             .inner;
@@ -445,20 +438,7 @@ impl SessionEditor {
             }
             _ => {}
         }
-        if !self.use_named_credential && self.protocol == Protocol::Ssh && self.auth == Auth::Key {
-            text_field(ui, "Caminho da chave", &mut self.key_path, width);
-        }
         if self.accepts_password() {
-            ui.weak("Senha (opcional)");
-            ui.add_enabled_ui(!self.forget_password, |ui| {
-                ui.spacing_mut().text_edit_width = f32::INFINITY;
-                let hint = if self.original_credential.is_some() {
-                    "Em branco para manter"
-                } else {
-                    "Informe uma senha"
-                };
-                password_field(ui, &mut self.password, hint);
-            });
             ui.weak(format!(
                 "{}  Se informada, a senha será salva no cofre desbloqueado.",
                 icons::VAULT
@@ -472,13 +452,38 @@ impl SessionEditor {
             ui.checkbox(&mut self.forget_password, "Remover credencial salva");
         }
         if self.protocol == Protocol::Ssh {
-            ui.separator();
-            ui.strong("Opções da sessão");
-            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
-            ui.weak("Use 0 para desativar o keepalive.");
-            text_field(ui, "Executar comando", &mut self.startup_command, width);
-            ui.weak("Não inclua senhas ou outros segredos: o comando é salvo em texto simples.");
+            ui.add_space(8.0);
+            self.show_tabs(ui);
+            match self.tab {
+                EditorTab::General => {
+                    ui.horizontal_top(|ui| {
+                        ui.vertical(|ui| {
+                            text_field(ui, "Executar comando", &mut self.startup_command, wide);
+                            ui.weak("Salvo em texto simples; não inclua segredos.");
+                        });
+                        ui.vertical(|ui| {
+                            text_field(ui, "Keepalive (s)", &mut self.keepalive, narrow);
+                            ui.weak("0 desativa.");
+                        });
+                    });
+                }
+                EditorTab::JumpHosts => self.show_jump_hosts(ui, entries, vault),
+                EditorTab::Tunnels => self.show_tunnels(ui, entries, vault),
+            }
         }
+    }
+
+    fn show_password(&mut self, ui: &mut egui::Ui) {
+        ui.weak("Senha (opcional)");
+        ui.add_enabled_ui(!self.forget_password, |ui| {
+            ui.spacing_mut().text_edit_width = f32::INFINITY;
+            let hint = if self.original_credential.is_some() {
+                "Em branco para manter"
+            } else {
+                "Informe uma senha"
+            };
+            password_field(ui, &mut self.password, hint);
+        });
     }
 
     fn show_credential_selector(
@@ -551,7 +556,6 @@ impl SessionEditor {
     }
 
     fn show_jump_hosts(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
-        ui.separator();
         ui.strong("Saltos SSH (ProxyJump)");
         ui.weak("O primeiro salto é conectado antes dos demais. Cada host usa sua própria autenticação.");
         let mut choices = Vec::new();
@@ -648,7 +652,6 @@ impl SessionEditor {
     }
 
     fn show_tunnels(&mut self, ui: &mut egui::Ui, entries: &[Entry], vault: Option<&Vault>) {
-        ui.separator();
         ui.strong("Túneis SSH");
         ui.weak(format!(
             "Os túneis usam a autenticação desta sessão ({})",
@@ -751,6 +754,7 @@ impl SessionEditor {
         ui.weak("Método");
         let response = egui::ComboBox::from_id_salt("auth-method")
             .width(width)
+            .truncate()
             .selected_text(auth_method_label(method))
             .show_ui(ui, |ui| {
                 let methods: &[_] = if self.protocol == Protocol::Ssh {
@@ -1029,8 +1033,10 @@ fn text_field(ui: &mut egui::Ui, label: &str, value: &mut String, width: f32) {
         ui.set_width(width);
         ui.weak(label);
         ui.add_sized(
-            [width, 36.0],
-            design::input(egui::TextEdit::singleline(value)),
+            [width, ui.spacing().interact_size.y],
+            design::input(egui::TextEdit::singleline(value))
+                .min_size(egui::vec2(0.0, ui.spacing().interact_size.y))
+                .margin(egui::Margin::symmetric(11, 4)),
         );
     });
 }
