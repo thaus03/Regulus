@@ -233,35 +233,6 @@ pub fn primary(ui: &egui::Ui, label: impl Into<String>) -> egui::Button<'static>
     .min_size(egui::vec2(110.0, 40.0))
 }
 
-pub fn segmented<T: Copy + PartialEq>(
-    ui: &mut egui::Ui,
-    value: &mut T,
-    choices: &[(T, &str)],
-) -> egui::Response {
-    egui::Frame::new()
-        .fill(ui.visuals().extreme_bg_color)
-        .corner_radius(9)
-        .inner_margin(4)
-        .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 3.0;
-                for &(choice, label) in choices {
-                    if ui
-                        .add(
-                            egui::Button::new(label)
-                                .selected(*value == choice)
-                                .min_size(egui::vec2(64.0, 32.0)),
-                        )
-                        .clicked()
-                    {
-                        *value = choice;
-                    }
-                }
-            });
-        })
-        .response
-}
-
 pub fn dialog_heading(ui: &mut egui::Ui, icon: &str, title_text: &str, subtitle: &str) -> bool {
     ui.horizontal(|ui| {
         egui::Frame::new()

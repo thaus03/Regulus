@@ -18,6 +18,78 @@ enum Protocol {
     Wsl,
 }
 
+const HOST_FIELD_HEIGHT: f32 = 28.0;
+const PROTOCOL_CHOICES: &[(Protocol, &str, &str)] = &[
+    (Protocol::Ssh, "SSH", icons::TERMINAL_WINDOW),
+    (Protocol::Rdp, "RDP", icons::MONITOR),
+    #[cfg(windows)]
+    (Protocol::Wsl, "WSL local", icons::LINUX_LOGO),
+];
+
+fn protocol_selector(ui: &mut egui::Ui, protocol: &mut Protocol) -> egui::Response {
+    let width = 116.0;
+    let spacing = 4.0;
+    let row_width = (width + spacing) * PROTOCOL_CHOICES.len() as f32 - spacing;
+    ui.allocate_ui_with_layout(
+        egui::vec2(row_width, HOST_FIELD_HEIGHT),
+        egui::Layout::left_to_right(egui::Align::Center),
+        |ui| {
+            ui.spacing_mut().item_spacing.x = spacing;
+            for &(choice, label, icon) in PROTOCOL_CHOICES {
+                let (rect, response) = ui.allocate_exact_size(
+                    egui::vec2(width, HOST_FIELD_HEIGHT),
+                    egui::Sense::click(),
+                );
+                let selected = *protocol == choice;
+                response.widget_info(|| {
+                    egui::WidgetInfo::selected(
+                        egui::WidgetType::SelectableLabel,
+                        ui.is_enabled(),
+                        selected,
+                        label,
+                    )
+                });
+                let painter = ui.painter();
+                let visuals = ui.visuals();
+                if selected {
+                    painter.rect_filled(rect, 6, visuals.selection.bg_fill);
+                }
+                if response.hovered() || response.has_focus() {
+                    painter.rect_stroke(
+                        rect,
+                        6,
+                        ui.style().interact(&response).bg_stroke,
+                        egui::StrokeKind::Inside,
+                    );
+                }
+                let y = rect.center().y;
+                for (x, text, size) in [(8.0, icon, 14.0), (28.0, label, 13.0)] {
+                    painter.text(
+                        egui::pos2(rect.left() + x, y),
+                        egui::Align2::LEFT_CENTER,
+                        text,
+                        egui::FontId::proportional(size),
+                        visuals.text_color(),
+                    );
+                }
+                if selected {
+                    painter.text(
+                        egui::pos2(rect.right() - 8.0, y),
+                        egui::Align2::RIGHT_CENTER,
+                        icons::CHECK_CIRCLE,
+                        egui::FontId::proportional(13.0),
+                        visuals.hyperlink_color,
+                    );
+                }
+                if response.clicked() {
+                    *protocol = choice;
+                }
+            }
+        },
+    )
+    .response
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Auth {
     Password,
@@ -200,16 +272,7 @@ impl SessionEditor {
     ) {
         let top = ui.next_widget_position().y;
         let mut protocol = self.protocol;
-        design::segmented(
-            ui,
-            &mut protocol,
-            &[
-                (Protocol::Ssh, "SSH"),
-                (Protocol::Rdp, "RDP"),
-                #[cfg(windows)]
-                (Protocol::Wsl, "WSL local"),
-            ],
-        );
+        protocol_selector(ui, &mut protocol);
         if protocol != self.protocol {
             if (protocol == Protocol::Ssh && self.port == "3389")
                 || (protocol == Protocol::Rdp && self.port == "22")
@@ -235,7 +298,7 @@ impl SessionEditor {
             .auto_shrink([false, true])
             .show(ui, |ui| {
                 ui.spacing_mut().item_spacing.y = 4.0;
-                ui.spacing_mut().interact_size.y = 28.0;
+                ui.spacing_mut().interact_size.y = HOST_FIELD_HEIGHT;
                 if protocol == Protocol::Wsl {
                     self.show_wsl(ui);
                 } else {
@@ -1108,6 +1171,60 @@ mod tests {
     use super::*;
 
     #[test]
+    fn protocol_segments_match_field_height_and_mark_only_the_active_choice() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let mut segments = Vec::new();
+        for &(choice, label, _) in PROTOCOL_CHOICES {
+            let mut selected = choice;
+            let mut selection_fill = egui::Color32::TRANSPARENT;
+            let mut field_fill = egui::Color32::TRANSPARENT;
+            let output = ctx.run(egui::RawInput::default(), |ctx| {
+                egui::CentralPanel::default().show(ctx, |ui| {
+                    selection_fill = ui.visuals().selection.bg_fill;
+                    field_fill = ui.visuals().text_edit_bg_color();
+                    protocol_selector(ui, &mut selected);
+                    ui.spacing_mut().interact_size.y = HOST_FIELD_HEIGHT;
+                    text_field(ui, "Host", &mut String::new(), 240.0);
+                });
+            });
+            let rect_with_fill = |fill| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect) if rect.fill == fill => Some(rect.rect),
+                        _ => None,
+                    })
+                    .expect("control background")
+            };
+            let segment = rect_with_fill(selection_fill);
+            assert_eq!(segment.height(), rect_with_fill(field_fill).height());
+            let marked: Vec<_> = output
+                .shapes
+                .iter()
+                .filter_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.text() == icons::CHECK_CIRCLE => {
+                        Some(text.visual_bounding_rect())
+                    }
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(marked.len(), 1);
+            assert!(
+                segment.contains_rect(marked[0]),
+                "missing marker on {label}"
+            );
+            segments.push(segment);
+        }
+        for pair in segments.windows(2) {
+            assert_eq!(pair[0].width(), pair[1].width());
+            assert_eq!(pair[0].top(), pair[1].top());
+            assert_eq!(pair[1].left() - pair[0].right(), 4.0);
+        }
+    }
+
+    #[test]
     fn wsl_connection_fields_fit_two_columns_without_scrolling() {
         let ctx = egui::Context::default();
         design::install(&ctx);
@@ -1135,7 +1252,7 @@ mod tests {
                                 .auto_shrink([false, false])
                                 .show(ui, |ui| {
                                     ui.spacing_mut().item_spacing.y = 4.0;
-                                    ui.spacing_mut().interact_size.y = 28.0;
+                                    ui.spacing_mut().interact_size.y = HOST_FIELD_HEIGHT;
                                     wsl_connection_fields(
                                         ui,
                                         &mut "Local QA".into(),
