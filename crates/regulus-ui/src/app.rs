@@ -16,7 +16,7 @@ use crate::{
     design::{self, icons},
     editor::SessionEditor,
     instance::Activation,
-    preferences::{Preferences, load_theme, save_theme},
+    preferences::{Preferences, SettingsSection, load_theme, save_theme},
     rdp_tabs::RdpTabs,
     server_monitor::{self, ServerMonitor},
     sessions::{self, ProtocolFilter, TreeAction},
@@ -1641,38 +1641,131 @@ impl RegulusApp {
         let Some((theme, prefs)) = &mut self.settings else {
             return;
         };
+        let saved = (self.theme, self.preferences);
         let modal = design::modal_with_popups(ctx, egui::Id::new("local-preferences"));
         let frame_margin = modal.frame.as_ref().unwrap().total_margin().sum();
         let content_size = ctx.content_rect().size() - frame_margin - egui::Vec2::splat(16.0);
+        let section_id = egui::Id::new("preferences-section");
+        let mut section: SettingsSection = ctx
+            .data_mut(|data| data.get_temp(section_id))
+            .unwrap_or_default();
         let modal = modal.show(ctx, |ui| {
-            let width = content_size.x.clamp(1.0, 588.0);
+            let width = content_size.x.clamp(1.0, 680.0);
+            let compact = width < 560.0;
             ui.set_width(width);
-            let close =
-                design::dialog_heading(ui, icons::GEAR, "Configurações", "Preferências locais");
+            ui.spacing_mut().item_spacing = egui::vec2(8.0, 8.0);
+            ui.spacing_mut().interact_size.y = 28.0;
+            let close = ui
+                .horizontal(|ui| {
+                    ui.label(design::title("Configurações", 21.0));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.button(icons::X).on_hover_text("Fechar").clicked()
+                    })
+                    .inner
+                })
+                .inner;
+            ui.add(egui::Separator::default().spacing(4.0));
+            if compact {
+                egui::ComboBox::from_id_salt("section-selector")
+                    .width(width - 24.0)
+                    .selected_text(section.icon_label())
+                    .show_ui(ui, |ui| {
+                        for candidate in SettingsSection::ALL {
+                            ui.selectable_value(&mut section, candidate, candidate.icon_label());
+                        }
+                    });
+            }
             let header_height = ui.cursor().top() - ui.min_rect().top();
-            let separator_height = 6.0;
-            let button_height = 40.0_f32.max(ui.spacing().interact_size.y).max(
-                ui.text_style_height(&egui::TextStyle::Button)
-                    + 2.0 * ui.spacing().button_padding.y,
-            );
+            let separator_height = 4.0;
+            let button_height = 36.0;
             let footer_height =
                 separator_height + button_height + 2.0 * ui.spacing().item_spacing.y;
-            egui::ScrollArea::vertical()
-                .max_height((content_size.y - header_height - footer_height).max(1.0))
-                .min_scrolled_height(0.0)
-                .auto_shrink([false, true])
-                .show(ui, |ui| prefs.show(ui, theme));
+            let body_height = (content_size.y - header_height - footer_height).clamp(1.0, 192.0);
+            let mut show_section = |ui: &mut egui::Ui, section: SettingsSection| {
+                let mut y = body_height;
+                if !compact {
+                    ui.label(design::title(section.title(), 17.0));
+                    ui.add_space(4.0);
+                    y -= 36.0;
+                }
+                egui::ScrollArea::vertical()
+                    .id_salt(section.title())
+                    .max_height(y.max(1.0))
+                    .min_scrolled_height(0.0)
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        prefs.show(ui, theme, section);
+                    });
+            };
+            if compact {
+                show_section(ui, section);
+            } else {
+                let navigation_width = 160.0;
+                ui.horizontal_top(|ui| {
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(navigation_width, body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| {
+                            ui.spacing_mut().item_spacing.y = 4.0;
+                            for candidate in SettingsSection::ALL {
+                                let active = section == candidate;
+                                let response = ui.add_sized(
+                                    [navigation_width, 28.0],
+                                    egui::Button::selectable(
+                                        active,
+                                        (
+                                            egui::RichText::new(candidate.icon_label()).size(13.0),
+                                            egui::Atom::grow(),
+                                        ),
+                                    )
+                                    .wrap_mode(egui::TextWrapMode::Extend),
+                                );
+                                if active {
+                                    let rect = egui::Rect::from_min_size(
+                                        response.rect.left_top() + egui::vec2(2.0, 4.0),
+                                        egui::vec2(3.0, response.rect.height() - 8.0),
+                                    );
+                                    ui.painter()
+                                        .rect_filled(rect, 2, ui.visuals().hyperlink_color);
+                                }
+                                if response.clicked() {
+                                    section = candidate;
+                                }
+                            }
+                        },
+                    );
+                    ui.add_space(16.0);
+                    ui.allocate_ui_with_layout(
+                        egui::vec2(ui.available_width(), body_height),
+                        egui::Layout::top_down(egui::Align::Min),
+                        |ui| show_section(ui, section),
+                    );
+                });
+            }
             ui.add(egui::Separator::default().spacing(separator_height));
             ui.allocate_ui_with_layout(
                 egui::vec2(width, button_height),
                 egui::Layout::right_to_left(egui::Align::Center),
                 |ui| {
-                    let save = ui.add(design::primary(ui, "Salvar")).clicked();
-                    (ui.button("Cancelar").clicked() || close, save)
+                    let changed = (*theme, *prefs) != saved;
+                    let save = ui
+                        .add_enabled(
+                            changed,
+                            design::primary(ui, "Salvar").min_size(egui::vec2(96.0, button_height)),
+                        )
+                        .clicked();
+                    let cancel = ui
+                        .add(
+                            egui::Button::new("Cancelar").min_size(egui::vec2(96.0, button_height)),
+                        )
+                        .clicked();
+                    (cancel || close, save)
                 },
             )
             .inner
         });
+        ctx.data_mut(|data| data.insert_temp(section_id, section));
         if modal.inner.0 || modal.should_close() {
             self.settings = None;
         } else if modal.inner.1 {
@@ -2916,12 +3009,28 @@ mod tests {
             let output = draw(vec![]);
             let fixed = ["Configurações", icons::X, "Cancelar", "Salvar"];
             let fixed_rects = fixed.map(|label| visible(&output, label));
-            let compression = visible(&output, "Compressão SSH");
+            ctx.data_mut(|data| {
+                data.insert_temp(egui::Id::new("preferences-section"), SettingsSection::Ssh)
+            });
+            let output = draw(vec![]);
+            assert_eq!(fixed.map(|label| visible(&output, label)), fixed_rects);
+            visible(&output, "Compressão SSH");
             visible(&output, "Monitorar servidor Linux");
             assert!(hosts_test_text(&output, "Bloqueio automático do cofre").is_none());
+            ctx.data_mut(|data| {
+                data.insert_temp(
+                    egui::Id::new("preferences-section"),
+                    SettingsSection::Terminal,
+                )
+            });
+            let output = draw(vec![]);
+            let font = visible(&output, "Fonte");
+            assert!(hosts_test_text(&output, "Copiar texto ao selecionar").is_none());
+            let terminal = SettingsSection::Terminal.icon_label();
+            let section = visible(&output, &terminal);
 
             draw(vec![
-                egui::Event::PointerMoved(compression.center()),
+                egui::Event::PointerMoved(font.center()),
                 egui::Event::MouseWheel {
                     unit: egui::MouseWheelUnit::Point,
                     delta: egui::vec2(0.0, -750.0),
@@ -2929,9 +3038,10 @@ mod tests {
                 },
             ]);
             let output = (0..20).map(|_| draw(vec![])).last().unwrap();
-            visible(&output, "Bloqueio automático do cofre");
+            visible(&output, "Copiar texto ao selecionar");
             assert_eq!(fixed.map(|label| visible(&output, label)), fixed_rects);
-            assert!(hosts_test_text(&output, "Compressão SSH").is_none());
+            assert_eq!(visible(&output, &terminal), section);
+            assert!(hosts_test_text(&output, "Fonte").is_none());
 
             let pos = fixed_rects[2].center();
             for pressed in [true, false] {
@@ -2950,15 +3060,100 @@ mod tests {
     }
 
     #[test]
+    fn tabbing_to_the_last_terminal_preference_scrolls_it_into_view() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        ctx.data_mut(|data| {
+            data.insert_temp(
+                egui::Id::new("preferences-section"),
+                SettingsSection::Terminal,
+            )
+        });
+        let mut app = RegulusApp {
+            settings: Some((egui::ThemePreference::Dark, Preferences::default())),
+            ..Default::default()
+        };
+        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(480.0, 320.0));
+        let mut draw = |events| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| app.show_settings(ctx),
+            )
+        };
+        let key = |key, pressed| egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        };
+        let label = "Copiar texto ao selecionar";
+        draw(vec![]);
+        let output = draw(vec![]);
+        assert!(hosts_test_text(&output, label).is_none());
+        let fixed = ["Configurações", "Cancelar", "Salvar"];
+        let fixed_rects = fixed.map(|label| hosts_test_text(&output, label).unwrap());
+
+        let reached_checkbox = (0..20).any(|_| {
+            let output = draw(vec![key(egui::Key::Tab, true)]);
+            draw(vec![key(egui::Key::Tab, false)]);
+            output.platform_output.events.iter().any(|event| {
+                matches!(event, egui::output::OutputEvent::FocusGained(info) if info.typ == egui::WidgetType::Checkbox)
+            })
+        });
+        assert!(reached_checkbox, "Tab must reach the terminal checkbox");
+        let output = (0..30).map(|_| draw(vec![])).last().unwrap();
+        draw(vec![key(egui::Key::Space, true)]);
+        assert!(
+            !app.settings.unwrap().1.copy_selection,
+            "Space must reach the checkbox"
+        );
+        assert!(
+            hosts_test_text(&output, label).is_some(),
+            "focused checkbox was below the fold"
+        );
+        assert_eq!(
+            fixed.map(|label| hosts_test_text(&output, label).unwrap()),
+            fixed_rects
+        );
+    }
+
+    #[test]
     fn global_ssh_options_are_applied_only_after_saving_settings() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("preferences.toml");
         let ctx = egui::Context::default();
         design::install(&ctx);
         let mut app = RegulusApp::load(dir.path(), false, &ctx);
-        let click = |app: &mut RegulusApp, label| {
+        ctx.data_mut(|data| {
+            data.insert_temp(egui::Id::new("preferences-section"), SettingsSection::Ssh)
+        });
+        let click = |app: &mut RegulusApp, label, checkbox: bool| {
             let output = workspace_frame(&ctx, app, vec![]);
-            let pos = hosts_test_text(&output, label).unwrap().center();
+            let label_rect = hosts_test_text(&output, label).unwrap();
+            let pos = if checkbox {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Rect(rect)
+                            if (12.0..=16.0).contains(&rect.rect.width())
+                                && (12.0..=16.0).contains(&rect.rect.height())
+                                && label_rect.y_range().contains(rect.rect.center().y)
+                                && rect.rect.left() > label_rect.right() =>
+                        {
+                            Some(rect.rect.center())
+                        }
+                        _ => None,
+                    })
+                    .expect("visible checkbox")
+            } else {
+                label_rect.center()
+            };
             let button = |pressed| egui::Event::PointerButton {
                 pos,
                 button: egui::PointerButton::Primary,
@@ -2974,18 +3169,26 @@ mod tests {
         };
         app.settings = Some((app.theme, app.preferences));
         workspace_frame(&ctx, &mut app, vec![]);
-        click(&mut app, "Compressão SSH");
+        click(&mut app, "Salvar", false);
+        assert!(app.settings.is_some());
+        click(&mut app, "Compressão SSH", true);
         assert!(app.settings.unwrap().1.ssh_compression);
-        click(&mut app, "Cancelar");
+        click(&mut app, "Compressão SSH", true);
+        click(&mut app, "Salvar", false);
+        assert!(app.settings.is_some());
+        assert!(!path.exists());
+        click(&mut app, "Compressão SSH", true);
+        assert!(app.settings.unwrap().1.ssh_compression);
+        click(&mut app, "Cancelar", false);
         assert!(app.settings.is_none());
         assert!(!app.preferences.ssh_compression);
         assert!(!path.exists());
 
         app.settings = Some((app.theme, app.preferences));
         workspace_frame(&ctx, &mut app, vec![]);
-        click(&mut app, "Monitorar servidor Linux");
+        click(&mut app, "Monitorar servidor Linux", true);
         assert!(app.settings.unwrap().1.ssh_remote_monitor);
-        click(&mut app, "Salvar");
+        click(&mut app, "Salvar", false);
         assert!(app.settings.is_none());
         let restarted = RegulusApp::load(dir.path(), false, &ctx);
         assert!(restarted.preferences.ssh_remote_monitor);
