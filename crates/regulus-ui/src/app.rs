@@ -3325,6 +3325,67 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_host_form_starts_at_the_top_after_saving_a_scrolled_form() {
+        let ctx = egui::Context::default();
+        design::install(&ctx);
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = RegulusApp {
+            config_path: Some(dir.path().join("sessions.toml")),
+            ..Default::default()
+        };
+        let standard = egui::vec2(960.0, 600.0);
+        let compact = egui::vec2(480.0, 320.0);
+        let draw = |app: &mut RegulusApp, size| draw_hosts_test_frame(&ctx, app, size, vec![]);
+        let click = |app: &mut RegulusApp, size, pos| click_hosts_test_target(&ctx, app, size, pos);
+        app.tree_action(&ctx, TreeAction::AddSession(None));
+        draw(&mut app, standard);
+        for (label, value) in [("Nome", "QA"), ("Host", "qa.example.test")] {
+            let output = draw(&mut app, standard);
+            let field = hosts_test_text(&output, label).unwrap().center() + egui::vec2(8.0, 26.0);
+            click(&mut app, standard, field);
+            draw_hosts_test_frame(
+                &ctx,
+                &mut app,
+                standard,
+                vec![egui::Event::Text(value.into())],
+            );
+        }
+        draw(&mut app, compact);
+        let output = draw(&mut app, compact);
+        let name = hosts_test_text(&output, "Nome").unwrap().center();
+        draw_hosts_test_frame(
+            &ctx,
+            &mut app,
+            compact,
+            vec![
+                egui::Event::PointerMoved(name),
+                egui::Event::MouseWheel {
+                    unit: egui::MouseWheelUnit::Point,
+                    delta: egui::vec2(0.0, -800.0),
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+        let output = (0..20).map(|_| draw(&mut app, compact)).last().unwrap();
+        assert!(hosts_test_text(&output, "Executar comando").is_some());
+        assert!(hosts_test_text(&output, "Host").is_none());
+        click(
+            &mut app,
+            compact,
+            hosts_test_text(&output, "Salvar host").unwrap().center(),
+        );
+        assert!(app.dialog.is_none(), "{:?}", app.dialog_error);
+        assert_eq!(app.config.entries.len(), 1);
+
+        app.tree_action(&ctx, TreeAction::AddSession(None));
+        draw(&mut app, compact);
+        let output = draw(&mut app, compact);
+        for label in ["Nome", "Host", "Porta"] {
+            assert!(hosts_test_text(&output, label).is_some(), "hidden: {label}");
+        }
+    }
+
+    #[test]
     fn mobaxterm_file_step_fits_its_contents_and_preview_can_grow() {
         let ctx = egui::Context::default();
         design::install(&ctx);

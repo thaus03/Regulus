@@ -61,6 +61,7 @@ impl EditorError {
 pub struct SessionEditor {
     pub parent: Option<Uuid>,
     pub existing: Option<Uuid>,
+    scroll_id: Uuid,
     original_credential: Option<Uuid>,
     original_ssh_key: bool,
     name: String,
@@ -99,6 +100,7 @@ impl SessionEditor {
         let mut editor = Self {
             parent,
             existing: None,
+            scroll_id: Uuid::new_v4(),
             original_credential: None,
             original_ssh_key: false,
             name: String::new(),
@@ -227,7 +229,7 @@ impl SessionEditor {
 
         let height = (height - (ui.next_widget_position().y - top)).max(1.0);
         egui::ScrollArea::vertical()
-            .id_salt(("host-form", self.existing, protocol as u8))
+            .id_salt(("host-form", self.scroll_id, protocol as u8))
             .max_height(height)
             .min_scrolled_height(0.0)
             .auto_shrink([false, true])
